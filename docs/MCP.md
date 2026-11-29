@@ -51,6 +51,8 @@ As mutações paramétricas são variantes de `prumo.model.edit`, também aceita
 | `edit_surfaces` | `command.action` | `create`, `update`, `set_openings`, `set_supports` |
 | `edit_assemblies` | `command.action` | `create`, `update`, `adopt`, `promote`, `set_supports`, `set_continuities` |
 
+Ao alterar a composição de um conjunto, use `prumo.assemblies.inspect` para recuperar os IDs atuais. Envie `retained_part_ids` no comando `edit_assemblies.update`, na nova ordem das partes. Use o UUID existente para manter uma parte ou `null` para criar uma nova. Indique apoios e continuidades pelos índices da nova lista. Sem essa correspondência, atualizações ambíguas são recusadas em vez de reatribuir identidades por posição. O formato dos arquivos existentes permanece o mesmo.
+
 Exemplo de argumentos para cadastrar ou revisar um nível. O cliente deve substituir o UUID pelo identificador escolhido e informar a revisão atual:
 
 ```json

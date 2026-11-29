@@ -194,6 +194,58 @@ fn sloped_surface_and_dropped_thickness_region_preserve_elevations_and_units() {
 }
 
 #[test]
+fn rejects_an_opening_whose_edges_collapse_in_global_coordinates() {
+    let p = fixture();
+    let mut s = slab(&p);
+    let width = 2e-8;
+    s.openings.push(SurfaceOpening {
+        name: "Narrow opening".into(),
+        outline: rectangle(2., 1., width, 1.),
+    });
+    let local = preview(&p, &s).unwrap();
+    near(local.opening_area_m2, width, 1e-13);
+
+    s.frame.origin_m = Point3::try_from([999_999_990., 0., 0.]).unwrap();
+    let outline = &s.openings[0].outline;
+    assert_ne!(outline[0], outline[1]);
+    assert_eq!(
+        s.frame.point(outline[0], 0.).unwrap(),
+        s.frame.point(outline[1], 0.).unwrap()
+    );
+    assert!(
+        preview(&p, &s)
+            .unwrap_err()
+            .to_string()
+            .contains("coordenadas globais")
+    );
+}
+
+#[test]
+fn detects_area_distortion_without_a_collapsed_edge_and_accepts_representable_geometry() {
+    let p = fixture();
+    let mut s = slab(&p);
+    s.frame.origin_m = Point3::try_from([999_999_990., 0., 0.]).unwrap();
+    s.openings.push(SurfaceOpening {
+        name: "Opening".into(),
+        outline: rectangle(2., 1., 1.8e-7, 1.),
+    });
+    let outline = &s.openings[0].outline;
+    let left = s.frame.point(outline[0], 0.).unwrap().as_array();
+    let right = s.frame.point(outline[1], 0.).unwrap().as_array();
+    assert!(right[0] > left[0]);
+    assert!(((right[0] - left[0]) - 1.8e-7).abs() > 1e-8);
+    assert!(
+        preview(&p, &s)
+            .unwrap_err()
+            .to_string()
+            .contains("coordenadas globais")
+    );
+
+    s.openings[0].outline = rectangle(2., 1., 0.125, 1.);
+    near(preview(&p, &s).unwrap().opening_area_m2, 0.125, 1e-12);
+}
+
+#[test]
 fn ribs_count_topping_and_crossings_once_with_independent_rectangle_oracle() {
     let p = fixture();
     let mut s = slab(&p);

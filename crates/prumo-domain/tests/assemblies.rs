@@ -391,6 +391,160 @@ fn open_core_with_window_keeps_only_remaining_regions_and_explicit_seams() {
 }
 
 #[test]
+fn removing_an_earlier_wall_preserves_the_ids_and_the_external_support_of_remaining_walls() {
+    use prumo_domain::surfaces::{SurfaceKind, SurfaceSpec, SurfaceSupport};
+    use serde_json::json;
+
+    let mut p = fixture();
+    let material_id = Some(p.model.materials[0].id);
+    let panels = (0..3)
+        .map(|i| WallPanel {
+            name: format!("Wall {i}"),
+            frame: SurfaceFrame {
+                origin_m: point([f64::from(i) * 4., 0., 0.]),
+                u: [0., 1., 0.],
+                v: [0., 0., 1.],
+            },
+            outline: rectangle(3., 3.),
+            openings: vec![],
+            thickness_m: 0.2,
+        })
+        .collect();
+    let mut spec = AssemblySpec {
+        name: "Three distinct walls".into(),
+        role: PhysicalRole::AnalyticalSource,
+        material_id,
+        environment_id: None,
+        shape: AssemblyShape::Core {
+            panels,
+            coupling_beams: vec![],
+        },
+        supports: vec![],
+        continuities: vec![],
+    };
+    edit(
+        &mut p,
+        ModelEdit::EditAssemblies {
+            command: AssemblyEdit::Create {
+                assembly: spec.clone(),
+            },
+        },
+    );
+    let id = assembly_id(&p);
+    let initial = inspect(&p, id).unwrap();
+    let old_wall_ids: Vec<_> = initial.parts.iter().map(|part| part.object_id).collect();
+    let old_region_ids: Vec<_> = initial
+        .regions
+        .iter()
+        .map(|region| region.region_id.unwrap())
+        .collect();
+    edit(
+        &mut p,
+        ModelEdit::EditSurfaces {
+            command: SurfaceEdit::Create {
+                surface: SurfaceSpec {
+                    name: "External slab depending on Wall 1".into(),
+                    role: PhysicalRole::AnalyticalSource,
+                    material_id,
+                    environment_id: None,
+                    frame: SurfaceFrame {
+                        origin_m: point([4., 0., 0.]),
+                        ..Default::default()
+                    },
+                    kind: SurfaceKind::SolidSlab {},
+                    outline: rectangle(2., 2.),
+                    openings: vec![],
+                    thickness_m: 0.2,
+                    regions: vec![],
+                    supports: vec![SurfaceSupport {
+                        object_id: old_wall_ids[1],
+                        point: LocalPoint::new(0., 0.),
+                    }],
+                    edge_conditions: vec![],
+                },
+            },
+        },
+    );
+    let slab = p.objects.last().unwrap().id;
+    if let AssemblyShape::Core { panels, .. } = &mut spec.shape {
+        panels.remove(0);
+    }
+
+    let original = serde_json::to_value(&p).unwrap();
+    let legacy: ModelEdit = serde_json::from_value(json!({"edit":"edit_assemblies","command":{
+        "action":"update","object_id":id,"assembly":spec
+    }}))
+    .unwrap();
+    let error = apply_model_edit(&mut p, legacy, "fixture").unwrap_err();
+    assert!(error.to_string().contains("retained_part_ids"));
+    assert_eq!(serde_json::to_value(&p).unwrap(), original);
+
+    for (retained, message) in [
+        (
+            vec![Some(old_wall_ids[1]), Some(old_wall_ids[1])],
+            "repetido",
+        ),
+        (vec![Some(slab), Some(old_wall_ids[2])], "alheio"),
+        (
+            vec![Some(old_wall_ids[0]), Some(old_wall_ids[2])],
+            "apoio externo",
+        ),
+    ] {
+        let attempt: ModelEdit =
+            serde_json::from_value(json!({"edit":"edit_assemblies","command":{
+                "action":"update","object_id":id,"assembly":spec,"retained_part_ids":retained
+            }}))
+            .unwrap();
+        let error = apply_model_edit(&mut p, attempt, "fixture").unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+        assert_eq!(serde_json::to_value(&p).unwrap(), original);
+    }
+
+    let explicit: ModelEdit = serde_json::from_value(json!({"edit":"edit_assemblies","command":{
+        "action":"update","object_id":id,"assembly":spec,
+        "retained_part_ids":[old_wall_ids[1],old_wall_ids[2]]
+    }}))
+    .unwrap();
+    edit(&mut p, explicit);
+    let updated = inspect(&p, id).unwrap();
+    assert_eq!(
+        updated
+            .parts
+            .iter()
+            .map(|part| part.object_id)
+            .collect::<Vec<_>>(),
+        old_wall_ids[1..]
+    );
+    assert_eq!(
+        updated
+            .regions
+            .iter()
+            .map(|region| region.region_id.unwrap())
+            .collect::<Vec<_>>(),
+        old_region_ids[1..]
+    );
+    assert_eq!(updated.regions[0].surface.name, "Wall 1");
+    assert!(
+        p.model.identities[&old_wall_ids[0]]
+            .retired_revision
+            .is_some()
+    );
+    assert!(
+        p.model.identities[&old_region_ids[0]]
+            .retired_revision
+            .is_some()
+    );
+    assert_eq!(
+        prumo_domain::surfaces::inspect(&p, slab)
+            .unwrap()
+            .preview
+            .supports[0]
+            .object_id,
+        old_wall_ids[1]
+    );
+}
+
+#[test]
 fn modifying_landing_preserves_part_ids_and_changes_analytical_geometry() {
     let mut p = fixture();
     let s = stair(&p, StairForm::Conventional);
@@ -412,6 +566,7 @@ fn modifying_landing_preserves_part_ids_and_changes_analytical_geometry() {
             command: AssemblyEdit::Update {
                 object_id: id,
                 assembly: changed,
+                retained_part_ids: None,
             },
         },
     );
@@ -654,6 +809,7 @@ fn ramp_and_updates_to_number_of_parts_do_not_leave_active_orphans() {
             command: AssemblyEdit::Update {
                 object_id: id,
                 assembly: changed,
+                retained_part_ids: None,
             },
         },
     );

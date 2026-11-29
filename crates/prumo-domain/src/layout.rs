@@ -487,7 +487,7 @@ pub fn point_sources(point: &LayoutPoint) -> Vec<Uuid> {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SnapRequest {
     Endpoint {
@@ -531,7 +531,7 @@ pub fn propose_snap(project: &Project, request: &SnapRequest) -> Result<SnapProp
             (
                 if *end { object.end_m } else { object.start_m },
                 vec![*object_id],
-                "Extremidade",
+                "extremidade",
             )
         }
         SnapRequest::Alignment { axis_id, position } => {
@@ -546,7 +546,7 @@ pub fn propose_snap(project: &Project, request: &SnapRequest) -> Result<SnapProp
                     p[2],
                 ])?,
                 vec![*axis_id],
-                "Alinhamento",
+                "alinhamento",
             )
         }
         SnapRequest::Intersection {
@@ -564,7 +564,7 @@ pub fn propose_snap(project: &Project, request: &SnapRequest) -> Result<SnapProp
             (
                 resolve_point(project, &point)?,
                 point_sources(&point),
-                "Interseção",
+                "interseção",
             )
         }
         SnapRequest::Distance {
@@ -586,7 +586,7 @@ pub fn propose_snap(project: &Project, request: &SnapRequest) -> Result<SnapProp
             sources.extend(point_sources(towards));
             sources.sort();
             sources.dedup();
-            (point, sources, "Distância")
+            (point, sources, "distância")
         }
     };
     Ok(SnapProposal {
@@ -596,7 +596,7 @@ pub fn propose_snap(project: &Project, request: &SnapRequest) -> Result<SnapProp
         sources,
         creates_structural_connection: false,
         explanation: format!(
-            "{kind} geométrico. A proposta não cria vínculo estrutural, hidráulico ou elétrico."
+            "Encaixe por {kind}. A proposta não cria vínculo estrutural, hidráulico ou elétrico."
         ),
     })
 }

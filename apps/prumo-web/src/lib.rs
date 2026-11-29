@@ -30,7 +30,7 @@ mod browser {
                     export_available: false,
                     ..Default::default()
                 },
-                notice: String::new(),
+                notice: "Nenhum projeto aberto.".into(),
                 graphics_error: None,
                 rendered_revision: None,
                 rendered_selection: None,
@@ -53,6 +53,15 @@ mod browser {
         document()?
             .get_element_by_id(id)
             .ok_or_else(|| JsValue::from_str(&format!("Controle ausente: {id}")))
+    }
+    fn update_text(id: &str, text: &str) -> Result<(), JsValue> {
+        let element = element(id)?;
+        // O repaint visual não deve reanunciar a mesma mensagem em uma região viva
+        // nem substituir o texto que o leitor de tela está percorrendo.
+        if element.text_content().as_deref() != Some(text) {
+            element.set_text_content(Some(text));
+        }
+        Ok(())
     }
     fn report_error(message: String) {
         STATE.with(|state| state.borrow_mut().notice = message);
@@ -137,7 +146,15 @@ mod browser {
     fn refresh_dom() {
         let result: Result<(), JsValue> = STATE.with(|state| {
             let mut state = state.borrow_mut();
-            element("project-status")?.set_text_content(Some(&state.notice));
+            update_text("project-status", &state.notice)?;
+            update_text(
+                "graphics-status",
+                state
+                    .graphics_error
+                    .as_deref()
+                    .or(state.viewport.state.graphics_failure.as_deref())
+                    .unwrap_or_default(),
+            )?;
             let Some(project) = state.project.as_ref() else {
                 return Ok(());
             };
@@ -186,7 +203,7 @@ mod browser {
                 state.rendered_selection = selected_id;
             }
             if let Some(selected) = report.objects.iter().find(|o| o.selected) {
-                element("object-details")?.set_text_content(Some(&format!(
+                update_text("object-details", &format!(
                     "Selecionado: {}\nIdentidade: {}\n{}\n{}\nInício: {:?} m\nFim: {:?} m\nRelações analíticas: {}",
                     selected.name,
                     selected.id,
@@ -195,16 +212,10 @@ mod browser {
                     selected.start_m.as_array(),
                     selected.end_m.as_array(),
                     selected.analytical_ids.len()
-                )));
+                ))?;
             } else {
-                element("object-details")?.set_text_content(Some("Nenhuma seleção."));
+                update_text("object-details", "Nenhuma seleção.")?;
             }
-            element("graphics-status")?.set_text_content(
-                state
-                    .graphics_error
-                    .as_deref()
-                    .or(report.state.graphics_failure.as_deref()),
-            );
             Ok(())
         });
         if let Err(error) = result {
@@ -270,14 +281,38 @@ mod browser {
 
     async fn restart() -> Result<(), JsValue> {
         let canvas = element("prumo-canvas")?.dyn_into::<web_sys::HtmlCanvasElement>()?;
+        let document = document()?;
+        let textual_focus = document.active_element().and_then(|element| {
+            element.closest("#project-navigation").ok().flatten()?;
+            element.dyn_into::<web_sys::HtmlElement>().ok()
+        });
         let runner = RUNNER.with(Clone::clone);
-        runner
+        let result = runner
             .start(
                 canvas,
                 eframe::WebOptions::default(),
                 Box::new(|_| Ok(Box::new(Viewer))),
             )
-            .await?;
+            .await;
+        // WebRunner dá foco ao campo oculto do canvas ao iniciar. Devolva o
+        // foco ao controle textual sem deslocar a página ou interromper quem
+        // já mudou de controle enquanto o contexto estava sendo restaurado.
+        if let Some(focus) = textual_focus.filter(|element| element.is_connected())
+            && document.active_element().is_none_or(|active| {
+                active
+                    .closest("#project-navigation")
+                    .ok()
+                    .flatten()
+                    .is_none()
+            })
+        {
+            let options = web_sys::FocusOptions::new();
+            options.set_prevent_scroll(true);
+            if let Err(error) = focus.focus_with_options(&options) {
+                web_sys::console::warn_1(&error);
+            }
+        }
+        result?;
         STATE.with(|state| state.borrow_mut().graphics_error = None);
         if STATE.with(|state| state.borrow().project.is_some()) {
             apply(ViewCommand::RestoreGraphics {})?;
@@ -409,7 +444,6 @@ mod browser {
             }
             Err(error) => {
                 STATE.with(|state| state.borrow_mut().graphics_error = Some("Não foi possível iniciar a vista gráfica. A navegação textual permanece disponível.".into()));
-                element("graphics-status")?.set_text_content(Some("Não foi possível iniciar a vista gráfica. A navegação textual permanece disponível."));
                 report_error(format!("Inicialização gráfica recusada: {error:?}"));
                 Err(error)
             }

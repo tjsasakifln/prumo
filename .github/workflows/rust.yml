@@ -28,8 +28,8 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxrandr-dev libxcursor-dev libgl1-mesa-dev xvfb xauth mesa-utils
-          dpkg-query -W libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxrandr-dev libxcursor-dev libgl1-mesa-dev xvfb xauth mesa-utils
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxrandr-dev libxcursor-dev libgl1-mesa-dev xvfb xauth mesa-utils x11-utils imagemagick
+          dpkg-query -W libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxrandr-dev libxcursor-dev libgl1-mesa-dev xvfb xauth mesa-utils x11-utils imagemagick
       - name: Compilador e ambiente efetivos
         run: |
           rustup show
@@ -96,6 +96,9 @@ jobs:
         run: python scripts/generate_notices.py --check
       - name: Restaurar executáveis com o grafo de distribuição
         run: cargo build --workspace --locked
+      - name: Reabrir projeto após a perda real da tela X11 isolada
+        if: runner.os == 'Linux'
+        run: timeout 100s python scripts/verify_native_restart.py
       - name: Pacote de desenvolvimento e instalação limpa
         run: python scripts/package_dev.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

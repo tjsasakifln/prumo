@@ -81,7 +81,7 @@ async function until(callback, description, timeout = 20000) {
 
 let socket;
 let importActivation;
-const checks = [], screenshots = {};
+const checks = [], screenshots = {}, selectedGeometryPixels = {};
 const diagnostics = [];
 const locations = trace => (trace?.callFrames ?? []).slice(0, 3).map(frame => ({
   line: frame.lineNumber, column: frame.columnNumber,
@@ -134,6 +134,17 @@ try {
   await call('Emulation.setDeviceMetricsOverride', { width: 1600, height: 1800, deviceScaleFactor: 1, mobile: false });
   await call('Page.navigate', { url: `${origin}/index.html` });
   await until(() => evaluate('document.body?.getAttribute("data-prumo-ready")==="true"'), 'Rust WebRunner initialized', 120000);
+  assert.equal(await evaluate('document.getElementById("project-status").textContent'), 'Nenhum projeto aberto.');
+  await evaluate(`(() => {
+    window.prumoTextChanges = {};
+    for (const id of ['project-status', 'object-details', 'graphics-status']) {
+      window.prumoTextChanges[id] = 0;
+      new MutationObserver(records => window.prumoTextChanges[id] += records.length)
+        .observe(document.getElementById(id), { childList: true, characterData: true, subtree: true });
+    }
+    return true;
+  })()`);
+  const textChanges = () => evaluate('window.prumoTextChanges');
   await evaluate('(async () => { window.prumoTestModule = await import("./pkg/prumo_web.js"); return true; })()');
   await evaluate(`(() => {
     const button = document.getElementById('load-project');
@@ -171,6 +182,9 @@ try {
   assert.equal(imported.source_revision, fixture.revision);
   assert.equal(imported.snapshot_sha256, nativeSnapshot.sha256);
   assert.deepEqual(imported.objects.map(object => object.id), fixture.objects.map(object => object.id));
+  await delay(650);
+  assert.deepEqual(await textChanges(), { 'project-status': 1, 'object-details': 0, 'graphics-status': 0 },
+    'Only the actual import message should mutate, including across several rendered frames');
   checks.push('Native JSON identity, revision, object UUIDs and canonical snapshot match in Rust/WASM.');
 
   await evaluate('document.getElementById("previous-object").focus(); true');
@@ -207,28 +221,56 @@ try {
   assert.equal(current.snapshot_sha256, nativeSnapshot.sha256);
   assert.equal(current.state.cut, null);
   assert(!current.state.hidden_ids.includes(elevated.id));
+  const afterSelection = await textChanges();
+  assert(afterSelection['object-details'] > 0, 'Rendered selection details must change when selection changes');
+  assert((await evaluate('document.getElementById("object-details").textContent')).includes(elevated.name));
   for (const view of ['plan', 'section', 'three_d']) {
     current = await command({ action: 'set_view', view });
     assert.equal(current.state.selected_id, elevated.id);
   }
   checks.push('Tab/Enter, visible focus, object iteration, hidden selection and another floor preserve the same UUID across views.');
   checks.push('A different UUID chosen in the DOM survives 500 ms of render refresh and is selected by Enter without changing the model snapshot.');
+  await delay(650);
+  assert.deepEqual(await textChanges(), afterSelection, 'Idle frames must not replace text already exposed to assistive technology');
+  checks.push('Status and property text remain stable across repaints; actual import and selection update accessible text.');
   const accessibility = await call('Accessibility.getFullAXTree');
   for (const label of ['Abrir projeto JSON', 'Selecionar e localizar', 'Ocultar seleção', 'Restaurar vista gráfica']) {
     assert(accessibility.nodes.some(node => node.name?.value === label && !node.ignored), `Accessible label absent: ${label}`);
   }
   checks.push('Browser accessibility tree exposes the named DOM controls; no human screen-reader claim.');
-  async function screenshot(name) {
+  async function screenshot(name, inspectGeometry = false) {
     await delay(500);
     const capture = await call('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
     const bytes = Buffer.from(capture.data, 'base64');
     await writeFile(join(evidence, name), bytes);
     screenshots[name] = hash(bytes);
+    if (inspectGeometry) {
+      selectedGeometryPixels[name] = await evaluate(`(async () => {
+        const rect = document.getElementById('prumo-canvas').getBoundingClientRect();
+        const bitmap = await createImageBitmap(await (await fetch('data:image/png;base64,${capture.data}')).blob());
+        // Exclude DOM controls, outer focus outline and viewport overflow.
+        const x = Math.max(0, Math.ceil(rect.left) + 8);
+        const y = Math.max(0, Math.ceil(rect.top) + 8);
+        const w = Math.min(bitmap.width, Math.floor(rect.right) - 8) - x;
+        const h = Math.min(bitmap.height, Math.floor(rect.bottom) - 8) - y;
+        const ctx = new OffscreenCanvas(w, h).getContext('2d');
+        ctx.drawImage(bitmap, x, y, w, h, 0, 0, w, h);
+        bitmap.close();
+        const pixels = ctx.getImageData(0, 0, w, h).data;
+        let selected = 0;
+        // This exact color is used for the selected element in the Prumo viewport.
+        for (let i = 0; i < pixels.length; i += 4) {
+          if (pixels[i] === 255 && pixels[i + 1] === 210 && pixels[i + 2] === 80) selected++;
+        }
+        return selected;
+      })()`);
+    }
   }
   await screenshot('web-100.png');
   await command({ action: 'set_preferences', scale: 1.5, high_contrast: true });
   assert.equal((await report()).state.scale, 1.5);
-  await screenshot('web-150-contrast.png');
+  await screenshot('web-150-contrast.png', true);
+  assert(selectedGeometryPixels['web-150-contrast.png'] > 20, 'Missing rendered selection before context loss');
   checks.push('150% scale and high contrast set through the same Rust command; actual browser captures saved for inspection.');
   const lost = await evaluate(`(() => {
     const canvas=document.getElementById('prumo-canvas');
@@ -239,15 +281,32 @@ try {
   })()`);
   assert(lost, 'WEBGL_lose_context extension unavailable; recovery criterion is not waived.');
   await until(async () => Boolean((await report()).state.graphics_failure), 'WebGL loss observed');
+  const selectedBeforeLossNavigation = (await report()).state.selected_id;
   await evaluate('document.getElementById("next-object").focus();true');
   await enter();
-  assert((await report()).state.selected_id);
+  const selectedWhileLost = (await report()).state.selected_id;
+  assert(selectedWhileLost && selectedWhileLost !== selectedBeforeLossNavigation);
   assert.equal((await report()).snapshot_sha256, nativeSnapshot.sha256);
-  await screenshot('web-context-lost.png');
+  await screenshot('web-context-lost.png', true);
+  assert.equal(selectedGeometryPixels['web-context-lost.png'], 0, 'Lost context must not be mistaken for a rendered selection');
+  assert.equal((await textChanges())['graphics-status'], afterSelection['graphics-status'] + 1, 'Graphics loss must update the alert just once');
   await evaluate('window.prumoLoss.restoreContext(); true');
   await until(async () => !(await report()).state.graphics_failure, 'WebGL recovery observed', 30000);
   assert.equal((await report()).snapshot_sha256, nativeSnapshot.sha256);
-  checks.push('Actual WebGL context loss retains DOM navigation and model snapshot; restoration resumes the shared session.');
+  assert.equal((await report()).state.selected_id, selectedWhileLost);
+  await until(async () => {
+    await screenshot('web-restored.png', true);
+    return selectedGeometryPixels['web-restored.png'] > 20;
+  }, 'Canvas draws the preserved selection after WebGL recovery', 10000);
+  assert.equal(await evaluate('document.activeElement.id'), 'next-object', 'Graphics recovery must not steal focus from text controls');
+  assert(parseFloat(await evaluate('getComputedStyle(document.activeElement).outlineWidth')) >= 3);
+  await tab();
+  assert.equal(await evaluate('document.activeElement.id'), 'hide-object', 'Keyboard must resume from the preserved control');
+  const finalTextChanges = await textChanges();
+  assert.equal(finalTextChanges['graphics-status'], afterSelection['graphics-status'] + 2,
+    'Restoration must clear the graphics alert just once');
+  assert.equal(finalTextChanges['project-status'], 1, 'Graphics loss and restoration must not repeat the import announcement');
+  checks.push('Actual WebGL context loss retains DOM navigation and model snapshot; restoration repaints selected geometry, clears the alert once and preserves keyboard focus.');
   const rejects = await evaluate(`(() => {
     try { window.prumoTestModule.import_project('{"$serde_json::private::Number":"1"}'); return false; }
     catch { return true; }
@@ -262,7 +321,7 @@ try {
     fixture_sha256: hash(fixtureText), snapshot_sha256: nativeSnapshot.sha256,
     native_window_executed: false, browser_executed: true, human_screen_reader_tested: false,
     matching_native_capture: nativeCapture ?? null,
-    checks, screenshots,
+    checks, screenshots, selected_geometry_pixels: selectedGeometryPixels, text_mutations: finalTextChanges,
   };
   await writeFile(join(evidence, 'report.json'), JSON.stringify(result, null, 2) + '\n');
   console.log(JSON.stringify(result, null, 2));
