@@ -157,6 +157,29 @@ impl PrecalculationPanel {
         })
     }
 
+    fn release_from_saved(&mut self, release: Option<&MemberRelease>) {
+        self.release_modes = [1, 1, 1, 0, 0, 0];
+        self.release_stiffness = [1000.0; 6];
+        self.release_note = "Liberação explicitamente definida".into();
+        if let Some(release) = release {
+            for (i, freedom) in release.freedoms.iter().enumerate() {
+                self.release_modes[i] = match freedom {
+                    Freedom::Free {} => 0,
+                    Freedom::Fixed {} => 1,
+                    Freedom::Spring { stiffness_si } => {
+                        self.release_stiffness[i] = *stiffness_si;
+                        2
+                    }
+                    Freedom::CompressionOnly { stiffness_si } => {
+                        self.release_stiffness[i] = *stiffness_si;
+                        3
+                    }
+                };
+            }
+            self.release_note.clone_from(&release.justification);
+        }
+    }
+
     fn degree_inputs(
         ui: &mut egui::Ui,
         modes: &mut [u8; 6],
@@ -313,6 +336,8 @@ impl PrecalculationPanel {
         }
         ui.separator();
         ui.heading("Liberações de extremidade");
+        ui.label("Os seis graus de liberdade abaixo usam os eixos locais da barra.");
+        let former_target = (self.member, self.release_end);
         egui::ComboBox::from_label("Barra")
             .selected_text(
                 self.member
@@ -328,6 +353,12 @@ impl PrecalculationPanel {
             ui.selectable_value(&mut self.release_end, MemberEnd::Start, "Início");
             ui.selectable_value(&mut self.release_end, MemberEnd::End, "Fim");
         });
+        if former_target != (self.member, self.release_end) {
+            let selected_release = saved.releases.iter().find(|release| {
+                Some(release.member_id) == self.member && release.end == self.release_end
+            });
+            self.release_from_saved(selected_release);
+        }
         Self::degree_inputs(
             ui,
             &mut self.release_modes,
@@ -1013,5 +1044,43 @@ impl PrecalculationPanel {
             Color32::YELLOW,
             "Esta conferência não aprova esforços, estabilidade, resistência ou projeto executivo.",
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editing_a_saved_release_preserves_its_six_freedoms_and_stiffness() {
+        let mut panel = PrecalculationPanel::default();
+        let saved = MemberRelease {
+            id: Uuid::new_v4(),
+            member_id: Uuid::new_v4(),
+            end: MemberEnd::End,
+            freedoms: [
+                Freedom::Fixed {},
+                Freedom::Spring {
+                    stiffness_si: 87500.0,
+                },
+                Freedom::CompressionOnly { stiffness_si: 5.5 },
+                Freedom::Free {},
+                Freedom::Spring {
+                    stiffness_si: 123.0,
+                },
+                Freedom::Fixed {},
+            ],
+            justification: "Vínculo existente".into(),
+        };
+        panel.release_from_saved(Some(&saved));
+        assert_eq!(panel.release_note, saved.justification);
+        panel.release_note = "Nova justificativa".into();
+        assert_eq!(
+            PrecalculationPanel::freedoms(panel.release_modes, panel.release_stiffness),
+            saved.freedoms
+        );
+        panel.release_from_saved(None);
+        assert_eq!(panel.release_modes, [1, 1, 1, 0, 0, 0]);
+        assert_eq!(panel.release_stiffness, [1000.0; 6]);
     }
 }
