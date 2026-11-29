@@ -157,6 +157,97 @@ fn repair_coordinates_preserve_exponents_and_utf8_in_a_typed_command() {
 }
 
 #[test]
+fn skew_segment_interiors_respect_the_topology_tolerance_without_connecting() {
+    for angle_component in [1.0, 1e-8] {
+        for gap in [1e-7, 2e-6] {
+            let a = [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
+            let b = [[-0.8, -angle_component, gap], [1.2, angle_component, gap]];
+            // The common perpendicular is vertical, through x=0.2, y=0.
+            // The small-angle case defeats a denominator based on 1 - cos².
+            for a in [a, [a[1], a[0]]] {
+                for b in [b, [b[1], b[0]]] {
+                    for [a, b] in [[a, b], [b, a]] {
+                        assert_eq!(
+                            intersect_segments_3d(a, b).unwrap(),
+                            SpatialIntersection::None
+                        );
+                        let project = segment_fixture([a, b], 1e-6);
+                        if gap < 1e-6 {
+                            let measured = only_contact_distance(&project);
+                            assert!((measured - gap).abs() <= gap * 1e-10);
+                        } else {
+                            assert!(
+                                audit_project(&project, &GeometryFilter::default())
+                                    .unwrap()
+                                    .findings
+                                    .is_empty()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn skew_proximity_survives_rounding_of_large_endpoint_differences() {
+    let limit = 9e8_f64;
+    let ulp = limit.next_up() - limit;
+    let gap = 1e-9;
+    let a = [[-limit, -limit, 0.0], [limit, limit, 0.0]];
+    let b = [[-limit + ulp, -limit, gap], [limit, limit + ulp, gap]];
+    // The XY projections cross at (+ulp/2, +ulp/2). Neither endpoint
+    // is within the topological tolerance, and rounded directions look parallel.
+    for a in [a, [a[1], a[0]]] {
+        for b in [b, [b[1], b[0]]] {
+            for [a, b] in [[a, b], [b, a]] {
+                assert_eq!(
+                    intersect_segments_3d(a, b).unwrap(),
+                    SpatialIntersection::None
+                );
+                let project = segment_fixture([a, b], 5e-9);
+                let measured = only_contact_distance(&project);
+                assert!((measured - gap).abs() <= gap * 1e-10);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_skew_gap_with_components_on_all_three_axes_is_measured_in_three_dimensions() {
+    let a = [[-1.0, 1.0, 0.0], [1.0, -1.0, 0.0]];
+    let offset = 1e-7;
+    let b = [
+        [-1.0 - offset, -offset, -1.0 + offset],
+        [1.0 - offset, -offset, 1.0 + offset],
+    ];
+    // The common perpendicular is offset * [-1, -1, 1].
+    let expected = offset * 3.0_f64.sqrt();
+    for segments in [[a, b], [b, a]] {
+        let project = segment_fixture(segments, 1e-6);
+        let measured = only_contact_distance(&project);
+        assert!((measured - expected).abs() <= expected * 1e-9);
+    }
+}
+
+#[test]
+fn a_common_perpendicular_outside_either_segment_is_not_a_contact() {
+    let a = [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
+    let b = [[0.9, -1.0, 1e-7], [1.3, 1.0, 1e-7]];
+    // Infinite lines get within 1e-7 m at x=1.1, beyond the end of A.
+    for segments in [[a, b], [b, a]] {
+        let project = segment_fixture(segments, 1e-6);
+        assert!(
+            audit_project(&project, &GeometryFilter::default())
+                .unwrap()
+                .findings
+                .is_empty()
+        );
+    }
+}
+
+#[test]
 fn almost_touching_tip_and_segment_interior_are_reported_without_connecting_them() {
     for scale in [1e-3, 1.0, 1e3] {
         for offset in [0.0, 1e-7] {
