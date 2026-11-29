@@ -206,6 +206,44 @@ class Windows:
         finally:
             self.kernel.CloseHandle(proc)
 
+    def capture(self, file):
+        expect(self.target and self.user.GetForegroundWindow() == self.target,
+               'Somente a janela ativa de ensaio pode ser capturada.')
+        capture = """
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing,System.Windows.Forms
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class PrumoWindow {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct RECT { public int Left, Top, Right, Bottom; }
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT r);
+}
+'@
+$hwnd=[IntPtr]::new([Int64]$env:PRUMO_EVIDENCE_HWND)
+if ([PrumoWindow]::GetForegroundWindow() -ne $hwnd) { throw 'Janela diferente em primeiro plano' }
+$r=New-Object PrumoWindow+RECT
+if (-not [PrumoWindow]::GetWindowRect($hwnd,[ref]$r)) { throw 'Janela sem limites' }
+$window=[Drawing.Rectangle]::FromLTRB($r.Left,$r.Top,$r.Right,$r.Bottom)
+$b=[Drawing.Rectangle]::Intersect($window,[Windows.Forms.SystemInformation]::VirtualScreen)
+if ($b.Width -le 0 -or $b.Height -le 0) { throw 'Janela fora da tela' }
+$bitmap=[Drawing.Bitmap]::new($b.Width,$b.Height)
+try {
+  $g=[Drawing.Graphics]::FromImage($bitmap)
+  try { $g.CopyFromScreen($b.Location,[Drawing.Point]::Empty,$b.Size) }
+  finally { $g.Dispose() }
+  $bitmap.Save($env:PRUMO_EVIDENCE_PNG,[Drawing.Imaging.ImageFormat]::Png)
+}
+finally { $bitmap.Dispose() }
+"""
+        env = dict(os.environ, PRUMO_EVIDENCE_HWND=str(self.target), PRUMO_EVIDENCE_PNG=str(file))
+        subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', capture],
+                       env=env, check=True, timeout=18, creationflags=subprocess.CREATE_NO_WINDOW)
+        expect(file.is_file(), 'A imagem da janela não foi gravada.')
+        return file.name
+
 
 class Spoken:
     def __init__(self, win, file, audit):
@@ -314,8 +352,8 @@ def prepare(binary, fixture):
     return [o['id'] for o in model['project']['objects']]
 
 
-def same_view_desktop(speech):
-    speech.go([HIGH, 'Visível'])
+def same_view_desktop(speech, backward=False):
+    speech.go([HIGH, 'Visível'], key=('shift', 'tab') if backward else ('tab',))
     speech.key('enter')
     speech.go([HIGH, 'Selecionado', 'Visível'])
     speech.go('Ocultar seleção')
@@ -333,7 +371,8 @@ def desktop_tests(exe, fixture, speech, result, mesa_record):
                     'MESA_LOADER_DRIVER_OVERRIDE', 'GALLIUM_OVERRIDE_CPU_CAPS', 'GALLIUM_NOSSE',
                     'LP_FORCE_SSE2'):
             env.pop(key, None)
-        env.update(GALLIUM_DRIVER='llvmpipe', LIBGL_ALWAYS_SOFTWARE='1')
+        env.update(GALLIUM_DRIVER='llvmpipe', LIBGL_ALWAYS_SOFTWARE='1',
+                   GLUTIN_WGL_OPENGL_DLL=str(exe.parent / 'opengl32.dll'))
     app = subprocess.Popen([str(exe), '--project', str(fixture)], env=env)
     try:
         speech.win.focus(app.pid, 'Prumo | Projeto BIM')
@@ -348,7 +387,10 @@ def desktop_tests(exe, fixture, speech, result, mesa_record):
         speech.go('Árvore de objetos e seleção', current=False)
         speech.key('enter')
         same_view_desktop(speech)
-        result['desktop-100'] = {'passed': True, 'idle_speech': speech.idle()}
+        result['desktop-100'] = {
+            'passed': True, 'idle_speech': speech.idle(),
+            'focus_capture': speech.win.capture(speech.file.parent / 'desktop-100-focus.png'),
+        }
         speech.stage = 'desktop-150-alto-contraste'
         speech.go('Acessibilidade e ajuda')
         speech.key('enter')
@@ -356,8 +398,11 @@ def desktop_tests(exe, fixture, speech, result, mesa_record):
         speech.key('space')
         speech.go('150')
         speech.key('enter')
-        same_view_desktop(speech)
-        result['desktop-150-alto-contraste'] = {'passed': True, 'idle_speech': speech.idle()}
+        same_view_desktop(speech, backward=True)
+        result['desktop-150-alto-contraste'] = {
+            'passed': True, 'idle_speech': speech.idle(),
+            'focus_capture': speech.win.capture(speech.file.parent / 'desktop-150-focus.png'),
+        }
         speech.stage = 'exportar-para-chrome'
         speech.go('Exportar projeto para vista web')
         speech.key('enter')
@@ -501,7 +546,9 @@ def browser_tests(web, bridge, speech, result, scratch, original):
                        'A identidade da peça mudou ao ocultar/localizar.')
                 return {'passed': True, 'ocultar_fala': hidden_speech,
                         'localizar_fala': revealed_speech, 'oculto': hidden, 'revelado': revealed,
-                        'idle_speech': speech.idle()}
+                        'idle_speech': speech.idle(),
+                        'focus_capture': speech.win.capture(
+                            speech.file.parent / f'chrome-{int(scale*100)}-focus.png')}
 
             result['chrome-100'] = hide_and_relocate(1., False)
             speech.stage = 'chrome-150-alto-contraste'

@@ -45,7 +45,15 @@ for file in "$work/packages/"*.pkg.tar.zst; do
     url="$official/$name"
     # Detached signatures are verified against the vendor's trusted MSYS2 keyring.
     curl --fail --silent --show-error --location --retry 2 --max-time 45 "$url.sig" --output "$file.sig"
-    pacman-key --gpgdir "$work/keyring" --verify "$file.sig" "$file" 2>&1 | tee -a "$evidence/mesa-signatures.log"
+    # pacman already verifies the repo signature and package integrity. Check
+    # the detached signature again with GnuPG's read-only verification command
+    # against the same initialized vendor trust database.
+    gpg --homedir "$work/keyring" --batch --no-tty --no-auto-key-retrieve \
+        --no-auto-check-trustdb --status-fd 1 --verify "$file.sig" "$file" \
+        >"$work/signature-current.log" 2>&1
+    cat "$work/signature-current.log" >>"$evidence/mesa-signatures.log"
+    grep -q '^\[GNUPG:\] VALIDSIG ' "$work/signature-current.log"
+    grep -Eq '^\[GNUPG:\] TRUST_(FULLY|ULTIMATE) ' "$work/signature-current.log"
     hash="$(sha256sum "$file" | cut -d ' ' -f1)"
     ver="$(tar -xOf "$file" .PKGINFO | awk -F ' = ' '$1 == "pkgver" { print $2 }')"
     [ -n "$ver" ]
