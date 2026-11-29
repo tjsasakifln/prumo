@@ -1,0 +1,82 @@
+name: Diagnóstico Mesa PRU-011 com NVDA Windows
+on:
+  push:
+    branches: [test/pru011-nvda-mesa]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  nvda:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: "1"
+      PRU011_PACKAGES_RUN: "46306966641"
+      PRU011_SOURCE_COMMIT: "5e78d27517b588a5753d78bd72f0b675706587a3"
+      PRU011_NATIVE_SHA: "2d79cec0742b056b467cab991a380edde278366ae95330286097ee4fa19b1772"
+      PRU011_WEB_SHA: "b304a4aede4c42949f079f7cbe046b9dfae82ff92a243ac58fb1df09296db08c"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Conferir se o Windows tem desktop interativo
+        run: |
+          New-Item -ItemType Directory -Force (Join-Path $env:RUNNER_TEMP 'pru011-evidence') | Out-Null
+          python scripts/verify_nvda_pru011.py --preflight --out (Join-Path $env:RUNNER_TEMP 'pru011-evidence')
+      - name: Baixar os pacotes exatos do novo candidato
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $native = Join-Path $env:RUNNER_TEMP 'pru011-native-input'
+          $web = Join-Path $env:RUNNER_TEMP 'pru011-web-input'
+          if ($env:PRU011_PACKAGES_RUN -notmatch '^[0-9]+$' -or
+              $env:PRU011_SOURCE_COMMIT -notmatch '^[0-9a-f]{40}$' -or
+              $env:PRU011_NATIVE_SHA -notmatch '^[0-9a-f]{64}$' -or
+              $env:PRU011_WEB_SHA -notmatch '^[0-9a-f]{64}$') { throw 'Identidade do novo candidato ainda não fixada' }
+          gh run download $env:PRU011_PACKAGES_RUN --repo tjsasakifln/prumo --name prumo-windows-2025 --dir $native
+          if ($LASTEXITCODE) { throw 'Não foi possível recuperar o pacote Windows do novo candidato' }
+          gh run download $env:PRU011_PACKAGES_RUN --repo tjsasakifln/prumo --name prumo-ubuntu-24.04 --dir $web
+          if ($LASTEXITCODE) { throw 'Não foi possível recuperar o pacote web do novo candidato' }
+      - name: Preparar Mesa assinado em pasta temporária do ensaio
+        continue-on-error: true
+        run: |
+          & 'C:\msys64\usr\bin\bash.exe' -lc 'cd "$(cygpath -au "$GITHUB_WORKSPACE")" && bash ./scripts/prepare_mesa_pru011.sh "$RUNNER_TEMP/pru011-mesa" "$RUNNER_TEMP/pru011-evidence"'
+          if ($LASTEXITCODE) { throw 'Mesa app-local indisponível. O Chrome ainda será ensaiado' }
+      - name: Preparar cópia portátil oficial do NVDA
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'nvda_2026.3.1.exe'
+          $reader = Join-Path $env:RUNNER_TEMP 'pru011-nvda'
+          $evidence = Join-Path $env:RUNNER_TEMP 'pru011-evidence'
+          curl.exe --fail --silent --show-error --location --output $installer https://download.nvaccess.org/releases/2026.3.1/nvda_2026.3.1.exe
+          if ($LASTEXITCODE) { throw 'Falha ao baixar a versão oficial do NVDA' }
+          $signature = Get-AuthenticodeSignature -FilePath $installer
+          $signatureRecord = @{
+            sha256 = (Get-FileHash -Algorithm SHA256 $installer).Hash
+            status = $signature.Status.ToString()
+            signer = $signature.SignerCertificate.Subject
+          }
+          $signatureRecord | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $evidence 'nvda-installer.json')
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'NV Access') { throw 'Assinatura NV Access não confirmada' }
+          Start-Service Audiosrv -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath $installer -ArgumentList @('--create-portable-silent', "--portable-path=`"$reader`"", '--minimal') -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or -not (Test-Path (Join-Path $reader 'nvda.exe'))) { throw "Falha ao criar cópia portátil do NVDA. ExitCode $($p.ExitCode)" }
+      - name: Sondar o desktop com NVDA e Mesa app-local
+        run: |
+          $evidence = Join-Path $env:RUNNER_TEMP 'pru011-evidence'
+          $native = Join-Path $env:RUNNER_TEMP 'pru011-native-input/prumo-development-windows-x86_64.zip'
+          $web = Join-Path $env:RUNNER_TEMP 'pru011-web-input/prumo-web-development.zip'
+          $nvda = Join-Path $env:RUNNER_TEMP 'pru011-nvda/nvda.exe'
+          $mesaArgs = @()
+          $mesa = Join-Path $env:RUNNER_TEMP 'pru011-mesa/unpacked/ucrt64/bin'
+          $mesaHashes = Join-Path $evidence 'mesa-dlls.sha256'
+          if ((Test-Path (Join-Path $mesa 'opengl32.dll')) -and (Test-Path $mesaHashes)) {
+            $mesaArgs = @('--mesa-dlls', $mesa, '--mesa-hashes', $mesaHashes)
+          }
+          python scripts/verify_nvda_pru011.py --native $native --web $web --nvda $nvda --out $evidence --commit $env:PRU011_SOURCE_COMMIT --native-sha256 $env:PRU011_NATIVE_SHA --web-sha256 $env:PRU011_WEB_SHA @mesaArgs --native-only
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: prumo-nvda-mesa-baseline
+          path: ${{ runner.temp }}/pru011-evidence/
+          if-no-files-found: error
+          retention-days: 30
