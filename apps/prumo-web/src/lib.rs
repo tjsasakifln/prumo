@@ -12,6 +12,12 @@ mod browser {
     use wasm_bindgen::{JsCast, prelude::*};
 
     type EventListener = Closure<dyn FnMut(web_sys::Event)>;
+    const DOM_SCALES: [(&str, f64); 4] = [
+        ("scale-100", 1.0),
+        ("scale-125", 1.25),
+        ("scale-150", 1.5),
+        ("scale-200", 2.0),
+    ];
 
     struct WebState {
         project: Option<Project>,
@@ -86,8 +92,11 @@ mod browser {
             let mut state = state.borrow_mut();
             state.viewport.state.synchronize(&project);
             state.viewport.state.graphics_failure = state.graphics_error.clone();
+            state.notice = format!(
+                "Projeto aberto. Consulta de modelagem, sem cálculo. {}. Revisão {}.",
+                project.name, project.revision
+            );
             state.project = Some(project);
-            state.notice = "Projeto aberto. Consulta de modelagem, sem cálculo.".into();
             state.rendered_revision = None;
         });
         refresh_dom();
@@ -143,6 +152,65 @@ mod browser {
         })
     }
 
+    fn reflect_attribute(
+        element: &web_sys::Element,
+        name: &str,
+        value: &str,
+    ) -> Result<(), JsValue> {
+        if element.get_attribute(name).as_deref() != Some(value) {
+            element.set_attribute(name, value)?;
+        }
+        Ok(())
+    }
+
+    fn reflect_preferences(view: &prumo_domain::view::ViewState) -> Result<(), JsValue> {
+        let appearance = element("view-appearance")?;
+        if appearance.has_attribute("disabled") {
+            appearance.remove_attribute("disabled")?;
+        }
+        let contrast = if view.high_contrast { "true" } else { "false" };
+        reflect_attribute(&element("high-contrast")?, "aria-pressed", contrast)?;
+        for (id, scale) in DOM_SCALES {
+            let pressed = if (view.scale - scale).abs() < 1e-9 {
+                "true"
+            } else {
+                "false"
+            };
+            reflect_attribute(&element(id)?, "aria-pressed", pressed)?;
+        }
+        if let Some(body) = document()?.body() {
+            reflect_attribute(body.as_ref(), "data-high-contrast", contrast)?;
+            let font_size = format!("{}%", view.scale * 100.0);
+            if body.style().get_property_value("font-size")? != font_size {
+                body.style().set_property("font-size", &font_size)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn set_preferences(scale: Option<f64>) {
+        let command = STATE.with(|state| {
+            let state = state.borrow();
+            let view = &state.viewport.state;
+            ViewCommand::SetPreferences {
+                scale: scale.unwrap_or(view.scale),
+                high_contrast: if scale.is_none() {
+                    !view.high_contrast
+                } else {
+                    view.high_contrast
+                },
+            }
+        });
+        match apply(command) {
+            Ok(_) => refresh_dom(),
+            Err(error) => report_error(
+                error
+                    .as_string()
+                    .unwrap_or_else(|| "Ajuste da vista recusado.".into()),
+            ),
+        }
+    }
+
     fn refresh_dom() {
         let result: Result<(), JsValue> = STATE.with(|state| {
             let mut state = state.borrow_mut();
@@ -163,18 +231,7 @@ mod browser {
                 .state
                 .report(project)
                 .map_err(|e| JsValue::from_str(&e.to_string()))?;
-            if let Some(body) = document()?.body() {
-                body.set_attribute(
-                    "data-high-contrast",
-                    if report.state.high_contrast {
-                        "true"
-                    } else {
-                        "false"
-                    },
-                )?;
-                body.style()
-                    .set_property("font-size", &format!("{}%", report.state.scale * 100.0))?;
-            }
+            reflect_preferences(&report.state)?;
             let key = (project.id.to_string(), project.revision);
             let list = element("object-list")?.dyn_into::<web_sys::HtmlSelectElement>()?;
             let revision_changed = state.rendered_revision.as_ref() != Some(&key);
@@ -203,18 +260,27 @@ mod browser {
                 state.rendered_selection = selected_id;
             }
             if let Some(selected) = report.objects.iter().find(|o| o.selected) {
-                update_text("object-details", &format!(
-                    "Selecionado: {}\nIdentidade: {}\n{}\n{}\nInício: {:?} m\nFim: {:?} m\nRelações analíticas: {}",
-                    selected.name,
-                    selected.id,
-                    selected.visibility_reason,
-                    selected.status,
-                    selected.start_m.as_array(),
-                    selected.end_m.as_array(),
-                    selected.analytical_ids.len()
-                ))?;
+                update_text(
+                    "selection-status",
+                    &format!(
+                        "Selecionado: {}. {}.",
+                        selected.name, selected.visibility_reason
+                    ),
+                )?;
+                update_text(
+                    "object-details",
+                    &format!(
+                        "Identidade: {}\n{}\nInício: {:?} m\nFim: {:?} m\nRelações analíticas: {}",
+                        selected.id,
+                        selected.status,
+                        selected.start_m.as_array(),
+                        selected.end_m.as_array(),
+                        selected.analytical_ids.len()
+                    ),
+                )?;
             } else {
-                update_text("object-details", "Nenhuma seleção.")?;
+                update_text("selection-status", "Nenhuma peça selecionada.")?;
+                update_text("object-details", "")?;
             }
             Ok(())
         });
@@ -230,6 +296,61 @@ mod browser {
     ) -> Result<(), JsValue> {
         let closure = Closure::wrap(Box::new(callback) as Box<dyn FnMut(web_sys::Event)>);
         element(id)?.add_event_listener_with_callback(event, closure.as_ref().unchecked_ref())?;
+        LISTENERS.with(|listeners| listeners.borrow_mut().push(closure));
+        Ok(())
+    }
+
+    fn focus_without_scroll(element: web_sys::HtmlElement) -> Result<(), JsValue> {
+        let options = web_sys::FocusOptions::new();
+        options.set_prevent_scroll(true);
+        element.focus_with_options(&options)
+    }
+
+    fn focus_text_control(id: &str) -> Result<(), JsValue> {
+        element(id)?.dyn_into::<web_sys::HtmlElement>()?.focus()
+    }
+
+    fn is_viewport_element(element: &web_sys::Element) -> bool {
+        // WebRunner insere seu campo de entrada invisível logo após o canvas.
+        element
+            .matches("#prumo-canvas, #prumo-canvas + input[type=text]")
+            .unwrap_or(false)
+    }
+
+    fn listen_viewport_exit() -> Result<(), JsValue> {
+        let callback = |event: web_sys::Event| {
+            let Some(key) = event.dyn_ref::<web_sys::KeyboardEvent>() else {
+                return;
+            };
+            if key.alt_key() || key.ctrl_key() || key.meta_key() || key.is_composing() {
+                return;
+            }
+            let target = match (key.key().as_str(), key.shift_key()) {
+                ("Escape", false) => "project-file",
+                ("Tab", true) => "restore-graphics",
+                _ => return,
+            };
+            if !key
+                .target()
+                .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+                .is_some_and(|element| is_viewport_element(&element))
+            {
+                return;
+            }
+            // eframe consome Tab dentro da vista. Preserve a navegação interna
+            // com Tab, mas permita saída explícita antes do handler gráfico.
+            event.prevent_default();
+            event.stop_propagation();
+            if let Err(error) = focus_text_control(target) {
+                web_sys::console::warn_1(&error);
+            }
+        };
+        let closure = Closure::wrap(Box::new(callback) as Box<dyn FnMut(web_sys::Event)>);
+        document()?.add_event_listener_with_callback_and_bool(
+            "keydown",
+            closure.as_ref().unchecked_ref(),
+            true,
+        )?;
         LISTENERS.with(|listeners| listeners.borrow_mut().push(closure));
         Ok(())
     }
@@ -279,7 +400,7 @@ mod browser {
         }
     }
 
-    async fn restart() -> Result<(), JsValue> {
+    async fn restart(opening: bool) -> Result<(), JsValue> {
         let canvas = element("prumo-canvas")?.dyn_into::<web_sys::HtmlCanvasElement>()?;
         let document = document()?;
         let textual_focus = document.active_element().and_then(|element| {
@@ -294,21 +415,25 @@ mod browser {
                 Box::new(|_| Ok(Box::new(Viewer))),
             )
             .await;
-        // WebRunner dá foco ao campo oculto do canvas ao iniciar. Devolva o
-        // foco ao controle textual sem deslocar a página ou interromper quem
-        // já mudou de controle enquanto o contexto estava sendo restaurado.
-        if let Some(focus) = textual_focus.filter(|element| element.is_connected())
-            && document.active_element().is_none_or(|active| {
-                active
-                    .closest("#project-navigation")
-                    .ok()
-                    .flatten()
-                    .is_none()
-            })
-        {
-            let options = web_sys::FocusOptions::new();
-            options.set_prevent_scroll(true);
-            if let Err(error) = focus.focus_with_options(&options) {
+        // WebRunner dá foco ao campo oculto ao iniciar. Abra a navegação pelo
+        // arquivo, ou preserve o controle que a pessoa usava ao restaurar.
+        let active = document.active_element();
+        if active.as_ref().is_none_or(|active| {
+            active
+                .closest("#project-navigation")
+                .ok()
+                .flatten()
+                .is_none()
+        }) {
+            let restored =
+                if let Some(focus) = textual_focus.filter(|element| element.is_connected()) {
+                    focus_without_scroll(focus)
+                } else if opening && active.as_ref().is_some_and(is_viewport_element) {
+                    focus_text_control("project-file")
+                } else {
+                    Ok(())
+                };
+            if let Err(error) = restored {
                 web_sys::console::warn_1(&error);
             }
         }
@@ -323,6 +448,7 @@ mod browser {
 
     #[wasm_bindgen(start)]
     pub async fn start() -> Result<(), JsValue> {
+        listen_viewport_exit()?;
         listen("project-file", "change", |_| {
             let input = element("project-file").and_then(|e| {
                 e.dyn_into::<web_sys::HtmlInputElement>()
@@ -408,6 +534,10 @@ mod browser {
                 }
             })?;
         }
+        listen("high-contrast", "click", |_| set_preferences(None))?;
+        for (id, scale) in DOM_SCALES {
+            listen(id, "click", move |_| set_preferences(Some(scale)))?;
+        }
         listen("prumo-canvas", "webglcontextlost", |event| {
             event.prevent_default();
             STATE.with(|state| {
@@ -428,13 +558,13 @@ mod browser {
         ] {
             listen(id, event, |_| {
                 wasm_bindgen_futures::spawn_local(async {
-                    if let Err(error) = restart().await {
+                    if let Err(error) = restart(false).await {
                         report_error(format!("Restauração gráfica recusada: {error:?}"));
                     }
                 })
             })?;
         }
-        match restart().await {
+        match restart(true).await {
             Ok(()) => {
                 document()?
                     .body()
