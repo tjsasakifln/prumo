@@ -514,7 +514,7 @@ const result = await new Promise((resolve, reject) => {
   });
   ws.addEventListener('error', reject, {once: true});
   ws.send(JSON.stringify({id: 1, method: 'Runtime.evaluate', params: {
-    expression: "import(new URL('./pkg/prumo_web.js', document.location.href)).then(m => ({ report: JSON.parse(m.view_report()), focused: document.activeElement?.id || null, canvasFocus: !!document.activeElement?.matches('#prumo-canvas, #prumo-canvas + input[type=text]') }))",
+    expression: "import(new URL('./pkg/prumo_web.js', document.location.href)).then(m => ({ report: document.getElementById('view-appearance').disabled ? null : JSON.parse(m.view_report()), focused: document.activeElement?.id || null, canvasFocus: !!document.activeElement?.matches('#prumo-canvas, #prumo-canvas + input[type=text]') }))",
     awaitPromise: true, returnByValue: true
   }}));
 });
