@@ -24,7 +24,8 @@ from verify_native_restart import basis, mcp, sha, stop
 
 LOW, HIGH = 'Viga térrea', 'Viga superior'
 K = dict(tab=0x09, enter=0x0D, shift=0x10, ctrl=0x11, alt=0x12, esc=0x1B, space=0x20,
-         end=0x23, home=0x24, up=0x26, down=0x28, insert=0x2D, v=0x56, plus=0xBB, zero=0x30)
+         end=0x23, home=0x24, up=0x26, down=0x28, capslock=0x14, b=0x42, v=0x56,
+         plus=0xBB, zero=0x30)
 
 
 def expect(value, problem):
@@ -180,8 +181,22 @@ class Windows:
         expect(self.target and self.user.GetForegroundWindow() == self.target,
                'A janela esperada perdeu foco. Nenhuma tecla enviada a outra janela.')
         def event(key, up):
-            flags = (1 if key == 'insert' else 0) | (2 if up else 0)
-            return Input(1, Payload(key=Keyboard(K[key], 0, flags, 0, 0)))
+            if key == 'capslock':
+                return Input(1, Payload(key=Keyboard(0, 0x3A, 0x0008 | (2 if up else 0), 0, 0)))
+            return Input(1, Payload(key=Keyboard(K[key], 0, 2 if up else 0, 0, 0)))
+        if chord[0] == 'capslock':
+            # Não agrupe pressionar/soltar o modificador no mesmo instante.
+            down, up = event('capslock', False), event('capslock', True)
+            expect(self.user.SendInput(1, ctypes.byref(down), ctypes.sizeof(Input)) == 1,
+                   'O modificador NVDA não foi pressionado.')
+            try:
+                time.sleep(.1)
+                self.key(*chord[1:])
+                time.sleep(.1)
+            finally:
+                expect(self.user.SendInput(1, ctypes.byref(up), ctypes.sizeof(Input)) == 1,
+                       'O modificador NVDA não foi solto.')
+            return
         events = [event(k, False) for k in chord] + [event(k, True) for k in reversed(chord)]
         batch = (Input * len(events))(*events)
         count = self.user.SendInput(len(events), batch, ctypes.sizeof(Input))
@@ -532,7 +547,7 @@ def chrome_focus_observed(speech, profile, url, target, label, allow_mode_change
             if position == target:
                 if not any(terms(row, [label]) for row in speech.last):
                     # A pessoa pode consultar o foco; nunca movê-lo com CDP/UIA.
-                    cursor = speech.key('insert', 'tab', delay=1.2)
+                    cursor = speech.key('capslock', 'tab', delay=1.2)
                     observe('NVDA+Tab')
                     speech.said([label], cursor)
                 return True
@@ -546,12 +561,36 @@ def chrome_focus_observed(speech, profile, url, target, label, allow_mode_change
     if seek():
         return {'used_nvda_focus_mode_shortcut': False}
     if allow_mode_change:
-        # Forma documentada de alternar modos no NVDA, com teclado real.
-        cursor = speech.key('insert', 'space', delay=1.4)
-        observe('NVDA+Espaço')
+        def go_to_button(chord=('shift', 'tab')):
+            for _ in range(9):
+                where = observe('sondagem do botão')
+                if where == 'select-object':
+                    return
+                action = ('tab',) if where == 'object-list' else chord
+                speech.key(*action, delay=.85)
+                observe('+'.join(action))
+            raise RuntimeError('Não retornou a Selecionar e localizar antes de alternar o NVDA.')
+
+        trace = {}
+        if target == 'high-contrast':
+            go_to_button()
+            speech.key('b', delay=1.15)
+            trace['b_from_select'] = {'focus': observe('B'), 'nvda': speech.last}
+            go_to_button()
+            speech.key('space', delay=1.15)
+            trace['space_on_visible_selection'] = {'focus': observe('Espaço'), 'nvda': speech.last}
+            speech.key('tab', delay=.9)
+            trace['tab_after_space'] = {'focus': observe('Tab após Espaço'), 'nvda': speech.last}
+            go_to_button()
+        # O perfil deste ensaio escolhe Caps Lock como modificador NVDA.
+        cursor = speech.key('capslock', 'space', delay=1.4)
+        observe('CapsLock+Espaço (NVDA+Espaço)')
         mode = speech.rows(cursor)
+        expect(any(terms(row, ['Modo de foco']) for row in mode),
+               f'A alternância NVDA não confirmou Modo de foco: {mode!r}')
         if seek():
-            return {'used_nvda_focus_mode_shortcut': True, 'nvda_on_mode_change': mode}
+            return {'used_nvda_focus_mode_shortcut': True, 'nvda_on_mode_change': mode,
+                    'default_mode_comparison': trace}
     raise RuntimeError(f'Não foi possível atingir {label} pelo teclado. Consulte a sequência de foco e fala.')
 
 
@@ -665,7 +704,7 @@ def run(opt, win, preflight):
             (profile / 'nvda.ini').write_text(
                 '[general]\nlanguage = pt_BR\nsaveConfigurationOnExit = False\n'
                 'showWelcomeDialogAtStartup = False\n[speech]\nsynth = espeak\n'
-                '[keyboard]\nspeakTypedCharacters = 0\nspeakTypedWords = 0\n'
+                '[keyboard]\nNVDAModifierKeys = 1\nspeakTypedCharacters = 0\nspeakTypedWords = 0\n'
                 '[virtualBuffers]\npassThroughAudioIndication = False\n',
                 encoding='utf-8')
             reader = subprocess.Popen([str(opt.nvda), f'--config-path={profile}', f'--log-file={log}',
