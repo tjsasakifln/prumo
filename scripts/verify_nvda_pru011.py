@@ -23,9 +23,12 @@ import zipfile
 from verify_native_restart import basis, mcp, sha, stop
 
 LOW, HIGH = 'Viga térrea', 'Viga superior'
-K = dict(tab=0x09, enter=0x0D, shift=0x10, ctrl=0x11, alt=0x12, esc=0x1B, space=0x20,
-         end=0x23, home=0x24, up=0x26, down=0x28, capslock=0x14, b=0x42, v=0x56,
-         plus=0xBB, zero=0x30)
+# Códigos físicos set 1. O bit E0 marca as teclas do grupo de navegação separado.
+SCAN = dict(tab=0x0F, enter=0x1C, shift=0x2A, ctrl=0x1D, alt=0x38, esc=0x01, space=0x39,
+            end=0xE04F, home=0xE047, up=0xE048, down=0xE050, capslock=0x3A,
+            b=0x30, v=0x2F, plus=0x0D, zero=0x0B, f2=0x3C)
+MODIFIER_VK = dict(shift_left=0xA0, shift_right=0xA1, ctrl_left=0xA2, ctrl_right=0xA3,
+                   alt_left=0xA4, alt_right=0xA5, capslock=0x14)
 
 
 def expect(value, problem):
@@ -93,6 +96,8 @@ class Windows:
         self.user.GetWindowThreadProcessId.argtypes = [W.HWND, ctypes.POINTER(W.DWORD)]
         self.user.SendInput.argtypes = [W.UINT, ctypes.POINTER(Input), ctypes.c_int]
         self.user.SendInput.restype = W.UINT
+        self.user.GetAsyncKeyState.argtypes = [W.INT]
+        self.user.GetAsyncKeyState.restype = ctypes.c_short
         self.kernel.ProcessIdToSessionId.argtypes = [W.DWORD, ctypes.POINTER(W.DWORD)]
         self.kernel.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
         self.kernel.OpenProcess.restype = W.HANDLE
@@ -177,30 +182,31 @@ class Windows:
                  f'Window manager não liberou foco de primeiro plano: {title}')
         self.target = hwnd
 
+    def modifiers(self):
+        return {key: bool(self.user.GetAsyncKeyState(vk) & 0x8000)
+                for key, vk in MODIFIER_VK.items()}
+
     def key(self, *chord):
         expect(self.target and self.user.GetForegroundWindow() == self.target,
                'A janela esperada perdeu foco. Nenhuma tecla enviada a outra janela.')
+
         def event(key, up):
-            if key == 'capslock':
-                return Input(1, Payload(key=Keyboard(0, 0x3A, 0x0008 | (2 if up else 0), 0, 0)))
-            return Input(1, Payload(key=Keyboard(K[key], 0, 2 if up else 0, 0, 0)))
-        if chord[0] == 'capslock':
-            # Não agrupe pressionar/soltar o modificador no mesmo instante.
-            down, up = event('capslock', False), event('capslock', True)
-            expect(self.user.SendInput(1, ctypes.byref(down), ctypes.sizeof(Input)) == 1,
-                   'O modificador NVDA não foi pressionado.')
-            try:
-                time.sleep(.1)
-                self.key(*chord[1:])
-                time.sleep(.1)
-            finally:
-                expect(self.user.SendInput(1, ctypes.byref(up), ctypes.sizeof(Input)) == 1,
-                       'O modificador NVDA não foi solto.')
-            return
-        events = [event(k, False) for k in chord] + [event(k, True) for k in reversed(chord)]
-        batch = (Input * len(events))(*events)
-        count = self.user.SendInput(len(events), batch, ctypes.sizeof(Input))
-        expect(count == len(events), f'SendInput incompleto ({count}/{len(events)}).')
+            scan = SCAN[key]
+            flags = 0x0008 | (0x0001 if scan > 0xFF else 0) | (0x0002 if up else 0)
+            value = Input(1, Payload(key=Keyboard(0, scan & 0xFF, flags, 0, 0)))
+            expect(self.user.SendInput(1, ctypes.byref(value), ctypes.sizeof(Input)) == 1,
+                   f'SendInput não registrou o scan code físico {key} ({"soltar" if up else "pressionar"}).')
+            # Eventos separados e com pausa permitem que o hook do leitor termine cada um.
+            time.sleep(.065)
+
+        down = []
+        try:
+            for key in chord:
+                event(key, False)
+                down.append(key)
+        finally:
+            for key in reversed(down):
+                event(key, True)
 
     def loaded_libraries(self, pid, names):
         proc = self.kernel.OpenProcess(0x0410, False, pid)
@@ -271,22 +277,39 @@ class Spoken:
     def position(self):
         return self.file.stat().st_size if self.file.exists() else 0
 
-    def rows(self, cursor=0):
+    def log_rows(self, cursor=0):
         if not self.file.exists():
             return []
         with self.file.open('rb') as stream:
             stream.seek(cursor)
-            return [line.strip() for line in stream.read().decode('utf-8-sig', 'replace').splitlines()
-                    if line.lstrip().startswith('Speaking ')]
+            return stream.read().decode('utf-8-sig', 'replace').splitlines()
+
+    def rows(self, cursor=0):
+        return [line.strip() for line in self.log_rows(cursor) if line.lstrip().startswith('Speaking ')]
+
+    def keyboard_input(self, cursor=0):
+        return [match.group(1).strip().casefold() for line in self.log_rows(cursor)
+                if (match := re.search(r'Input: kb\([^)]*\):([^\r\n]+)', line))]
 
     def key(self, *chord, delay=.62):
         offset = self.position()
+        before = self.win.modifiers()
         self.win.key(*chord)
         time.sleep(delay)
+        after = self.win.modifiers()
         self.last = self.rows(offset)
+        inputs = self.keyboard_input(offset)
+        label = '+'.join(chord)
         with self.audit.open('a', encoding='utf-8') as log:
-            log.write(json.dumps(dict(stage=self.stage, key='+'.join(chord),
-                                      speech=self.last), ensure_ascii=False) + '\n')
+            log.write(json.dumps(dict(stage=self.stage, key=label, nvda_keyboard_inputs=inputs,
+                                      windows_modifiers_before=before, windows_modifiers_after=after,
+                                      event_source='Windows SendInput scan codes', speech=self.last),
+                                 ensure_ascii=False) + '\n')
+        expect(not any(before.values()) and not any(after.values()),
+               f'Modificador pressionado fora da ação {label}: antes={before}, depois={after}.')
+        if 'shift' not in chord:
+            expect(not any('shift' in key.split('+') for key in inputs),
+                   f'O NVDA leu Shift em uma ação sem Shift ({label}): {inputs!r}.')
         return offset
 
     def said(self, words, cursor, timeout=7):
@@ -618,6 +641,27 @@ def browser_tests(web, bridge, speech, result, scratch, original):
             speech.stage = 'chrome-100-importar'
             clipboard_fixture(bridge)
             speech.go('Projeto JSON copiado do Prumo', current=False)
+            # O próprio NVDA precisa distinguir Shift+Tab de um Tab posterior, além do estado no OS.
+            speech.stage = 'chrome-prova-shift-e-tab'
+            expect(observe_web(profile, url)['focused'] == 'project-json',
+                   'O campo correto não está focado para a prova do teclado.')
+            backward = speech.key('shift', 'tab')
+            backward_input = speech.keyboard_input(backward)
+            backward_focus = observe_web(profile, url)['focused']
+            expect('shift+tab' in backward_input and backward_focus == 'project-file',
+                   f'NVDA não confirmou Shift+Tab ou o foco anterior: {backward_input!r}, {backward_focus!r}.')
+            forward = speech.key('tab')
+            forward_input = speech.keyboard_input(forward)
+            forward_focus = observe_web(profile, url)['focused']
+            expect('tab' in forward_input and 'shift+tab' not in forward_input and forward_focus == 'project-json',
+                   f'NVDA não confirmou Tab sem Shift ou o foco seguinte: {forward_input!r}, {forward_focus!r}.')
+            write_json(speech.file.parent / 'keyboard-witness.json', {
+                'event_source': 'Windows SendInput scan codes', 'inter_event_seconds': .065,
+                'shift_tab': {'nvda_inputs': backward_input, 'dom_focus': backward_focus},
+                'tab': {'nvda_inputs': forward_input, 'dom_focus': forward_focus},
+                'modifier_timing': 'Windows GetAsyncKeyState antes e depois, por ação no NDJSON',
+            })
+            speech.stage = 'chrome-100-importar'
             speech.key('ctrl', 'v', delay=1)
             speech.go('Abrir projeto JSON')
             cursor = speech.key('enter', delay=1)
@@ -768,6 +812,7 @@ def run(opt, win, preflight):
         not opt.native_only and not report['errors'] and len(report['cases']) == (2 if opt.chrome_only else 4))
     report['environment']['app_keyboard_effect_observed'] = any(
         case.get('passed', False) for case in report['cases'].values())
+    report['environment']['keys_observed_by_nvda'] = (opt.out / 'keyboard-witness.json').is_file()
     report['human_acceptance'] = False
     write_json(opt.out / 'report.json', report)
     print(json.dumps(report, ensure_ascii=False, indent=2))
