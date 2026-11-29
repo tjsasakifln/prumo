@@ -561,36 +561,44 @@ def chrome_focus_observed(speech, profile, url, target, label, allow_mode_change
     if seek():
         return {'used_nvda_focus_mode_shortcut': False}
     if allow_mode_change:
-        def go_to_button(chord=('shift', 'tab')):
-            for _ in range(9):
-                where = observe('sondagem do botão')
-                if where == 'select-object':
-                    return
-                action = ('tab',) if where == 'object-list' else chord
-                speech.key(*action, delay=.85)
-                observe('+'.join(action))
-            raise RuntimeError('Não retornou a Selecionar e localizar antes de alternar o NVDA.')
-
-        trace = {}
+        attempted_mode = False
+        mode = []
         if target == 'high-contrast':
-            go_to_button()
-            speech.key('b', delay=1.15)
-            trace['b_from_select'] = {'focus': observe('B'), 'nvda': speech.last}
-            go_to_button()
-            speech.key('space', delay=1.15)
-            trace['space_on_visible_selection'] = {'focus': observe('Espaço'), 'nvda': speech.last}
-            speech.key('tab', delay=.9)
-            trace['tab_after_space'] = {'focus': observe('Tab após Espaço'), 'nvda': speech.last}
-            go_to_button()
-        # O perfil deste ensaio escolhe Caps Lock como modificador NVDA.
-        cursor = speech.key('capslock', 'space', delay=1.4)
-        observe('CapsLock+Espaço (NVDA+Espaço)')
-        mode = speech.rows(cursor)
-        expect(any(terms(row, ['Modo de foco']) for row in mode),
-               f'A alternância NVDA não confirmou Modo de foco: {mode!r}')
-        if seek():
-            return {'used_nvda_focus_mode_shortcut': True, 'nvda_on_mode_change': mode,
-                    'default_mode_comparison': trace}
+            where = observe('origem do acorde')
+            if where == 'object-list':
+                speech.key('tab', delay=.85)
+                where = observe('único Tab para retornar ao botão')
+            if where == 'select-object':
+                # Não pressione B nem Espaço antes de tentar a troca neste botão.
+                attempted_mode = True
+                cursor = speech.key('capslock', 'space', delay=1.4)
+                observe('CapsLock+Espaço (NVDA+Espaço) em Selecionar e localizar')
+                mode = speech.rows(cursor)
+                if any(terms(row, ['Modo de foco']) for row in mode):
+                    if seek():
+                        return {'route': 'CapsLock+Espaço então Tab', 'nvda_on_mode_change': mode,
+                                'used_nvda_focus_mode_shortcut': True}
+                    # A contraprova B requer modo navegação, restabelecido também pelo teclado.
+                    back = speech.key('capslock', 'space', delay=1.4)
+                    observe('CapsLock+Espaço para voltar a navegar')
+                    expect(any(terms(row, ['Modo de navegação']) for row in speech.rows(back)),
+                           'A troca de volta para modo de navegação não foi confirmada pelo NVDA.')
+        # Via independente, sem foco programático. B percorre botões no cursor virtual.
+        for _ in range(18):
+            speech.key('b', delay=.85)
+            position = observe('B (próximo botão em modo navegação)')
+            if target == 'high-contrast' and (
+                    position == 'fit' or any(terms(row, ['Enquadrar tudo']) for row in speech.last)):
+                speech.key('tab', delay=.85)
+                position = observe('Tab depois de Enquadrar tudo')
+            if position == target:
+                if not any(terms(row, [label]) for row in speech.last):
+                    cursor = speech.key('capslock', 'tab', delay=1.2)
+                    observe('NVDA+Tab no controle esperado')
+                    speech.said([label], cursor)
+                return {'route': 'B em modo navegação, Tab após Enquadrar tudo',
+                        'used_nvda_focus_mode_shortcut': False, 'attempted_mode': attempted_mode,
+                        'nvda_on_mode_change': mode}
     raise RuntimeError(f'Não foi possível atingir {label} pelo teclado. Consulte a sequência de foco e fala.')
 
 
