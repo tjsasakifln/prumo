@@ -1,7 +1,7 @@
 //! Reusable Rust UI. It emits domain commands and never owns project persistence.
 #![forbid(unsafe_code)]
 
-use egui::{Color32, RichText, Vec2};
+use egui::{Color32, Id, Rect, RichText, Vec2};
 use prumo_domain::{Command, LengthUnit, Project};
 mod registry;
 pub use registry::RegistryView;
@@ -29,6 +29,67 @@ use assemblies::AssemblyPanel;
 use framing::FramingPanel;
 use layout::LayoutPanel;
 use surfaces::SurfacePanel;
+
+fn keyboard_reveal_active(ui: &egui::Ui) -> bool {
+    use egui::{Event, Key};
+    let (key, manual) = ui.input(|input| {
+        let key = input.events.iter().any(|event| {
+            matches!(
+                event,
+                Event::Key {
+                    key: Key::Tab | Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft
+                        | Key::ArrowRight | Key::Enter | Key::Space,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !modifiers.alt && !modifiers.ctrl && !modifiers.command
+            )
+        });
+        let manual = !input.focused
+            || input.pointer.any_down()
+            || input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    Event::MouseWheel { .. } | Event::PointerButton { .. } | Event::Touch { .. }
+                )
+            });
+        (key, manual)
+    });
+    let id = ui.scope_id().with("prumo-last-keyboard-reveal");
+    let frame = ui.ctx().cumulative_frame_nr();
+    let active = ui.data_mut(|data| {
+        if manual {
+            data.remove::<u64>(id);
+        } else if key {
+            data.insert_temp(id, frame);
+        }
+        // Shift+Tab and directional focus can settle on the next frame.
+        // Nested lists can need another frame to reveal the focused row.
+        data.get_temp::<u64>(id)
+            .is_some_and(|last| frame.saturating_sub(last) <= 3)
+    });
+    if key && !manual {
+        ui.ctx().request_repaint();
+    }
+    active
+}
+
+fn reveal_vertically(ui: &egui::Ui, rect: Rect) {
+    let visible = ui.clip_rect().shrink2(egui::vec2(0.0, 4.0));
+    if !visible.is_positive() || !rect.is_positive() {
+        return;
+    }
+    // For a widget taller than the viewport, show its leading edge.
+    let bottom = rect.bottom().min(rect.top() + visible.height());
+    let delta = if rect.top() < visible.top() {
+        visible.top() - rect.top()
+    } else if bottom > visible.bottom() {
+        visible.bottom() - bottom
+    } else {
+        return;
+    };
+    ui.scroll_with_delta_animation(egui::vec2(0.0, delta), egui::style::ScrollAnimation::none());
+}
 
 #[derive(Debug)]
 pub enum UiAction {
@@ -149,6 +210,7 @@ impl ProjectView {
             ui.ctx().set_visuals(egui::Visuals::dark());
         }
         let mut actions = Vec::new();
+        let reveal_focus = keyboard_reveal_active(ui);
         let teal = Color32::from_rgb(33, 193, 164);
         ui.spacing_mut().item_spacing = Vec2::new(12.0, 10.0);
         ui.horizontal(|ui| {
@@ -160,28 +222,30 @@ impl ProjectView {
             });
         });
         ui.separator();
-        ui.horizontal(|ui| {
-            let label = ui.label("Arquivo local");
-            if ui
-                .add(egui::TextEdit::singleline(&mut self.path).desired_width(480.0))
-                .labelled_by(label.id)
-                .changed()
-            {
-                self.storage.clear_confirmations();
-            }
-            if ui.button("Abrir arquivo").clicked() {
-                actions.push(UiAction::Open(self.path.clone()));
-            }
-            if ui
-                .add_enabled(
+        let path_width = (ui.available_width() * 0.54).clamp(140.0, 480.0);
+        let fixed_header = ui
+            .horizontal_wrapped(|ui| {
+                let label = ui.label("Arquivo local");
+                let path = ui
+                    .add(egui::TextEdit::singleline(&mut self.path).desired_width(path_width))
+                    .labelled_by(label.id);
+                if path.changed() {
+                    self.storage.clear_confirmations();
+                }
+                let open = ui.button("Abrir arquivo");
+                if open.clicked() {
+                    actions.push(UiAction::Open(self.path.clone()));
+                }
+                let refresh = ui.add_enabled(
                     !self.selected_path.is_empty(),
                     egui::Button::new("Reabrir / atualizar"),
-                )
-                .clicked()
-            {
-                actions.push(UiAction::Refresh);
-            }
-        });
+                );
+                if refresh.clicked() {
+                    actions.push(UiAction::Refresh);
+                }
+                [path.id, open.id, refresh.id]
+            })
+            .inner;
         ui.label(
             RichText::new(
                 "Modelagem BIM disponível. Cálculo e dimensionamento ainda não disponíveis.",
@@ -209,6 +273,7 @@ impl ProjectView {
         ui.separator();
 
         egui::ScrollArea::vertical().show(ui, |ui| {
+            let mut list_focus: Option<(Id, Rect)> = None;
             ui.add_enabled_ui(selected, |ui| self.storage.show(ui,&mut actions));
             ui.separator();
             if let Some(project) = project {
@@ -223,7 +288,9 @@ impl ProjectView {
                 ui.separator();
                 ui.columns(2, |columns| {
                     columns[0].add_enabled_ui(selected, |ui| self.member_form(ui, project, &mut actions));
-                    self.viewport.show(&mut columns[1], project, &mut actions);
+                    list_focus = self.viewport.show_with_keyboard_reveal(
+                        &mut columns[1], project, &mut actions, reveal_focus,
+                    );
                     self.viewport.diagnostics(&mut columns[1], project, self.geometry.report.as_ref(), &mut actions);
                 });
                 ui.separator();
@@ -269,6 +336,17 @@ impl ProjectView {
             } else {
                 ui.heading("O arquivo selecionado não pode ser aberto");
                 ui.label("Confira o diagnóstico e as cópias disponíveis acima. Para iniciar outro projeto, selecione outro arquivo local.");
+            }
+            if reveal_focus
+                && let Some(id) = ui.memory(|memory| memory.focused())
+                && !fixed_header.contains(&id)
+                && let Some(response) = ui.ctx().read_response(id)
+                && response.layer_id == ui.layer_id()
+            {
+                let target = list_focus
+                    .filter(|(list_id, _)| *list_id == id)
+                    .map_or(response.rect, |(_, rect)| rect);
+                reveal_vertically(ui, target);
             }
         });
         actions

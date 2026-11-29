@@ -1,33 +1,30 @@
-# PRU-016 a PRU-020: implementação incremental e limites
+# PRU-016 a PRU-020: modelagem e conferência antes do cálculo
 
-Esta branch acrescenta ao domínio Rust um estado versionado de preparação pré-cálculo, persistido pelo serviço transacional existente, e conecta a mesma operação ao editor nativo e ao MCP. Nenhum método declara capacidade de solver, aprovação de engenharia ou equivalência entre referência e modelo analítico.
+A base é a implementação incremental do PR #260, atualizada para a main que integra PRU-001 a PRU-015. As alterações de modelagem passam pelo mesmo serviço de comandos da interface e do MCP. Este incremento não habilita solver, dimensionamento ou emissão técnica, e não encerra as cinco issues.
 
-| Issue | Funcionalidade executável nesta PR | Limites e critérios ainda não atendidos |
+| Issue | Comportamento executável nesta branch | O que ainda não está atendido |
 | --- | --- | --- |
-| 016 | Apoios nodais, seis graus de liberdade, orientação rotacionada, mola linear ou unilateral, liberação nas extremidades; rejeita vínculos repetidos e rigidez inválida | Links rígidos, excentricidades, testes do solver e matrizes independentes não concluídos |
-| 017 | Cadastro rastreável de referências DXF/PDF/imagem por hash, dois fatores de calibração, detecção de discrepância de escala e promoção explícita de linhas | Leitor DXF completo, extração/vetorização PDF ou imagem, camadas e blocos ainda não disponíveis; candidatos são informados pelo usuário |
-| 018 | Manifesto de referência IFC2x3/IFC4/IFC4.3, GUIDs, reprovação de duplicidades, substituição controlada por SHA, promoção selecionada com GUID no modelo editável | O manifesto não equivale à leitura e homologação IFC; faltam parsers abrangentes, unidades e coordenadas de três geradores, importação geométrica completa e testes com arquivos reais |
-| 019 | Cópia e troca de material em lote de peças físicas sem gerador, até 500 peças; identidades distintas, relação com origem e marcação de alteração local | Cópia de pavimentos com filhos, instâncias paramétricas com propagação e exceções, biblioteca de modelos e contraprovas com desfazer ainda incompletas |
-| 020 | Revisão orientada em seis etapas, diagnóstico de nó desconectado, nó coincidente, falta de material, carga nodal duplicada, dupla liberação, apoio ausente e escala inconsistente | Caminho completo de cargas, laje sem apoio, testes com usuários e etapa formal de prontidão ainda não concluídos |
+| #16 | Apoios com eixos 3D, hipóteses articulada, engastada e elástica, liberações nas extremidades, molas, apoio unilateral e ligações rígidas entre nós, com excentricidade, mapa cinemático de pequenas rotações e recusa de dependentes contraditórios ou ciclos. A mudança de referencial preserva a direção física do apoio. | Revisão integral no executável distribuído. A verificação de mecanismos é localizada, não prova estabilidade. A resposta numérica pertence às issues #22 e #25. |
+| #17 | Leitura real de DXF textual nos perfis delimitados, camadas desligadas e congeladas, blocos e unidades indicadas ou ausentes. Preserva bytes, SHA, origem e dois controles de escala. Após prévia e conferência, pode gerar viga ou pilar paramétrico com material e seção expressos. | Extração PDF vetorial e raster, vetorização de imagens, contornos editáveis e cobertura ampliada de entidades DXF. A confirmação de duas cotas não qualifica deformações locais em uma imagem. [Perfil e limites do DXF](componentes/PRU-017-dxf.md). |
+| #18 | Histórico e comparação de manifestos por GUID e revisão, conflito identificável sem duplicação nem mudança silenciosa. Promoção paramétrica de candidatos confirmados com material e seção, mantendo o GUID e sem conexão presumida. | Leitura e validação de arquivos IFC2x3/4/4.3 completos, unidades, posicionamentos e georreferência obtidos do arquivo, preservação do inventário não interpretado e contraprova com três geradores. [Reimportação e limites](evidencias/PRU-018-reimportacao.md). |
+| #19 | Edição transacional de material, seções de barras paramétricas e nível de peças compatíveis, com prévia, desfazer e refazer. Cópias de peças simples têm identidade própria, origem e deslocamento. Atualização explícita preserva instâncias com exceção local. | Cópia de pavimentos e conjuntos com geradores, filhos, aberturas, apoios, cargas e referências partilhadas. Biblioteca de modelos de partida. As cópias não fazem propagação recursiva implícita. |
+| #20 | Diagnóstico de caminho topológico para peças, nós, ações e superfícies. Só considera ligações explícitas, distingue hipóteses condicionais, identifica lacunas e não autoriza cálculo. | Ensaio de uso com pessoas novas no produto, verificado de ponta a ponta no distribuível. O relatório não determina partilha de forças, rigidez ou estabilidade. [Caminho e contraprovas](evidencias/PRU-020-caminho-de-cargas.md). |
 
-## Evidências a executar
+## Vínculos e referências
 
-* cargo test -p prumo-domain --test precalculation --locked
-* cargo test --workspace --locked
-* cargo fmt --all -- --check
-* cargo clippy --workspace --all-targets --locked -- -D warnings
-* cargo check -p prumo-ui --target wasm32-unknown-unknown --locked
+A ligação rígida usa a excentricidade real entre nós e a relação cinemática de pequenas rotações. Apoios e ligações rígidas são condições declaradas. O código não insere molas ou rigidezes para estabilizar um modelo. O contrato de seis graus foi comparado com a [documentação da restrição rigidLink do OpenSees](https://opensees.github.io/OpenSeesDocumentation/user/manual/model/mp_constraint/rigidLink.html), sem incorporar código ou integrar o motor. A rotação reutiliza nalgebra 0.35.0, já fixada em Cargo.lock e inventariada em THIRD_PARTY_NOTICES.md.
 
-As ferramentas MCP prumo.precalculation.read e prumo.precalculation.review consultam o domínio da interface. A mutação usa prumo.model.edit com edit_precalculation e conserva as regras de acesso e revisão.
+No editor, o conteúdo de DXF textual pode ser colado no formulário. A operação compartilhada aceita até 2 MiB de UTF-8 ou ASCII por documento. Pelo MCP, a mensagem JSON inteira, com escapes e envelope, precisa caber no limite existente de 64 KiB. Não foram adicionados acesso a caminhos pelo MCP nem dependências de terceiros. Os comandos de promoção exigem escolhas do projetista. Fonte, modelo físico e modelo analítico são identificados separadamente.
 
-## Reuso
+## Reprodução
 
-Não foi introduzida dependência de terceiros. O componente IFC4 local em crates/prumo-components permanece um ensaio limitado, não um importador integral. Bibliotecas candidatas devem ser avaliadas por licença, atualização e testes de fronteira, conforme docs/REUSO.md, antes de adoção.
+```sh
+cargo fmt --all -- --check
+python3 scripts/validate_plan.py
+cargo test --locked -p prumo-domain --test precalculation --test pru016_019 --test pru017_dxf --test pru018_reimport --test pru020_caminho
+cargo test --locked -p prumo-app --test pru016_contract --test pru017_dxf_service --test pru019_lote
+cargo test --locked -p prumo-mcp-server --test stdio modeling_tests
+cargo clippy --locked --workspace --all-targets -- -D warnings
+```
 
-## Integridade
-
-Referências registram SHA, não caminhos ou permissão para arquivos arbitrários. Nenhum candidato é promovido automaticamente. Falhas de validação não gravam o projeto graças ao mecanismo transacional. Concluir o assistente não constitui aprovação profissional.
-
-## Fechamento
-
-Manter #16 a #20 abertas até satisfazer e verificar individualmente todos os critérios originais. A integração desta PR não comprova conclusão integral nem autoriza avançar à #21 antes das pendências obrigatórias.
+Para fechar uma issue, vincule as evidências ao commit e ao artefato integrado, confira a matriz Windows/Linux e complete os critérios ainda abertos. A #21 depende da conclusão da #20.

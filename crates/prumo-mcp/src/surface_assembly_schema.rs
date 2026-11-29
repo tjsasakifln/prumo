@@ -139,7 +139,7 @@ pub(super) fn assembly_spec() -> Value {
 pub(super) fn assembly_edit() -> Value {
     json!({"oneOf":[
         tagged("action","create",json!({"assembly":assembly_spec()}),&["assembly"]),
-        tagged("action","update",json!({"object_id":id(),"assembly":assembly_spec()}),&["object_id","assembly"]),
+        tagged("action","update",json!({"object_id":id(),"assembly":assembly_spec(),"retained_part_ids":array(nullable(id()),1,256)}),&["object_id","assembly"]),
         tagged("action","adopt",json!({"assembly":assembly_spec(),"part_ids":array(id(),1,256)}),&["assembly","part_ids"]),
         tagged("action","promote",json!({"object_id":id(),"material_id":id()}),&["object_id","material_id"]),
         tagged("action","set_supports",json!({"object_id":id(),"supports":array(assembly_support(),0,1024)}),&["object_id","supports"]),

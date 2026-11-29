@@ -199,6 +199,53 @@ fn inclined_column_and_variable_sections_keep_material_topology_and_identity() {
     assert_ne!(before.sections[0].sha256, after.sections[0].sha256);
 }
 #[test]
+fn inclined_portal_keeps_four_nodes_and_explicit_continuity_when_a_column_changes() {
+    let (mut project, material, section) = setup();
+    let mut column = |name: &str, base: [f64; 3], top: [f64; 3]| {
+        let id = Uuid::new_v4();
+        let mut value = input(material, section);
+        value.kind = MemberKind::Column;
+        value.name = name.into();
+        value.path = MemberPath::Straight {
+            start: at(base),
+            end: at(top),
+        };
+        put(&mut project, id, value);
+        (id, inspect(&project, id).unwrap().record)
+    };
+    let (_, left) = column("Pilar inclinado esquerdo", [0.; 3], [1., 0., 3.]);
+    let (right_id, right) = column("Pilar inclinado direito", [6., 0., 0.], [5., 0., 3.5]);
+    near(left.analytical_path_length_m, 10.0_f64.sqrt(), 1e-12);
+    near(right.analytical_path_length_m, 13.25_f64.sqrt(), 1e-12);
+    let [left_top, right_top] = [left.node_ids[1], right.node_ids[1]];
+    let beam_id = Uuid::new_v4();
+    let mut beam = input(material, section);
+    beam.name = "Viga inclinada do pórtico".into();
+    beam.path = MemberPath::Straight {
+        start: LayoutPoint::Node { node_id: left_top },
+        end: LayoutPoint::Node { node_id: right_top },
+    };
+    beam.connections = [Some(left_top), Some(right_top)];
+    put(&mut project, beam_id, beam);
+    let before = inspect(&project, beam_id).unwrap().record;
+    near(before.analytical_path_length_m, 16.25_f64.sqrt(), 1e-12);
+
+    let mut moved = right.input;
+    moved.path = MemberPath::Straight {
+        start: at([6., 0., 0.]),
+        end: at([5., 0., 4.5]),
+    };
+    put(&mut project, right_id, moved);
+    let after = inspect(&project, beam_id).unwrap().record;
+    assert_eq!(after.node_ids, vec![left_top, right_top]);
+    assert_eq!(after.member_ids, before.member_ids);
+    assert_eq!(after.analytical_points_m[1].as_array(), [5., 0., 4.5]);
+    assert_eq!(after.behavior, MemberBehavior::Frame);
+    assert_eq!(project.model.analytical_nodes.len(), 4);
+    assert_eq!(project.model.analytical_members.len(), 3);
+    near(after.analytical_path_length_m, 18.25_f64.sqrt(), 1e-12);
+}
+#[test]
 fn semicircular_beam_matches_independent_pi_length_and_sagitta() {
     let (mut project, material, section) = setup();
     let id = Uuid::new_v4();
@@ -285,6 +332,79 @@ fn truss_has_axial_only_contract_and_explicit_shared_nodes() {
             );
         }
     }
+}
+#[test]
+fn truss_group_cannot_gain_frame_stiffness_or_a_duplicate_generic_edge() {
+    let (mut project, material_id, section_id) = setup();
+    let group_id = Uuid::new_v4();
+    apply(
+        &mut project,
+        ModelEdit::EditFraming {
+            command: FramingEdit::CreateTruss {
+                id: group_id,
+                name: "Treliça de ensaio".into(),
+                points: vec![at([0.; 3]), at([4., 0., 0.]), at([2., 0., 3.])],
+                edges: vec![[0, 1], [0, 2], [2, 1]],
+                material_id,
+                section_id,
+            },
+        },
+    );
+    let physical_id = project.objects[0].id;
+    let original = inspect(&project, physical_id).unwrap().record;
+    let mut renamed = original.input;
+    renamed.name = "Barra renomeada".into();
+    put(&mut project, physical_id, renamed.clone());
+    let record = inspect(&project, physical_id).unwrap().record;
+    assert_eq!(record.truss_id, Some(group_id));
+    assert_eq!(record.behavior, MemberBehavior::AxialOnly);
+    assert_eq!(record.node_ids, original.node_ids);
+    assert_eq!(record.member_ids, original.member_ids);
+    let before = serde_json::to_vec(&project).unwrap();
+    renamed.kind = MemberKind::Beam;
+    let error = apply_model_edit(
+        &mut project,
+        ModelEdit::EditFraming {
+            command: FramingEdit::PutMember {
+                id: physical_id,
+                input: Box::new(renamed),
+            },
+        },
+        "fixture",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("somente axial"));
+    assert_eq!(serde_json::to_vec(&project).unwrap(), before);
+
+    let mut inconsistent = project.clone();
+    let metadata = inconsistent.objects[0]
+        .extensions
+        .get_mut(FRAMING_KEY)
+        .unwrap();
+    metadata["input"]["kind"] = serde_json::json!("beam");
+    metadata["behavior"] = serde_json::json!("frame");
+    assert!(
+        inconsistent
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("somente axial")
+    );
+
+    let local_y = project.model.analytical_members[0].local_y;
+    let error = apply_model_edit(
+        &mut project,
+        ModelEdit::AddAnalyticalMember {
+            name: "Duplicata com sentido inverso".into(),
+            start_node_id: record.node_ids[1],
+            end_node_id: record.node_ids[0],
+            local_y,
+        },
+        "fixture",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("duplicada"));
+    assert_eq!(serde_json::to_vec(&project).unwrap(), before);
 }
 #[test]
 fn duplicate_and_zero_truss_edges_reject_entire_command_without_orphans() {

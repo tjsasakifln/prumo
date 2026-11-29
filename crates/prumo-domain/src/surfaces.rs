@@ -415,6 +415,7 @@ fn append_patch(
     }
     let mut triangles = Vec::new();
     let mut triangulated = 0.;
+    let normal = Vector3::from(spec.frame.normal()).normalize();
     for poly in &geometry.0 {
         for tri in poly.earcut_triangles() {
             let local = tri.to_array();
@@ -423,7 +424,8 @@ fn append_patch(
             if signed.abs() <= 1e-20 {
                 return Err(invalid("A triangulação gerou região degenerada."));
             }
-            triangulated += signed.abs() * 0.5;
+            let local_area = signed.abs() * 0.5;
+            triangulated += local_area;
             let mut points = [
                 spec.frame
                     .point(LocalPoint::new(local[0].x, local[0].y), offset_m)?
@@ -437,6 +439,15 @@ fn append_patch(
             ];
             if signed < 0. {
                 points.swap(1, 2);
+            }
+            let [a, b, c] = points.map(Vector3::from);
+            let projected_area = (b - a).cross(&(c - a)).dot(&normal) * 0.5;
+            if projected_area <= 0.
+                || (projected_area - local_area).abs() > AREA_TOLERANCE * local_area.max(1.)
+            {
+                return Err(invalid(
+                    "As coordenadas globais não preservam a orientação ou a área do triângulo. Aproxime a origem do projeto ou revise o detalhe.",
+                ));
             }
             triangles.push(points);
         }

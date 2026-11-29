@@ -141,6 +141,36 @@ fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1]).hypot(a[2] - b[2])
 }
 
+fn projected_areas(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|axis| {
+        let u = (axis + 1) % 3;
+        let v = (axis + 2) % 3;
+        let coord = |p: [f64; 3]| robust::Coord { x: p[u], y: p[v] };
+        robust::orient2d(coord(a), coord(b), coord(c))
+    })
+}
+
+fn segment_normal(a: [[f64; 3]; 2], b: [[f64; 3]; 2]) -> [f64; 3] {
+    // In each oriented coordinate plane, lift the endpoints of A to z=0
+    // and those of B to z=1. The tetrahedron determinant is exactly the
+    // corresponding cross-product component of their directions. Passing
+    // through the original points avoids rounding differences before the
+    // adaptive predicate can resolve nearly parallel segments.
+    std::array::from_fn(|axis| {
+        let lift = |p: [f64; 3], z| robust::Coord3D {
+            x: p[(axis + 1) % 3],
+            y: p[(axis + 2) % 3],
+            z,
+        };
+        robust::orient3d(
+            lift(a[0], 0.0),
+            lift(a[1], 0.0),
+            lift(b[0], 1.0),
+            lift(b[1], 1.0),
+        )
+    })
+}
+
 /// Metric proximity to a finite segment, separate from exact intersection.
 /// Coordinates are bounded by validate_point, so differences and determinants
 /// fit binary64. Adaptive determinants use the original coordinates: subtracting
@@ -166,26 +196,49 @@ fn point_segment_distance(point: [f64; 3], segment: [[f64; 3]; 2]) -> f64 {
     if projection <= 0.0 || projection >= length {
         return endpoint_distance;
     }
-    let projected_area = |u: usize, v: usize| {
-        let coord = |p: [f64; 3]| robust::Coord { x: p[u], y: p[v] };
-        robust::orient2d(coord(segment[0]), coord(segment[1]), coord(point))
-    };
-    let perpendicular_distance = projected_area(1, 2)
-        .hypot(projected_area(2, 0))
-        .hypot(projected_area(0, 1))
-        / length;
+    let perpendicular_distance =
+        distance(projected_areas(segment[0], segment[1], point), [0.0; 3]) / length;
     perpendicular_distance.min(endpoint_distance)
 }
 
-fn endpoint_segment_gap(a: [[f64; 3]; 2], b: [[f64; 3]; 2]) -> f64 {
-    [
+fn segment_gap(a: [[f64; 3]; 2], b: [[f64; 3]; 2]) -> f64 {
+    // On the boundary of the pair of segment parameters, one of the two
+    // closest points is an endpoint. This also suffices for parallel lines.
+    let boundary_gap = [
         point_segment_distance(a[0], b),
         point_segment_distance(a[1], b),
         point_segment_distance(b[0], a),
         point_segment_distance(b[1], a),
     ]
     .into_iter()
-    .fold(f64::INFINITY, f64::min)
+    .fold(f64::INFINITY, f64::min);
+    let normal = segment_normal(a, b);
+    let normal_length = distance(normal, [0.0; 3]);
+    if normal_length == 0.0 {
+        return boundary_gap;
+    }
+    // Let w = b[0] - a[0] and u/v be the segment directions. Project w×v and
+    // w×u onto the unit normal to find the common perpendicular's parameters.
+    // Using the cross product avoids subtracting nearly equal squared cosines.
+    let [nx, ny, nz] = normal.map(|value| value / normal_length);
+    let parameter = |[x, y, z]: [f64; 3]| nx.mul_add(x, ny.mul_add(y, nz * z)) / normal_length;
+    let s = parameter(projected_areas(b[0], b[1], a[0]));
+    let t = parameter(projected_areas(a[1], a[0], b[0]));
+    if !(0.0..=1.0).contains(&s) || !(0.0..=1.0).contains(&t) {
+        return boundary_gap;
+    }
+    // Keep the original coordinates for the signed tetrahedron determinant.
+    // Subtracting the two computed closest points can erase a small gap.
+    boundary_gap.min(spatial_orientation(a, b).abs() / normal_length)
+}
+
+fn spatial_orientation(a: [[f64; 3]; 2], b: [[f64; 3]; 2]) -> f64 {
+    let coord = |p: [f64; 3]| robust::Coord3D {
+        x: p[0],
+        y: p[1],
+        z: p[2],
+    };
+    robust::orient3d(coord(a[0]), coord(a[1]), coord(b[0]), coord(b[1]))
 }
 
 fn connected(project: &Project, a: Uuid, b: Uuid) -> bool {
@@ -292,7 +345,7 @@ pub fn audit_project(
                         })
                     }
                     SpatialIntersection::None => {
-                        let gap = endpoint_segment_gap(ap, bp);
+                        let gap = segment_gap(ap, bp);
                         if gap <= tolerances.topology_m {
                             findings.push(GeometryFinding::NearContact {
                                 first_id: a.id,
@@ -350,14 +403,9 @@ pub fn intersect_segments_3d(
     if a[0] == a[1] || b[0] == b[1] {
         return Err(invalid("Segmento degenerado."));
     }
-    let coord = |p: [f64; 3]| robust::Coord3D {
-        x: p[0],
-        y: p[1],
-        z: p[2],
-    };
     // Adaptive exact orientation distinguishes skew lines from coplanar contact.
     // A screen projection or an analysis tolerance never changes this predicate.
-    if robust::orient3d(coord(a[0]), coord(a[1]), coord(b[0]), coord(b[1])) != 0.0 {
+    if spatial_orientation(a, b) != 0.0 {
         return Ok(SpatialIntersection::None);
     }
     for axis in 0..3 {

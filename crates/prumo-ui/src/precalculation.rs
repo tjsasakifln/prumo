@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 use egui::{Color32, RichText};
 use prumo_domain::model::{ModelEdit, PointInput};
 use prumo_domain::precalculation::{
-    self, Freedom, MemberEnd, MemberRelease, NodeSupport, PrecalculationEdit, Severity,
+    self, Calibration, DrawingMemberShape, Freedom, MemberEnd, MemberRelease, NodeSupport,
+    PrecalculationEdit, RigidLink, Severity,
 };
 use prumo_domain::transactions::TransactionRequest;
 use prumo_domain::{Command, LengthUnit, Project};
@@ -13,11 +14,24 @@ use uuid::Uuid;
 use crate::UiAction;
 
 pub struct PrecalculationPanel {
+    basis: Option<(Uuid, u64)>,
     node: Option<Uuid>,
     support_modes: [u8; 6],
     support_stiffness: [f64; 6],
     support_note: String,
-    support_rotation_deg: f64,
+    support_rotation: [[f64; 3]; 3],
+    rigid_independent: Option<Uuid>,
+    rigid_dependent: Option<Uuid>,
+    rigid_note: String,
+    dxf_source_text: String,
+    dxf_label: String,
+    dxf_replacement: Option<Uuid>,
+    dxf_calibration: [f64; 4],
+    dxf_origin_m: [f64; 3],
+    drawing_column: bool,
+    drawing_column_height_m: f64,
+    drawing_material: Option<Uuid>,
+    drawing_section: Option<Uuid>,
     member: Option<Uuid>,
     release_end: MemberEnd,
     release_modes: [u8; 6],
@@ -25,21 +39,41 @@ pub struct PrecalculationPanel {
     release_note: String,
     selected: BTreeSet<Uuid>,
     batch_material: Option<Uuid>,
+    batch_section: Option<Uuid>,
+    batch_level: Option<Uuid>,
+    batch_level_offset: String,
     translation_m: [f64; 3],
     linked: bool,
     confirm_batch: bool,
     confirm_promotion: bool,
+    ifc_material: Option<Uuid>,
+    ifc_section: Option<Uuid>,
+    ifc_confirm: bool,
+    ifc_reviewed_basis: Option<(Uuid, u64)>,
     tab: u8,
 }
 
 impl Default for PrecalculationPanel {
     fn default() -> Self {
         Self {
+            basis: None,
             node: None,
             support_modes: [1, 1, 1, 0, 0, 0],
             support_stiffness: [1000.0; 6],
             support_note: "Hipótese declarada pelo projetista".into(),
-            support_rotation_deg: 0.0,
+            support_rotation: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            rigid_independent: None,
+            rigid_dependent: None,
+            rigid_note: String::new(),
+            dxf_source_text: String::new(),
+            dxf_label: "Planta DXF".into(),
+            dxf_replacement: None,
+            dxf_calibration: [0.0; 4],
+            dxf_origin_m: [0.0; 3],
+            drawing_column: false,
+            drawing_column_height_m: 0.0,
+            drawing_material: None,
+            drawing_section: None,
             member: None,
             release_end: MemberEnd::Start,
             release_modes: [1, 1, 1, 0, 0, 0],
@@ -47,10 +81,17 @@ impl Default for PrecalculationPanel {
             release_note: "Liberação explicitamente definida".into(),
             selected: BTreeSet::new(),
             batch_material: None,
+            batch_section: None,
+            batch_level: None,
+            batch_level_offset: "0 m".into(),
             translation_m: [0.0, 0.0, 3.0],
             linked: false,
             confirm_batch: false,
             confirm_promotion: false,
+            ifc_material: None,
+            ifc_section: None,
+            ifc_confirm: false,
+            ifc_reviewed_basis: None,
             tab: 0,
         }
     }
@@ -58,6 +99,17 @@ impl Default for PrecalculationPanel {
 
 impl PrecalculationPanel {
     pub fn show(&mut self, ui: &mut egui::Ui, project: &Project, actions: &mut Vec<UiAction>) {
+        if let Some((id, revision)) = self.basis {
+            if id != project.id {
+                *self = Self::default();
+            } else if revision != project.revision {
+                self.node = None;
+                self.member = None;
+                self.confirm_batch = false;
+                self.confirm_promotion = false;
+            }
+        }
+        self.basis = Some((project.id, project.revision));
         ui.collapsing("Vínculos, referências, lotes e revisão pré-cálculo", |ui| {
             ui.label("As peças e hipóteses são modeladas, não dimensionadas. O projeto não recebe estabilizações artificiais.");
             ui.horizontal_wrapped(|ui| {
@@ -151,8 +203,15 @@ impl PrecalculationPanel {
                     if ui
                         .selectable_value(&mut self.node, Some(node.id), &node.name)
                         .changed()
-                        && let Some(existing) = saved.supports.iter().find(|s| s.node_id == node.id)
                     {
+                        self.support_modes = [1, 1, 1, 0, 0, 0];
+                        self.support_stiffness = [1000.0; 6];
+                        self.support_rotation = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+                        self.support_note = "Hipótese declarada pelo projetista".into();
+                        let Some(existing) = saved.supports.iter().find(|s| s.node_id == node.id)
+                        else {
+                            continue;
+                        };
                         for (i, value) in existing.freedoms.iter().enumerate() {
                             let (mode, stiffness) = match value {
                                 Freedom::Free {} => (0, 0.0),
@@ -165,16 +224,40 @@ impl PrecalculationPanel {
                                 self.support_stiffness[i] = stiffness;
                             }
                         }
-                        self.support_rotation_deg = existing.rotation_to_engineering[1][0]
-                            .atan2(existing.rotation_to_engineering[0][0])
-                            .to_degrees();
+                        self.support_rotation = existing.rotation_to_engineering;
                         self.support_note = existing.justification.clone();
                     }
                 }
             });
-        ui.horizontal(|ui| {
-            ui.label("Rotação em torno de Z global (graus)");
-            ui.add(egui::DragValue::new(&mut self.support_rotation_deg).speed(1.0));
+        ui.collapsing("Orientação 3D dos eixos locais", |ui| {
+            ui.label("As colunas são os eixos locais expressos no referencial de engenharia.");
+            for (i, row) in self.support_rotation.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    for (j, value) in row.iter_mut().enumerate() {
+                        let label = ui.label(format!("R{}{}", i + 1, j + 1));
+                        let field = ui.add(egui::DragValue::new(value).speed(0.01));
+                        field.labelled_by(label.id);
+                    }
+                });
+            }
+            if ui.button("Usar eixos globais").clicked() {
+                self.support_rotation = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Hipóteses de partida para apoiar o nó");
+            if ui.button("Articulado").clicked() {
+                self.support_modes = [1, 1, 1, 0, 0, 0];
+                self.support_note = "Apoio articulado: translações fixas e rotações livres".into();
+            }
+            if ui.button("Engastado").clicked() {
+                self.support_modes = [1; 6];
+                self.support_note = "Apoio engastado: seis graus de liberdade fixos".into();
+            }
+            if ui.button("Mola em Uz local").clicked() {
+                self.support_modes = [0, 0, 2, 0, 0, 0];
+                self.support_note = "Mola em Uz local: conferir rigidez e demais vínculos".into();
+            }
         });
         Self::degree_inputs(
             ui,
@@ -194,7 +277,6 @@ impl PrecalculationPanel {
                 .iter()
                 .find(|s| s.node_id == node_id)
                 .map_or_else(Uuid::new_v4, |s| s.id);
-            let (sine, cosine) = self.support_rotation_deg.to_radians().sin_cos();
             Self::edit(
                 actions,
                 project,
@@ -202,11 +284,7 @@ impl PrecalculationPanel {
                     support: NodeSupport {
                         id,
                         node_id,
-                        rotation_to_engineering: [
-                            [cosine, -sine, 0.0],
-                            [sine, cosine, 0.0],
-                            [0.0, 0.0, 1.0],
-                        ],
+                        rotation_to_engineering: self.support_rotation,
                         freedoms: Self::freedoms(self.support_modes, self.support_stiffness),
                         justification: self.support_note.clone(),
                     },
@@ -294,6 +372,67 @@ impl PrecalculationPanel {
                 }
             });
         }
+        ui.separator();
+        ui.heading("Ligações rígidas");
+        ui.label("Os seis graus de liberdade ficam vinculados. A excentricidade vem da posição real entre os nós.");
+        for (label, selected) in [
+            ("Nó independente", &mut self.rigid_independent),
+            ("Nó dependente", &mut self.rigid_dependent),
+        ] {
+            egui::ComboBox::from_label(label)
+                .selected_text(
+                    selected
+                        .and_then(|id| {
+                            project
+                                .model
+                                .analytical_nodes
+                                .iter()
+                                .find(|node| node.id == id)
+                        })
+                        .map_or("Selecione o nó", |node| &node.name),
+                )
+                .show_ui(ui, |ui| {
+                    for node in &project.model.analytical_nodes {
+                        ui.selectable_value(selected, Some(node.id), &node.name);
+                    }
+                });
+        }
+        ui.label("Justificativa da ligação");
+        ui.text_edit_singleline(&mut self.rigid_note);
+        if let (Some(independent_node_id), Some(dependent_node_id)) =
+            (self.rigid_independent, self.rigid_dependent)
+            && ui.button("Conferir nova ligação rígida").clicked()
+        {
+            Self::preview_edit(
+                actions,
+                project,
+                PrecalculationEdit::PutRigidLink {
+                    link: RigidLink {
+                        id: Uuid::new_v4(),
+                        independent_node_id,
+                        dependent_node_id,
+                        justification: self.rigid_note.clone(),
+                    },
+                },
+            );
+        }
+        for link in &saved.rigid_links {
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "{} para {}; Ux, Uy, Uz, Rx, Ry, Rz; excentricidade {:?} m",
+                    link.dependent_node_id,
+                    link.independent_node_id,
+                    link.eccentricity_m(project).unwrap_or_default()
+                ));
+                if ui.small_button("Excluir ligação rígida").clicked() {
+                    Self::edit(
+                        actions,
+                        project,
+                        PrecalculationEdit::RemoveRigidLink { id: link.id },
+                    );
+                }
+            });
+        }
     }
 
     fn references(&mut self, ui: &mut egui::Ui, project: &Project, actions: &mut Vec<UiAction>) {
@@ -303,7 +442,116 @@ impl PrecalculationPanel {
         ui.heading("Referências de desenho e IFC");
         ui.checkbox(&mut self.confirm_promotion,
             "Conferi a geometria, as duas cotas, o posicionamento e a finalidade do elemento selecionado");
-        ui.label("O cadastro informa SHA e geometria candidata fornecidos pelo usuário. O Prumo ainda não interpreta PDF, DXF ou IFC completo; confira duas medidas antes de promover.");
+        ui.label("Referências não são peças de cálculo. O DXF textual pode ser lido aqui. PDF, imagens e IFC ainda usam candidatos fornecidos pelo usuário.");
+        ui.collapsing("Importar DXF textual", |ui| {
+            ui.label("Cole o conteúdo do DXF textual em UTF-8 ou ASCII. O Prumo guarda o conteúdo original e calcula o SHA. Nenhum caminho do sistema é lido.");
+            egui::ComboBox::from_label("Destino do DXF")
+                .selected_text(self.dxf_replacement.and_then(|id| saved.drawings.iter().find(|d| d.id == id)).map_or("Nova referência", |d| d.label.as_str()))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.dxf_replacement, None, "Nova referência");
+                    for drawing in saved.drawings.iter().filter(|d| d.format == precalculation::ReferenceFormat::Dxf) {
+                        if ui.selectable_value(&mut self.dxf_replacement, Some(drawing.id), &drawing.label).changed() {
+                            self.dxf_label.clone_from(&drawing.label);
+                            self.dxf_calibration = [drawing.calibration.measured_a, drawing.calibration.actual_a_m, drawing.calibration.measured_b, drawing.calibration.actual_b_m];
+                            self.dxf_origin_m = drawing.origin_m;
+                        }
+                    }
+                });
+            let label = ui.label("Nome da referência DXF");
+            ui.text_edit_singleline(&mut self.dxf_label).labelled_by(label.id);
+            let label = ui.label("Conteúdo do arquivo DXF");
+            ui.text_edit_multiline(&mut self.dxf_source_text).labelled_by(label.id);
+            for (value, name) in self.dxf_calibration.iter_mut().zip(["Medida A no desenho", "Cota A real (m)", "Medida B no desenho", "Cota B real (m)"]) {
+                ui.horizontal(|ui| {
+                    let label = ui.label(name);
+                    let input = ui.add(egui::DragValue::new(value).speed(0.01));
+                    input.labelled_by(label.id);
+                });
+            }
+            ui.horizontal_wrapped(|ui| {
+                for (value, axis) in self.dxf_origin_m.iter_mut().zip(["X", "Y", "Z"]) {
+                    let label = ui.label(format!("Origem {axis} (m)"));
+                    let input = ui.add(egui::DragValue::new(value).speed(0.01));
+                    input.labelled_by(label.id);
+                }
+            });
+            let calibration = Calibration { measured_a: self.dxf_calibration[0], actual_a_m: self.dxf_calibration[1], measured_b: self.dxf_calibration[2], actual_b_m: self.dxf_calibration[3] };
+            let can_import = calibration.factors().is_ok() && !self.dxf_source_text.is_empty()
+                && self.dxf_source_text.len() <= prumo_domain::dxf_reference::MAX_DXF_BYTES;
+            if ui.add_enabled(can_import, egui::Button::new("Conferir importação DXF")).clicked() {
+                let previous = self.dxf_replacement.and_then(|id| saved.drawings.iter().find(|d| d.id == id));
+                Self::preview_edit(actions, project, PrecalculationEdit::ImportDxf {
+                    id: previous.map_or_else(Uuid::new_v4, |d| d.id),
+                    label: self.dxf_label.clone(),
+                    source_text: self.dxf_source_text.clone(),
+                    expected_sha256: previous.map(|d| d.sha256.clone()),
+                    calibration,
+                    origin_m: self.dxf_origin_m,
+                });
+            }
+        });
+        if !saved.drawings.is_empty() {
+            let sections = prumo_domain::catalogue::project_catalogue(project)
+                .map(|catalogue| {
+                    catalogue
+                        .entries
+                        .into_iter()
+                        .filter_map(|(id, versions)| {
+                            let entry = &versions.last()?.entry;
+                            matches!(
+                                &entry.payload,
+                                prumo_domain::catalogue::CatalogPayload::Section { .. }
+                            )
+                            .then(|| (id, entry.name.clone()))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            ui.collapsing(
+                "Definir material, seção e tipo da peça paramétrica",
+                |ui| {
+                    egui::ComboBox::from_label("Material da peça de referência")
+                        .selected_text(
+                            self.drawing_material
+                                .and_then(|id| {
+                                    project.model.materials.iter().find(|item| item.id == id)
+                                })
+                                .map_or("Selecione o material", |item| item.name.as_str()),
+                        )
+                        .show_ui(ui, |ui| {
+                            for item in &project.model.materials {
+                                ui.selectable_value(
+                                    &mut self.drawing_material,
+                                    Some(item.id),
+                                    &item.name,
+                                );
+                            }
+                        });
+                    egui::ComboBox::from_label("Seção da peça de referência")
+                        .selected_text(
+                            self.drawing_section
+                                .and_then(|id| sections.iter().find(|item| item.0 == id))
+                                .map_or("Selecione a seção", |item| item.1.as_str()),
+                        )
+                        .show_ui(ui, |ui| {
+                            for (id, name) in &sections {
+                                ui.selectable_value(&mut self.drawing_section, Some(*id), name);
+                            }
+                        });
+                    ui.selectable_value(&mut self.drawing_column, false, "Viga no eixo do traço");
+                    ui.selectable_value(
+                        &mut self.drawing_column,
+                        true,
+                        "Pilar vertical na primeira ponta do traço",
+                    );
+                    if self.drawing_column {
+                        let label = ui.label("Altura do pilar (m)");
+                        ui.add(egui::DragValue::new(&mut self.drawing_column_height_m).speed(0.05))
+                            .labelled_by(label.id);
+                    }
+                },
+            );
+        }
         for drawing in &saved.drawings {
             let discrepancy = drawing
                 .calibration
@@ -319,6 +567,15 @@ impl PrecalculationPanel {
                 ),
                 |ui| {
                     ui.label(format!("SHA: {}", drawing.sha256));
+                    if let Some(dxf) = saved.dxf_records.get(&drawing.id) {
+                        ui.label(dxf.units.metres_per_unit.map_or_else(|| "Unidade original ausente ou sem conversão conhecida. Confira as duas cotas.".into(), |scale| format!("Unidade indicada no DXF: {scale} m por unidade. A promoção usa as cotas conferidas.")));
+                        for layer in dxf.layers.iter().filter(|item| item.off || item.frozen) {
+                            ui.label(format!("Camada oculta: {}", layer.name));
+                        }
+                        for (reason, count) in &dxf.omissions {
+                            ui.label(format!("Não convertido: {reason} ({count})"));
+                        }
+                    }
                     for trace in &drawing.traces {
                         ui.horizontal(|ui| {
                             ui.label(format!("Camada {} | traço {}", trace.layer, trace.id));
@@ -346,12 +603,71 @@ impl PrecalculationPanel {
                                 );
                                 self.confirm_promotion = false;
                             }
+                            if let (Some(material_id), Some(section_id)) = (self.drawing_material, self.drawing_section)
+                                && ui.add_enabled(self.confirm_promotion && discrepancy <= 0.01 && trace.visible && (!self.drawing_column || self.drawing_column_height_m > 1e-6), egui::Button::new("Conferir peça paramétrica")).clicked()
+                            {
+                                Self::preview_edit(actions, project, PrecalculationEdit::PromoteDrawingMember {
+                                    reference_id: drawing.id, trace_id: trace.id, member_id: Uuid::new_v4(),
+                                    name: format!("{} de referência {}", if self.drawing_column { "Pilar" } else { "Viga" }, trace.id),
+                                    shape: if self.drawing_column { DrawingMemberShape::Column { height_m: self.drawing_column_height_m } } else { DrawingMemberShape::Beam {} },
+                                    material_id, section_id, confirm_dimensions: true,
+                                });
+                                self.confirm_promotion = false;
+                            }
                         });
                     }
                 },
             );
         }
-        for source in &saved.ifc {
+        if !saved.ifc.is_empty() {
+            let basis = (project.id, project.revision);
+            if self.ifc_reviewed_basis != Some(basis) {
+                self.ifc_confirm = false;
+                self.ifc_reviewed_basis = Some(basis);
+            }
+            ui.heading("Hipóteses para promover IFC");
+            ui.label("O eixo candidato veio da referência declarada. Escolha seção e material explícitos. A promoção não presume vínculos com outras peças nem aprova cálculo.");
+            ui.label("O eixo informado será centroidal, com seção constante, rotação de seção de 0° e excentricidade nula. Confira e edite a peça se a origem exigir outras hipóteses.");
+            let material_options = project
+                .model
+                .materials
+                .iter()
+                .map(|material| (material.id, material.name.clone()))
+                .collect::<Vec<_>>();
+            let sections = prumo_domain::catalogue::project_catalogue(project).unwrap_or_default();
+            let section_options = sections
+                .entries
+                .values()
+                .filter_map(|versions| versions.last())
+                .filter(|version| {
+                    matches!(
+                        version.entry.payload,
+                        prumo_domain::catalogue::CatalogPayload::Section { .. }
+                    )
+                })
+                .map(|version| (version.entry.id, version.entry.name.clone()))
+                .collect::<Vec<_>>();
+            let old_material = self.ifc_material;
+            let old_section = self.ifc_section;
+            Self::choose_ifc_input(
+                ui,
+                "Material para a promoção IFC",
+                &mut self.ifc_material,
+                &material_options,
+            );
+            Self::choose_ifc_input(
+                ui,
+                "Seção para a promoção IFC",
+                &mut self.ifc_section,
+                &section_options,
+            );
+            if old_material != self.ifc_material || old_section != self.ifc_section {
+                self.ifc_confirm = false;
+            }
+            ui.checkbox(&mut self.ifc_confirm, "Conferi eixo, material, seção, orientação e vínculos ainda não definidos da candidata IFC");
+        }
+        let ifc_reviews = precalculation::ifc_reference_reviews(project, &saved);
+        for (source, review) in saved.ifc.iter().zip(ifc_reviews) {
             ui.collapsing(
                 format!(
                     "IFC {:?}: {} | {} candidatos",
@@ -362,27 +678,80 @@ impl PrecalculationPanel {
                 |ui| {
                     ui.label(format!("SHA da origem: {}", source.sha256));
                     ui.label("Geometria proposta, sem validação de conexão analítica.");
+                    ui.label(format!("Entidades não interpretadas: {}", source.unknown_entity_count));
+                    if let Some(comparison) = &review.comparison {
+                        ui.label(format!(
+                            "Revisão anterior {} | {:?} | {} entidades não interpretadas",
+                            comparison.previous_sha256, comparison.previous_schema,
+                            comparison.previous_unknown_entity_count
+                        ));
+                        ui.label(format!(
+                            "{} adições, {} alterações, {} remoções, {} sem mudança. {} revisões anteriores preservadas.",
+                            comparison.added, comparison.changed, comparison.removed, comparison.unchanged,
+                            review.archived_revisions
+                        ));
+                        ui.collapsing("Conferir mudanças desta revisão IFC", |ui| {
+                            for change in comparison.changes.iter().take(40) {
+                                use precalculation::{IfcChangeKind, IfcFieldChanged};
+                                let status = match change.kind {
+                                    IfcChangeKind::Added => "Adicionado",
+                                    IfcChangeKind::Changed => "Alterado",
+                                    IfcChangeKind::Removed => "Removido da referência",
+                                };
+                                let fields = change.fields_changed.iter().map(|field| match field {
+                                    IfcFieldChanged::Geometry => "geometria",
+                                    IfcFieldChanged::Name => "nome",
+                                    IfcFieldChanged::EntityType => "tipo IFC",
+                                }).collect::<Vec<_>>().join(", ");
+                                let detail = if fields.is_empty() { String::new() } else { format!(" | {fields}") };
+                                ui.label(format!("{status}: {} | {}{detail}", change.name, change.guid));
+                                if let Some(id) = change.project_entity_id {
+                                    ui.label(format!("Identidade existente preservada: {id}"));
+                                }
+                            }
+                            if comparison.changes.len() > 40 {
+                                ui.label("Mostrando 40 mudanças. Consulte a lista completa pelo MCP.");
+                            }
+                        });
+                    }
                     for candidate in &source.candidates {
+                        let owner = review.guid_owners.binary_search_by(|owner| owner.guid.cmp(&candidate.guid))
+                            .ok().map(|index| &review.guid_owners[index]);
                         ui.horizontal(|ui| {
                             ui.label(format!("{} | {}", candidate.name, candidate.guid));
+                            ui.label(&candidate.entity_type);
+                            ui.label(format!("Eixo em metros: {:?} a {:?}", candidate.start_m, candidate.end_m));
+                            if let Some(owner) = owner {
+                                let status = if owner.retired { "retirada" } else { "ativa" };
+                                ui.label(format!("GUID já associado à identidade {status} {}", owner.entity_id));
+                                return;
+                            }
+                            if precalculation::ifc_member_kind(&candidate.entity_type).is_none() {
+                                ui.label("Somente referência");
+                                return;
+                            }
                             if ui
                                 .add_enabled(
-                                    self.confirm_promotion,
-                                    egui::Button::new("Promover após conferência"),
+                                    self.ifc_confirm && self.ifc_material.is_some() && self.ifc_section.is_some(),
+                                    egui::Button::new("Conferir promoção paramétrica IFC"),
                                 )
                                 .clicked()
+                                && let (Some(material_id), Some(section_id)) = (self.ifc_material, self.ifc_section)
                             {
                                 Self::preview_edit(
                                     actions,
                                     project,
-                                    PrecalculationEdit::PromoteIfc {
+                                    PrecalculationEdit::PromoteIfcMember {
                                         reference_id: source.id,
+                                        expected_sha256: source.sha256.clone(),
                                         guid: candidate.guid.clone(),
-                                        material_id: None,
+                                        object_id: Uuid::new_v4(),
+                                        material_id,
+                                        section_id,
                                         confirm_hypotheses: true,
                                     },
                                 );
-                                self.confirm_promotion = false;
+                                self.ifc_confirm = false;
                             }
                         });
                     }
@@ -390,8 +759,30 @@ impl PrecalculationPanel {
             );
         }
         if saved.drawings.is_empty() && saved.ifc.is_empty() {
-            ui.label("Nenhuma referência registrada. Operações de registro disponíveis pelo MCP com SHA e geometria candidata explícitos.");
+            ui.label("Nenhuma referência registrada.");
         }
+    }
+
+    fn choose_ifc_input(
+        ui: &mut egui::Ui,
+        label: &str,
+        selected: &mut Option<Uuid>,
+        options: &[(Uuid, String)],
+    ) {
+        if selected.is_some_and(|selected| !options.iter().any(|(id, _)| *id == selected)) {
+            *selected = None;
+        }
+        let name = selected
+            .and_then(|selected| options.iter().find(|(id, _)| *id == selected))
+            .map_or("Selecione", |(_, name)| name.as_str());
+        egui::ComboBox::from_label(label)
+            .selected_text(name)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(selected, None, "Selecione");
+                for (id, name) in options {
+                    ui.selectable_value(selected, Some(*id), name);
+                }
+            });
     }
 
     fn batch(&mut self, ui: &mut egui::Ui, project: &Project, actions: &mut Vec<UiAction>) {
@@ -422,6 +813,50 @@ impl PrecalculationPanel {
                     ui.selectable_value(&mut self.batch_material, Some(m.id), &m.name);
                 }
             });
+        if let Ok(catalogue) = prumo_domain::catalogue::project_catalogue(project) {
+            let sections = catalogue
+                .entries
+                .values()
+                .filter_map(|versions| versions.last())
+                .filter(|version| {
+                    matches!(
+                        &version.entry.payload,
+                        prumo_domain::catalogue::CatalogPayload::Section { .. }
+                    )
+                })
+                .collect::<Vec<_>>();
+            egui::ComboBox::from_label("Aplicar seção em todas as estações das peças selecionadas")
+                .selected_text(
+                    self.batch_section
+                        .and_then(|id| sections.iter().find(|item| item.entry.id == id))
+                        .map_or("Selecione a seção", |item| item.entry.name.as_str()),
+                )
+                .show_ui(ui, |ui| {
+                    for item in sections {
+                        ui.selectable_value(
+                            &mut self.batch_section,
+                            Some(item.entry.id),
+                            &item.entry.name,
+                        );
+                    }
+                });
+        }
+        if let Ok(context) = prumo_domain::layout::state(project) {
+            egui::ComboBox::from_label("Nível para as peças selecionadas")
+                .selected_text(
+                    self.batch_level
+                        .and_then(|id| context.levels.iter().find(|item| item.id == id))
+                        .map_or("Selecione o nível", |item| item.name.as_str()),
+                )
+                .show_ui(ui, |ui| {
+                    for level in &context.levels {
+                        ui.selectable_value(&mut self.batch_level, Some(level.id), &level.name);
+                    }
+                });
+            let label = ui.label("Afastamento vertical do nível (com unidade)");
+            ui.text_edit_singleline(&mut self.batch_level_offset)
+                .labelled_by(label.id);
+        }
         ui.label("Deslocamento da cópia (m)");
         ui.horizontal(|ui| {
             for i in 0..3 {
@@ -438,6 +873,37 @@ impl PrecalculationPanel {
         );
         let enabled = self.confirm_batch && !self.selected.is_empty() && self.selected.len() <= 500;
         ui.horizontal(|ui| {
+            if let Some(level_id) = self.batch_level
+                && ui
+                    .add_enabled(enabled, egui::Button::new("Conferir alteração de nível"))
+                    .clicked()
+            {
+                Self::preview_edit(
+                    actions,
+                    project,
+                    PrecalculationEdit::SetLevelBatch {
+                        object_ids: self.selected.iter().copied().collect(),
+                        level_id,
+                        offset: self.batch_level_offset.clone(),
+                    },
+                );
+                self.confirm_batch = false;
+            }
+            if let Some(section_id) = self.batch_section
+                && ui
+                    .add_enabled(enabled, egui::Button::new("Conferir alteração de seção"))
+                    .clicked()
+            {
+                Self::preview_edit(
+                    actions,
+                    project,
+                    PrecalculationEdit::SetFramingSectionBatch {
+                        object_ids: self.selected.iter().copied().collect(),
+                        section_id,
+                    },
+                );
+                self.confirm_batch = false;
+            }
             if ui
                 .add_enabled(enabled, egui::Button::new("Conferir alteração de material"))
                 .clicked()
@@ -470,7 +936,43 @@ impl PrecalculationPanel {
                 );
                 self.confirm_batch = false;
             }
+            if ui
+                .add_enabled(
+                    enabled,
+                    egui::Button::new("Conferir atualização das cópias vinculadas"),
+                )
+                .clicked()
+            {
+                Self::preview_edit(
+                    actions,
+                    project,
+                    PrecalculationEdit::RefreshLinkedCopies {
+                        source_ids: self.selected.iter().copied().collect(),
+                    },
+                );
+                self.confirm_batch = false;
+            }
         });
+        if let Ok(saved) = precalculation::state(project) {
+            for copy in saved
+                .instances
+                .iter()
+                .filter(|item| item.linked && self.selected.contains(&item.source_id))
+            {
+                ui.label(format!(
+                    "Cópia {} da origem {}: {}",
+                    copy.object_id,
+                    copy.source_id,
+                    if copy.overridden {
+                        "exceção local preservada"
+                    } else if copy.translation_m.is_none() {
+                        "cópia antiga sem deslocamento registrado"
+                    } else {
+                        "disponível para atualizar"
+                    }
+                ));
+            }
+        }
         ui.label("A prévia indica cada objeto afetado e eventuais resultados invalidados. Confira e aplique no painel de transações, no início da página. Desfazer permanece disponível no histórico.");
     }
 

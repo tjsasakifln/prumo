@@ -212,7 +212,7 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
     let mut result = vec![
         definition(
             "prumo.precalculation.read",
-            "Consulta vínculos, referências calibradas, candidatos IFC e instâncias em sua revisão, sem declarar dados como calculados.",
+            "Consulta vínculos, referências calibradas, candidatos IFC, histórico e conflitos de GUID e instâncias na revisão atual, sem declarar dados como calculados.",
             json!({}),
             &[],
             true,

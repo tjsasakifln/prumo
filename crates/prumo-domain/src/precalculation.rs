@@ -11,6 +11,8 @@ pub const KEY: &str = "prumo.precalculation.v1";
 const MAX_SOURCES: usize = 100;
 const MAX_ELEMENTS: usize = 2_000;
 const MAX_BATCH: usize = 500;
+const MAX_IFC_HISTORY: usize = 128;
+const MAX_ARCHIVED_IFC_CANDIDATES: usize = 16_000;
 
 fn invalid(message: impl Into<String>) -> DomainError {
     DomainError::InvalidModel(message.into())
@@ -21,8 +23,14 @@ fn invalid(message: impl Into<String>) -> DomainError {
 pub enum Freedom {
     Free {},
     Fixed {},
-    Spring { stiffness_si: f64 },
-    CompressionOnly { stiffness_si: f64 },
+    Spring {
+        #[serde(deserialize_with = "crate::numeric::scalar")]
+        stiffness_si: f64,
+    },
+    CompressionOnly {
+        #[serde(deserialize_with = "crate::numeric::scalar")]
+        stiffness_si: f64,
+    },
 }
 
 impl Freedom {
@@ -47,6 +55,7 @@ pub struct NodeSupport {
     pub id: Uuid,
     pub node_id: Uuid,
     /// Proper rotation: local degrees of freedom to engineering coordinates.
+    #[serde(deserialize_with = "crate::numeric::matrix3")]
     pub rotation_to_engineering: [[f64; 3]; 3],
     /// Ux, Uy, Uz in N/m; Rx, Ry, Rz in N.m/rad when springs.
     pub freedoms: [Freedom; 6],
@@ -70,6 +79,48 @@ pub struct MemberRelease {
     pub justification: String,
 }
 
+/// Rigid kinematic link. The end points are separate nodes, not merged geometry.
+/// The eccentricity is the vector from independent to dependent node, in metres.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RigidLink {
+    pub id: Uuid,
+    pub independent_node_id: Uuid,
+    pub dependent_node_id: Uuid,
+    pub justification: String,
+}
+
+impl RigidLink {
+    pub fn eccentricity_m(&self, project: &Project) -> Result<[f64; 3], DomainError> {
+        let position = |id| {
+            project
+                .model
+                .analytical_nodes
+                .iter()
+                .find(|node| node.id == id)
+                .map(|node| node.position_m.as_array())
+                .ok_or(DomainError::UnknownReference(id))
+        };
+        let independent = position(self.independent_node_id)?;
+        let dependent = position(self.dependent_node_id)?;
+        Ok(std::array::from_fn(|i| dependent[i] - independent[i]))
+    }
+
+    /// Kinematic map for small rotations: [u_d, theta_d] = T [u_i, theta_i].
+    /// This does not add a spring or imply that the surrounding model is stable.
+    pub fn small_rotation_map(&self, project: &Project) -> Result<[[f64; 6]; 6], DomainError> {
+        let [x, y, z] = self.eccentricity_m(project)?;
+        Ok([
+            [1.0, 0.0, 0.0, 0.0, z, -y],
+            [0.0, 1.0, 0.0, -z, 0.0, x],
+            [0.0, 0.0, 1.0, y, -x, 0.0],
+            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+        ])
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReferenceFormat {
@@ -83,9 +134,13 @@ pub enum ReferenceFormat {
 #[serde(deny_unknown_fields)]
 pub struct Calibration {
     /// First declared distance in drawing coordinates, not pixels guessed as metres.
+    #[serde(deserialize_with = "crate::numeric::scalar")]
     pub measured_a: f64,
+    #[serde(deserialize_with = "crate::numeric::scalar")]
     pub actual_a_m: f64,
+    #[serde(deserialize_with = "crate::numeric::scalar")]
     pub measured_b: f64,
+    #[serde(deserialize_with = "crate::numeric::scalar")]
     pub actual_b_m: f64,
 }
 
@@ -119,7 +174,9 @@ impl Calibration {
 pub struct ReferenceTrace {
     pub id: Uuid,
     pub layer: String,
+    #[serde(deserialize_with = "crate::numeric::vector3")]
     pub a: [f64; 3],
+    #[serde(deserialize_with = "crate::numeric::vector3")]
     pub b: [f64; 3],
     pub visible: bool,
 }
@@ -132,9 +189,19 @@ pub struct DrawingReference {
     pub format: ReferenceFormat,
     pub sha256: String,
     pub calibration: Calibration,
+    #[serde(deserialize_with = "crate::numeric::vector3")]
     pub origin_m: [f64; 3],
-    /// Caller-submitted candidate geometry. No PDF/DXF/image parsing is claimed.
+    /// Candidate reference geometry, not a structural calculation model.
     pub traces: Vec<ReferenceTrace>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DxfRecord {
+    pub source_text: String,
+    pub units: crate::dxf_reference::DxfUnits,
+    pub layers: Vec<crate::dxf_reference::DxfLayer>,
+    pub omissions: BTreeMap<String, usize>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -151,7 +218,9 @@ pub struct IfcCandidate {
     pub guid: String,
     pub name: String,
     pub entity_type: String,
+    #[serde(deserialize_with = "crate::numeric::vector3")]
     pub start_m: [f64; 3],
+    #[serde(deserialize_with = "crate::numeric::vector3")]
     pub end_m: [f64; 3],
 }
 
@@ -167,6 +236,60 @@ pub struct IfcReference {
     pub unknown_entity_count: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IfcChangeKind {
+    Added,
+    Changed,
+    Removed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IfcFieldChanged {
+    Geometry,
+    Name,
+    EntityType,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct IfcGuidOwner {
+    pub guid: String,
+    pub entity_id: Uuid,
+    pub imported_from_sha256: Option<String>,
+    pub retired: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct IfcCandidateChange {
+    pub guid: String,
+    pub name: String,
+    pub kind: IfcChangeKind,
+    pub fields_changed: Vec<IfcFieldChanged>,
+    pub project_entity_id: Option<Uuid>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct IfcRevisionComparison {
+    pub previous_sha256: String,
+    pub previous_schema: IfcSchema,
+    pub previous_unknown_entity_count: usize,
+    pub added: usize,
+    pub changed: usize,
+    pub removed: usize,
+    pub unchanged: usize,
+    pub changes: Vec<IfcCandidateChange>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct IfcReferenceReview {
+    pub reference_id: Uuid,
+    pub current_sha256: String,
+    pub archived_revisions: usize,
+    pub comparison: Option<IfcRevisionComparison>,
+    pub guid_owners: Vec<IfcGuidOwner>,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Instance {
@@ -174,6 +297,8 @@ pub struct Instance {
     pub object_id: Uuid,
     pub linked: bool,
     pub overridden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation_m: Option<Point3>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -181,8 +306,14 @@ pub struct Instance {
 pub struct PrecalculationState {
     pub supports: Vec<NodeSupport>,
     pub releases: Vec<MemberRelease>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rigid_links: Vec<RigidLink>,
     pub drawings: Vec<DrawingReference>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dxf_records: BTreeMap<Uuid, DxfRecord>,
     pub ifc: Vec<IfcReference>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ifc_history: Vec<IfcReference>,
     pub instances: Vec<Instance>,
 }
 
@@ -201,9 +332,24 @@ pub enum PrecalculationEdit {
     RemoveRelease {
         id: Uuid,
     },
+    PutRigidLink {
+        link: RigidLink,
+    },
+    RemoveRigidLink {
+        id: Uuid,
+    },
     PutDrawing {
         reference: DrawingReference,
         expected_sha256: Option<String>,
+    },
+    ImportDxf {
+        id: Uuid,
+        label: String,
+        source_text: String,
+        expected_sha256: Option<String>,
+        calibration: Calibration,
+        #[serde(deserialize_with = "crate::numeric::vector3")]
+        origin_m: [f64; 3],
     },
     PutIfc {
         reference: IfcReference,
@@ -216,10 +362,29 @@ pub enum PrecalculationEdit {
         material_id: Option<Uuid>,
         confirm_dimensions: bool,
     },
+    PromoteDrawingMember {
+        reference_id: Uuid,
+        trace_id: Uuid,
+        member_id: Uuid,
+        name: String,
+        shape: DrawingMemberShape,
+        material_id: Uuid,
+        section_id: Uuid,
+        confirm_dimensions: bool,
+    },
     PromoteIfc {
         reference_id: Uuid,
         guid: String,
         material_id: Option<Uuid>,
+        confirm_hypotheses: bool,
+    },
+    PromoteIfcMember {
+        reference_id: Uuid,
+        expected_sha256: String,
+        guid: String,
+        object_id: Uuid,
+        material_id: Uuid,
+        section_id: Uuid,
         confirm_hypotheses: bool,
     },
     CopyBatch {
@@ -231,6 +396,28 @@ pub enum PrecalculationEdit {
         object_ids: Vec<Uuid>,
         material_id: Option<Uuid>,
     },
+    SetFramingSectionBatch {
+        object_ids: Vec<Uuid>,
+        section_id: Uuid,
+    },
+    SetLevelBatch {
+        object_ids: Vec<Uuid>,
+        level_id: Uuid,
+        offset: String,
+    },
+    RefreshLinkedCopies {
+        source_ids: Vec<Uuid>,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DrawingMemberShape {
+    Beam {},
+    Column {
+        #[serde(deserialize_with = "crate::numeric::scalar")]
+        height_m: f64,
+    },
 }
 
 pub fn state(project: &Project) -> Result<PrecalculationState, DomainError> {
@@ -241,6 +428,67 @@ pub fn state(project: &Project) -> Result<PrecalculationState, DomainError> {
                 .map_err(|e| invalid(format!("Metadados de pré-cálculo inválidos: {e}")))
         },
     )
+}
+
+pub(crate) fn rebase_mechanical_coordinates(
+    project: &mut Project,
+    rotation: nalgebra::Matrix3<f64>,
+) -> Result<(), DomainError> {
+    if !project.extensions.contains_key(KEY) {
+        return Ok(());
+    }
+    let mut saved = state(project)?;
+    if saved.supports.is_empty() && saved.instances.is_empty() {
+        return Ok(());
+    }
+    for support in &mut saved.supports {
+        let old = support.rotation_to_engineering;
+        support.rotation_to_engineering = std::array::from_fn(|i| {
+            std::array::from_fn(|j| (0..3).map(|k| rotation[(i, k)] * old[k][j]).sum())
+        });
+    }
+    for instance in &mut saved.instances {
+        if let Some(translation) = instance.translation_m {
+            let result = rotation * nalgebra::Vector3::from(translation.as_array());
+            instance.translation_m = Some(Point3::try_from([result.x, result.y, result.z])?);
+        }
+    }
+    project.extensions.insert(
+        KEY.into(),
+        serde_json::to_value(saved).map_err(|e| invalid(e.to_string()))?,
+    );
+    Ok(())
+}
+
+pub(crate) fn mark_local_instance_edits(
+    before: &Project,
+    after: &mut Project,
+) -> Result<(), DomainError> {
+    if !after.extensions.contains_key(KEY) {
+        return Ok(());
+    }
+    let mut saved = state(after)?;
+    let before_objects: BTreeMap<_, _> = before.objects.iter().map(|o| (o.id, o)).collect();
+    let after_objects: BTreeMap<_, _> = after.objects.iter().map(|o| (o.id, o)).collect();
+    let mut changed = false;
+    for item in &mut saved.instances {
+        if item.linked
+            && !item.overridden
+            && let Some(old) = before_objects.get(&item.object_id)
+            && let Some(new) = after_objects.get(&item.object_id)
+            && old != new
+        {
+            item.overridden = true;
+            changed = true;
+        }
+    }
+    if changed {
+        after.extensions.insert(
+            KEY.into(),
+            serde_json::to_value(saved).map_err(|e| invalid(e.to_string()))?,
+        );
+    }
+    Ok(())
 }
 
 fn sha_ok(value: &str) -> bool {
@@ -269,6 +517,7 @@ pub fn validate_project(project: &Project) -> Result<(), DomainError> {
     let s = state(project)?;
     if s.supports.len() > MAX_ELEMENTS
         || s.releases.len() > MAX_ELEMENTS
+        || s.rigid_links.len() > MAX_ELEMENTS
         || s.drawings.len() > MAX_SOURCES
         || s.ifc.len() > MAX_SOURCES
         || s.instances.len() > MAX_ELEMENTS
@@ -318,11 +567,57 @@ pub fn validate_project(project: &Project) -> Result<(), DomainError> {
             return Err(DomainError::UnknownReference(release.member_id));
         }
         if !end_pairs.insert((release.member_id, release.end as u8)) {
-            return Err(invalid("Liberações conflitantes na mesma extremidade."));
+            return Err(invalid(format!(
+                "Liberações conflitantes na extremidade {:?} da barra {}.",
+                release.end, release.member_id
+            )));
         }
         validate_name(&release.justification)?;
         for freedom in &release.freedoms {
             freedom.validate()?;
+        }
+    }
+    let mut independent_by_dependent = BTreeMap::new();
+    let nodes: BTreeSet<_> = project
+        .model
+        .analytical_nodes
+        .iter()
+        .map(|node| node.id)
+        .collect();
+    for link in &s.rigid_links {
+        if link.id.is_nil() || !ids.insert(link.id) {
+            return Err(invalid("Identidade repetida de ligação rígida."));
+        }
+        validate_name(&link.justification)?;
+        for node in [link.dependent_node_id, link.independent_node_id] {
+            if !nodes.contains(&node) {
+                return Err(DomainError::UnknownReference(node));
+            }
+        }
+        if target_nodes.contains(&link.dependent_node_id) {
+            return Err(invalid(format!(
+                "Nó dependente {} já tem apoio. Declare a condição de contorno no nó independente.",
+                link.dependent_node_id
+            )));
+        }
+        if independent_by_dependent
+            .insert(link.dependent_node_id, link.independent_node_id)
+            .is_some()
+        {
+            return Err(invalid(format!(
+                "Nó dependente {} tem duas ligações rígidas.",
+                link.dependent_node_id
+            )));
+        }
+    }
+    for start in independent_by_dependent.keys() {
+        let mut path = BTreeSet::new();
+        let mut node = *start;
+        while let Some(next) = independent_by_dependent.get(&node) {
+            if !path.insert(node) {
+                return Err(invalid(format!("Ciclo de ligações rígidas no nó {node}.")));
+            }
+            node = *next;
         }
     }
     for drawing in &s.drawings {
@@ -345,26 +640,38 @@ pub fn validate_project(project: &Project) -> Result<(), DomainError> {
             member_geometry_ok(trace.a, trace.b)?;
         }
     }
-    for source in &s.ifc {
-        if source.id.is_nil()
-            || !ids.insert(source.id)
-            || !sha_ok(&source.sha256)
-            || source.candidates.len() > MAX_ELEMENTS
-            || source.unknown_entity_count > 100_000
+    let mut total_source_bytes = 0;
+    for (id, record) in &s.dxf_records {
+        let source = s
+            .drawings
+            .iter()
+            .find(|drawing| drawing.id == *id)
+            .ok_or(DomainError::UnknownReference(*id))?;
+        total_source_bytes += record.source_text.len();
+        if record.source_text.len() > crate::dxf_reference::MAX_DXF_BYTES
+            || total_source_bytes > 8 * 1024 * 1024
+            || source.format != ReferenceFormat::Dxf
+            || crate::canonical::hash_bytes(record.source_text.as_bytes()) != source.sha256
         {
-            return Err(invalid("Identidade, SHA ou limite IFC inválido."));
+            return Err(invalid(format!(
+                "Referência DXF {id}: bytes de origem divergentes ou limite excedido."
+            )));
         }
-        validate_name(&source.label)?;
-        let mut guids = BTreeSet::new();
-        for candidate in &source.candidates {
-            IfcGuid::try_from(candidate.guid.clone())?;
-            validate_name(&candidate.name)?;
-            validate_name(&candidate.entity_type)?;
-            member_geometry_ok(candidate.start_m, candidate.end_m)?;
-            if !guids.insert(&candidate.guid) {
-                return Err(invalid("GUID IFC duplicado dentro da referência."));
-            }
+    }
+    validate_ifc_history_size(&s.ifc_history)?;
+    let mut current_ifc_ids = BTreeSet::new();
+    for source in &s.ifc {
+        if !ids.insert(source.id) {
+            return Err(invalid("Identidade da referência IFC repetida."));
         }
+        current_ifc_ids.insert(source.id);
+        validate_ifc_reference(source)?;
+    }
+    for previous in &s.ifc_history {
+        if !current_ifc_ids.contains(&previous.id) {
+            return Err(invalid("Revisão IFC sem referência atual correspondente."));
+        }
+        validate_ifc_reference(previous)?;
     }
     let mut children = BTreeSet::new();
     for instance in &s.instances {
@@ -413,6 +720,386 @@ fn update_source<T>(
         ));
     } else {
         items.push(replacement);
+    }
+    Ok(())
+}
+
+fn validate_ifc_reference(source: &IfcReference) -> Result<(), DomainError> {
+    if source.id.is_nil()
+        || !sha_ok(&source.sha256)
+        || source.candidates.len() > MAX_ELEMENTS
+        || source.unknown_entity_count > 100_000
+    {
+        return Err(invalid("Identidade, SHA ou limite IFC inválido."));
+    }
+    validate_name(&source.label)?;
+    let mut guids = BTreeSet::new();
+    for candidate in &source.candidates {
+        if IfcGuid::try_from(candidate.guid.clone())?
+            .to_uuid()
+            .is_nil()
+        {
+            return Err(DomainError::InvalidIfcGuid);
+        }
+        validate_name(&candidate.name)?;
+        validate_name(&candidate.entity_type)?;
+        member_geometry_ok(candidate.start_m, candidate.end_m)?;
+        if !guids.insert(&candidate.guid) {
+            return Err(invalid(format!(
+                "GUID IFC {} duplicado na referência {}.",
+                candidate.guid, source.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_ifc_history_size(history: &[IfcReference]) -> Result<(), DomainError> {
+    if history.len() > MAX_IFC_HISTORY
+        || history.iter().map(|r| r.candidates.len()).sum::<usize>() > MAX_ARCHIVED_IFC_CANDIDATES
+    {
+        return Err(invalid(
+            "Limite do histórico IFC atingido. A nova revisão não foi registrada e o histórico anterior permanece intacto.",
+        ));
+    }
+    Ok(())
+}
+
+fn ifc_candidate_index(source: &IfcReference) -> BTreeMap<&str, &IfcCandidate> {
+    source
+        .candidates
+        .iter()
+        .map(|c| (c.guid.as_str(), c))
+        .collect()
+}
+
+fn put_ifc_reference(
+    state: &mut PrecalculationState,
+    mut replacement: IfcReference,
+    expected_sha256: Option<&str>,
+) -> Result<(), DomainError> {
+    validate_ifc_reference(&replacement)?;
+    let mut same_content = false;
+    for version in state.ifc.iter().chain(&state.ifc_history) {
+        if version.sha256 != replacement.sha256 {
+            continue;
+        }
+        if version.id != replacement.id {
+            return Err(invalid(format!(
+                "O SHA IFC já pertence à referência {}. Use a referência de origem.",
+                version.id
+            )));
+        }
+        if !same_content {
+            if version.schema != replacement.schema
+                || version.unknown_entity_count != replacement.unknown_entity_count
+                || ifc_candidate_index(version) != ifc_candidate_index(&replacement)
+            {
+                return Err(invalid(
+                    "O mesmo SHA IFC não pode identificar conjuntos de candidatos, schemas ou contagens diferentes.",
+                ));
+            }
+            same_content = true;
+        }
+    }
+    replacement.candidates.sort_by(|a, b| a.guid.cmp(&b.guid));
+    if let Some(index) = state.ifc.iter().position(|old| old.id == replacement.id) {
+        let old = &state.ifc[index];
+        if Some(old.sha256.as_str()) != expected_sha256 {
+            return Err(invalid(format!(
+                "A referência IFC {} mudou. Confira a revisão atual ({}) antes de importar outra.",
+                old.id, old.sha256
+            )));
+        }
+        if old.sha256 == replacement.sha256 {
+            state.ifc[index].label = replacement.label;
+        } else {
+            let previous = std::mem::replace(&mut state.ifc[index], replacement);
+            state.ifc_history.push(previous);
+            validate_ifc_history_size(&state.ifc_history)?;
+        }
+    } else if expected_sha256.is_some() {
+        return Err(invalid(
+            "Referência IFC não encontrada para a revisão informada.",
+        ));
+    } else {
+        state.ifc.push(replacement);
+    }
+    Ok(())
+}
+
+fn ifc_guid_owner(
+    entity_id: Uuid,
+    identity: &crate::identity::EntityIdentity,
+) -> Option<IfcGuidOwner> {
+    let guid = identity.ifc_guid.as_ref()?;
+    let imported_from_sha256 = match &identity.origin {
+        SourceOrigin::Imported {
+            system, reference, ..
+        } if system.eq_ignore_ascii_case("ifc") => Some(reference.clone()),
+        _ => None,
+    };
+    Some(IfcGuidOwner {
+        guid: guid.as_str().into(),
+        entity_id,
+        imported_from_sha256,
+        retired: identity.retired_revision.is_some(),
+    })
+}
+
+fn available_ifc_guid(project: &Project, guid: &str) -> Result<IfcGuid, DomainError> {
+    let parsed = IfcGuid::try_from(guid.to_owned())?;
+    let owner = project
+        .model
+        .identities
+        .iter()
+        .find(|(_, identity)| identity.ifc_guid.as_ref() == Some(&parsed))
+        .and_then(|(&id, identity)| ifc_guid_owner(id, identity));
+    if let Some(owner) = owner {
+        let source_details = owner.imported_from_sha256.as_deref().map_or_else(
+            || "sem origem IFC registrada".to_owned(),
+            |sha| format!("origem IFC {sha}"),
+        );
+        let state = if owner.retired { "retirada" } else { "ativa" };
+        return Err(invalid(format!(
+            "Conflito de GUID IFC {guid}: a identidade {state} {} ({source_details}) já usa este GUID. A reimportação não modifica nem duplica a peça. Confira a divergência antes de editar a identidade existente.",
+            owner.entity_id
+        )));
+    }
+    Ok(parsed)
+}
+
+/// Supported mapping for a declared IFC axis. No physical geometry is inferred.
+pub fn ifc_member_kind(entity_type: &str) -> Option<crate::framing::MemberKind> {
+    use crate::framing::MemberKind;
+    [
+        ("IFCBEAM", MemberKind::Beam),
+        ("IFCCOLUMN", MemberKind::Column),
+        ("IFCMEMBER", MemberKind::Bar),
+    ]
+    .into_iter()
+    .find_map(|(name, kind)| entity_type.eq_ignore_ascii_case(name).then_some(kind))
+}
+
+fn ifc_promotion_target<'a>(
+    state: &'a PrecalculationState,
+    reference_id: Uuid,
+    guid: &str,
+    expected_sha256: Option<&str>,
+) -> Result<
+    (
+        &'a IfcReference,
+        &'a IfcCandidate,
+        crate::framing::MemberKind,
+    ),
+    DomainError,
+> {
+    let source = state
+        .ifc
+        .iter()
+        .find(|r| r.id == reference_id)
+        .ok_or(DomainError::UnknownReference(reference_id))?;
+    if expected_sha256.is_some_and(|expected| expected != source.sha256) {
+        return Err(invalid(format!(
+            "A referência IFC {reference_id} mudou. Confira a revisão atual ({}) antes de promover.",
+            source.sha256
+        )));
+    }
+    let candidate = source
+        .candidates
+        .iter()
+        .find(|c| c.guid == guid)
+        .ok_or_else(|| {
+            invalid(format!(
+                "GUID {guid} não encontrado na referência IFC {reference_id}."
+            ))
+        })?;
+    let kind = ifc_member_kind(&candidate.entity_type).ok_or_else(|| invalid(format!(
+            "O tipo IFC {} não representa uma peça estrutural suportada. Mantenha o GUID {guid} como referência.",
+            candidate.entity_type
+        )))?;
+    Ok((source, candidate, kind))
+}
+
+fn compare_ifc_revisions(
+    previous: &IfcReference,
+    current: &IfcReference,
+    owners: &BTreeMap<String, IfcGuidOwner>,
+) -> IfcRevisionComparison {
+    let before = ifc_candidate_index(previous);
+    let after = ifc_candidate_index(current);
+    let guids = before
+        .keys()
+        .chain(after.keys())
+        .copied()
+        .collect::<BTreeSet<_>>();
+    let mut report = IfcRevisionComparison {
+        previous_sha256: previous.sha256.clone(),
+        previous_schema: previous.schema,
+        previous_unknown_entity_count: previous.unknown_entity_count,
+        added: 0,
+        changed: 0,
+        removed: 0,
+        unchanged: 0,
+        changes: Vec::new(),
+    };
+    for guid in guids {
+        let mut fields_changed = Vec::new();
+        let (name, kind) = match (before.get(guid), after.get(guid)) {
+            (None, Some(new)) => {
+                report.added += 1;
+                (&new.name, IfcChangeKind::Added)
+            }
+            (Some(old), None) => {
+                report.removed += 1;
+                (&old.name, IfcChangeKind::Removed)
+            }
+            (Some(old), Some(new)) => {
+                if old.start_m != new.start_m || old.end_m != new.end_m {
+                    fields_changed.push(IfcFieldChanged::Geometry);
+                }
+                if old.name != new.name {
+                    fields_changed.push(IfcFieldChanged::Name);
+                }
+                if !old.entity_type.eq_ignore_ascii_case(&new.entity_type) {
+                    fields_changed.push(IfcFieldChanged::EntityType);
+                }
+                if fields_changed.is_empty() {
+                    report.unchanged += 1;
+                    continue;
+                }
+                report.changed += 1;
+                (&new.name, IfcChangeKind::Changed)
+            }
+            (None, None) => unreachable!("GUIDs come from the union of both revisions"),
+        };
+        report.changes.push(IfcCandidateChange {
+            guid: guid.into(),
+            name: name.clone(),
+            kind,
+            fields_changed,
+            project_entity_id: owners.get(guid).map(|owner| owner.entity_id),
+        });
+    }
+    report
+}
+
+/// Compare staged IFC revisions without promoting, replacing or retiring any object.
+pub fn ifc_reference_reviews(
+    project: &Project,
+    state: &PrecalculationState,
+) -> Vec<IfcReferenceReview> {
+    let owners: BTreeMap<_, _> = project
+        .model
+        .identities
+        .iter()
+        .filter_map(|(&id, identity)| ifc_guid_owner(id, identity))
+        .map(|owner| (owner.guid.clone(), owner))
+        .collect();
+    state
+        .ifc
+        .iter()
+        .map(|current| {
+            let mut archived = state
+                .ifc_history
+                .iter()
+                .filter(|revision| revision.id == current.id);
+            IfcReferenceReview {
+                reference_id: current.id,
+                current_sha256: current.sha256.clone(),
+                archived_revisions: archived.clone().count(),
+                comparison: archived
+                    .next_back()
+                    .map(|previous| compare_ifc_revisions(previous, current, &owners)),
+                guid_owners: ifc_candidate_index(current)
+                    .keys()
+                    .filter_map(|guid| owners.get(*guid).cloned())
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+struct ImportedMember {
+    id: Uuid,
+    name: String,
+    kind: crate::framing::MemberKind,
+    points: ([f64; 3], [f64; 3]),
+    material_id: Uuid,
+    section_id: Uuid,
+    origin: SourceOrigin,
+    guid: Option<IfcGuid>,
+}
+
+fn promote_parametric_member(
+    project: &mut Project,
+    record: ImportedMember,
+    actor: &str,
+    revision: u64,
+) -> Result<(), DomainError> {
+    use crate::framing::{
+        FramingEdit, FramingInput, MemberPath, SectionAlignment, SectionStation, SectionVariation,
+    };
+    let ImportedMember {
+        id,
+        name,
+        kind,
+        points: (a, b),
+        material_id,
+        section_id,
+        origin,
+        guid,
+    } = record;
+    if id.is_nil()
+        || project.model.identities.contains_key(&id)
+        || project.objects.iter().any(|o| o.id == id)
+    {
+        return Err(DomainError::DuplicateIdentity(id));
+    }
+    member_geometry_ok(a, b)?;
+    let point = |values| crate::layout::LayoutPoint::Coordinates {
+        position: PointInput {
+            values,
+            unit: crate::LengthUnit::Metre,
+        },
+    };
+    crate::framing::apply(
+        project,
+        FramingEdit::PutMember {
+            id,
+            input: Box::new(FramingInput {
+                name,
+                kind,
+                path: MemberPath::Straight {
+                    start: point(a),
+                    end: point(b),
+                },
+                material_id,
+                sections: vec![SectionStation {
+                    fraction: 0.0,
+                    section_id,
+                }],
+                variation: SectionVariation::Constant,
+                alignment: SectionAlignment::Centroid,
+                eccentricity: PointInput {
+                    values: [0.0; 3],
+                    unit: crate::LengthUnit::Metre,
+                },
+                roll_degrees: 0.0,
+                connections: [None, None],
+            }),
+        },
+        actor,
+        revision,
+    )?;
+    let identity = project
+        .model
+        .identities
+        .get_mut(&id)
+        .ok_or(DomainError::UnknownReference(id))?;
+    identity.origin = origin;
+    if let Some(guid) = guid {
+        identity.ifc_guid = Some(guid);
     }
     Ok(())
 }
@@ -488,10 +1175,31 @@ pub fn apply(
             }
             state.releases.retain(|item| item.id != id);
         }
+        PrecalculationEdit::PutRigidLink { link } => {
+            upsert(&mut state.rigid_links, link.id, |item| item.id, link);
+        }
+        PrecalculationEdit::RemoveRigidLink { id } => {
+            if !state.rigid_links.iter().any(|item| item.id == id) {
+                return Err(DomainError::UnknownReference(id));
+            }
+            state.rigid_links.retain(|item| item.id != id);
+        }
         PrecalculationEdit::PutDrawing {
             reference,
             expected_sha256,
         } => {
+            if state.dxf_records.contains_key(&reference.id)
+                && state.drawings.iter().any(|current| {
+                    current.id == reference.id
+                        && (current.traces != reference.traces
+                            || current.sha256 != reference.sha256
+                            || current.format != reference.format)
+                })
+            {
+                return Err(invalid(
+                    "Para atualizar a geometria deste DXF, importe o novo conteúdo original.",
+                ));
+            }
             update_source(
                 &mut state.drawings,
                 reference.id,
@@ -501,18 +1209,52 @@ pub fn apply(
                 reference,
             )?;
         }
-        PrecalculationEdit::PutIfc {
-            reference,
+        PrecalculationEdit::ImportDxf {
+            id,
+            label,
+            source_text,
             expected_sha256,
+            calibration,
+            origin_m,
         } => {
+            let parsed = crate::dxf_reference::parse_dxf_reference(source_text.as_bytes())?;
+            if parsed.traces.is_empty() {
+                return Err(invalid(
+                    "Este DXF não contém traços no recorte aceito. Nenhuma referência foi gravada.",
+                ));
+            }
+            let reference = DrawingReference {
+                id,
+                label,
+                format: ReferenceFormat::Dxf,
+                sha256: parsed.sha256,
+                calibration,
+                origin_m,
+                traces: parsed.traces,
+            };
             update_source(
-                &mut state.ifc,
-                reference.id,
+                &mut state.drawings,
+                id,
                 expected_sha256.as_deref(),
                 |r| r.id,
                 |r| r.sha256.as_str(),
                 reference,
             )?;
+            state.dxf_records.insert(
+                id,
+                DxfRecord {
+                    source_text,
+                    units: parsed.units,
+                    layers: parsed.layers,
+                    omissions: parsed.omissions,
+                },
+            );
+        }
+        PrecalculationEdit::PutIfc {
+            reference,
+            expected_sha256,
+        } => {
+            put_ifc_reference(&mut state, reference, expected_sha256.as_deref())?;
         }
         PrecalculationEdit::PromoteDrawing {
             reference_id,
@@ -565,6 +1307,85 @@ pub fn apply(
                 revision,
             )?;
         }
+        PrecalculationEdit::PromoteDrawingMember {
+            reference_id,
+            trace_id,
+            member_id,
+            name,
+            shape,
+            material_id,
+            section_id,
+            confirm_dimensions,
+        } => {
+            if !confirm_dimensions {
+                return Err(invalid(
+                    "Confira as duas cotas e confirme o traço antes da promoção.",
+                ));
+            }
+            let drawing = state
+                .drawings
+                .iter()
+                .find(|r| r.id == reference_id)
+                .ok_or(DomainError::UnknownReference(reference_id))?;
+            let (scale, _, discrepancy) = drawing.calibration.factors()?;
+            if discrepancy > 0.01 {
+                return Err(invalid(
+                    "Escalas discrepantes em mais de 1%. Corrija a referência antes da promoção.",
+                ));
+            }
+            let trace = drawing
+                .traces
+                .iter()
+                .find(|r| r.id == trace_id && r.visible)
+                .ok_or(DomainError::UnknownReference(trace_id))?;
+            let map =
+                |p: [f64; 3]| std::array::from_fn(|i| p[i].mul_add(scale, drawing.origin_m[i]));
+            let a = map(trace.a);
+            let (kind, b) = match shape {
+                DrawingMemberShape::Beam {} => (crate::framing::MemberKind::Beam, map(trace.b)),
+                DrawingMemberShape::Column { height_m }
+                    if height_m.is_finite() && height_m > 1e-6 =>
+                {
+                    (
+                        crate::framing::MemberKind::Column,
+                        [a[0], a[1], a[2] + height_m],
+                    )
+                }
+                DrawingMemberShape::Column { .. } => {
+                    return Err(invalid("Informe altura positiva em metros para o pilar."));
+                }
+            };
+            let origin = SourceOrigin::Imported {
+                system: format!("{:?}", drawing.format),
+                reference: drawing.sha256.clone(),
+                external_id: trace.id.to_string(),
+            };
+            if project
+                .model
+                .identities
+                .values()
+                .any(|identity| identity.origin == origin && identity.retired_revision.is_none())
+            {
+                return Err(invalid(
+                    "O traço já tem peça promovida nessa revisão da referência.",
+                ));
+            }
+            promote_parametric_member(
+                project,
+                ImportedMember {
+                    id: member_id,
+                    name,
+                    kind,
+                    points: (a, b),
+                    material_id,
+                    section_id,
+                    origin,
+                    guid: None,
+                },
+                actor,
+                revision,
+            )?;
+        }
         PrecalculationEdit::PromoteIfc {
             reference_id,
             guid,
@@ -576,32 +1397,8 @@ pub fn apply(
                     "A promoção IFC requer confirmação explícita das hipóteses físicas.",
                 ));
             }
-            let source = state
-                .ifc
-                .iter()
-                .find(|r| r.id == reference_id)
-                .ok_or(DomainError::UnknownReference(reference_id))?;
-            let c = source
-                .candidates
-                .iter()
-                .find(|c| c.guid == guid)
-                .ok_or_else(|| invalid("GUID não encontrado no IFC importado."))?;
-            if !["IFCBEAM", "IFCCOLUMN", "IFCMEMBER"]
-                .iter()
-                .any(|ty| c.entity_type.eq_ignore_ascii_case(ty))
-            {
-                return Err(invalid(
-                    "O tipo IFC não representa uma barra estrutural suportada. Mantenha-o como referência.",
-                ));
-            }
-            if project.model.identities.values().any(|identity| {
-                matches!(&identity.origin, SourceOrigin::Imported {reference,external_id,..}
-                    if reference == &source.sha256 && external_id == &guid)
-            }) {
-                return Err(invalid(
-                    "Elemento IFC já foi promovido. Reimportação não duplica objetos.",
-                ));
-            }
+            let (source, c, _) = ifc_promotion_target(&state, reference_id, &guid, None)?;
+            let parsed_guid = available_ifc_guid(project, &guid)?;
             insert_promoted(
                 project,
                 c.name.clone(),
@@ -611,10 +1408,47 @@ pub fn apply(
                     SourceOrigin::Imported {
                         system: "IFC".into(),
                         reference: source.sha256.clone(),
-                        external_id: guid.clone(),
+                        external_id: guid,
                     },
-                    Some(IfcGuid::try_from(guid)?),
+                    Some(parsed_guid),
                 ),
+                actor,
+                revision,
+            )?;
+        }
+        PrecalculationEdit::PromoteIfcMember {
+            reference_id,
+            expected_sha256,
+            guid,
+            object_id,
+            material_id,
+            section_id,
+            confirm_hypotheses,
+        } => {
+            if !confirm_hypotheses {
+                return Err(invalid(
+                    "Confira a geometria, a seção e o material antes de promover a candidata IFC.",
+                ));
+            }
+            let (source, candidate, kind) =
+                ifc_promotion_target(&state, reference_id, &guid, Some(&expected_sha256))?;
+            let parsed_guid = available_ifc_guid(project, &guid)?;
+            promote_parametric_member(
+                project,
+                ImportedMember {
+                    id: object_id,
+                    name: candidate.name.clone(),
+                    kind,
+                    points: (candidate.start_m, candidate.end_m),
+                    material_id,
+                    section_id,
+                    origin: SourceOrigin::Imported {
+                        system: "IFC".into(),
+                        reference: source.sha256.clone(),
+                        external_id: guid,
+                    },
+                    guid: Some(parsed_guid),
+                },
                 actor,
                 revision,
             )?;
@@ -670,6 +1504,7 @@ pub fn apply(
                     object_id: id,
                     linked,
                     overridden: false,
+                    translation_m: Some(Point3::try_from(delta)?),
                 });
             }
         }
@@ -689,15 +1524,167 @@ pub fn apply(
                 return Err(DomainError::UnknownReference(id));
             }
             for id in object_ids {
-                let target = project
+                let object = project
                     .objects
-                    .iter_mut()
+                    .iter()
                     .find(|o| o.id == id)
                     .ok_or(DomainError::UnknownReference(id))?;
-                target.material_id = material_id;
+                if material_id.is_some()
+                    && crate::catalogue::assignments(object)?
+                        .contains_key(&crate::catalogue::CatalogKind::Material)
+                {
+                    return Err(invalid(format!(
+                        "Peça {id}: remova explicitamente o material de catálogo antes da alteração em lote."
+                    )));
+                }
+                if let Some(mut member) = crate::framing::metadata(object)? {
+                    member.input.material_id = material_id.ok_or_else(|| {
+                        invalid(format!("Peça {id}: o gerador exige material explícito."))
+                    })?;
+                    crate::framing::apply(
+                        project,
+                        crate::framing::FramingEdit::PutMember {
+                            id,
+                            input: Box::new(member.input),
+                        },
+                        actor,
+                        revision,
+                    )?;
+                } else {
+                    project
+                        .objects
+                        .iter_mut()
+                        .find(|o| o.id == id)
+                        .ok_or(DomainError::UnknownReference(id))?
+                        .material_id = material_id;
+                }
+                // An explicit choice also establishes an exception when the
+                // selected value matches the current source value.
                 if let Some(instance) = state.instances.iter_mut().find(|x| x.object_id == id) {
                     instance.overridden = true;
                 }
+            }
+        }
+        PrecalculationEdit::SetFramingSectionBatch {
+            object_ids,
+            section_id,
+        } => {
+            if object_ids.is_empty()
+                || object_ids.len() > MAX_BATCH
+                || object_ids.iter().collect::<BTreeSet<_>>().len() != object_ids.len()
+            {
+                return Err(invalid(
+                    "Selecione de 1 a 500 peças distintas para alterar seções.",
+                ));
+            }
+            for id in object_ids {
+                let object = project
+                    .objects
+                    .iter()
+                    .find(|object| object.id == id)
+                    .ok_or(DomainError::UnknownReference(id))?;
+                let mut member = crate::framing::metadata(object)?.ok_or_else(|| {
+                    invalid(format!(
+                        "Peça {id} não pertence ao gerador de pilares, vigas ou barras."
+                    ))
+                })?;
+                for station in &mut member.input.sections {
+                    station.section_id = section_id;
+                }
+                crate::framing::apply(
+                    project,
+                    crate::framing::FramingEdit::PutMember {
+                        id,
+                        input: Box::new(member.input),
+                    },
+                    actor,
+                    revision,
+                )?;
+            }
+        }
+        PrecalculationEdit::SetLevelBatch {
+            object_ids,
+            level_id,
+            offset,
+        } => {
+            if object_ids.is_empty()
+                || object_ids.len() > MAX_BATCH
+                || object_ids.iter().collect::<BTreeSet<_>>().len() != object_ids.len()
+            {
+                return Err(invalid(
+                    "Selecione de 1 a 500 peças distintas para alterar o nível.",
+                ));
+            }
+            let bindings: BTreeSet<_> = crate::layout::state(project)?
+                .bindings
+                .into_iter()
+                .map(|item| item.object_id)
+                .collect();
+            for object_id in object_ids {
+                if bindings.contains(&object_id) {
+                    crate::layout::apply(
+                        project,
+                        crate::layout::LayoutEdit::UnbindObject { object_id },
+                        actor,
+                        revision,
+                    )?;
+                }
+                crate::layout::apply(
+                    project,
+                    crate::layout::LayoutEdit::BindObject {
+                        object_id,
+                        level_id,
+                        offset: offset.clone(),
+                    },
+                    actor,
+                    revision,
+                )?;
+            }
+        }
+        PrecalculationEdit::RefreshLinkedCopies { source_ids } => {
+            let selected: BTreeSet<_> = source_ids.iter().copied().collect();
+            if selected.is_empty()
+                || selected.len() != source_ids.len()
+                || selected.len() > MAX_BATCH
+            {
+                return Err(invalid(
+                    "Selecione de 1 a 500 origens distintas para atualizar as cópias.",
+                ));
+            }
+            // The input snapshot is frozen before applying the batch. Updating an
+            // upstream source and a descendant in one call does not imply cascade.
+            let originals: BTreeMap<_, _> = project
+                .objects
+                .iter()
+                .filter(|o| selected.contains(&o.id))
+                .map(|o| (o.id, o.clone()))
+                .collect();
+            if let Some(missing) = selected.iter().find(|id| !originals.contains_key(id)) {
+                return Err(DomainError::UnknownReference(*missing));
+            }
+            for instance in state.instances.iter().filter(|item| {
+                item.linked && !item.overridden && selected.contains(&item.source_id)
+            }) {
+                let source = &originals[&instance.source_id];
+                let target = project
+                    .objects
+                    .iter_mut()
+                    .find(|o| o.id == instance.object_id)
+                    .ok_or(DomainError::UnknownReference(instance.object_id))?;
+                if !source.extensions.is_empty() || !target.extensions.is_empty() {
+                    return Err(invalid(format!(
+                        "Cópia {} ou origem com gerador/atribuição própria. Atualização automática não é suportada.",
+                        target.id
+                    )));
+                }
+                let offset = instance.translation_m.ok_or_else(|| invalid(format!("Cópia antiga {} sem deslocamento de origem registrado. Recrie a cópia para sincronizá-la.", target.id)))?.as_array();
+                let shifted = |point: Point3| {
+                    let p = point.as_array();
+                    Point3::try_from(std::array::from_fn(|i| p[i] + offset[i]))
+                };
+                target.start_m = shifted(source.start_m)?;
+                target.end_m = shifted(source.end_m)?;
+                target.material_id = source.material_id;
             }
         }
     }
@@ -759,24 +1746,34 @@ fn finding(
     }
 }
 
+#[path = "precalculation_load_path.rs"]
+mod load_path;
+
 pub fn review(project: &Project) -> Result<Review, DomainError> {
     let state = state(project)?;
     let mut findings = Vec::new();
-    if project.objects.is_empty() {
+    let has_structural_model = !project.model.analytical_members.is_empty()
+        || project.objects.iter().any(|object| {
+            object.discipline == Discipline::Structure
+                && object.role == PhysicalRole::AnalyticalSource
+        });
+    if !has_structural_model {
         findings.push(finding(
             "projeto",
             "empty_model",
             Severity::Blocker,
             None,
-            "Nenhuma peça foi modelada.",
-            "Não há estrutura para avaliar.",
-            "Insira as peças com geometria e identidades explícitas.",
+            "Nenhuma peça estrutural analítica foi modelada.",
+            "Referências, elementos visuais e objetos de instalações não formam um modelo estrutural.",
+            "Insira ou promova peças estruturais e registre a hipótese analítica correspondente.",
         ));
     }
     for obj in &project.objects {
         if obj.discipline == Discipline::Structure
             && obj.role == PhysicalRole::AnalyticalSource
             && obj.material_id.is_none()
+            && !crate::catalogue::assignments(obj)?
+                .contains_key(&crate::catalogue::CatalogKind::Material)
         {
             findings.push(finding(
                 "materiais",
@@ -789,100 +1786,7 @@ pub fn review(project: &Project) -> Result<Review, DomainError> {
             ));
         }
     }
-    if project
-        .objects
-        .iter()
-        .any(|o| o.discipline == Discipline::Structure && o.role == PhysicalRole::AnalyticalSource)
-        && project.model.analytical_members.is_empty()
-    {
-        findings.push(finding(
-            "geometria",
-            "no_analytical_members",
-            Severity::Blocker,
-            None,
-            "Peças estruturais físicas não possuem barras analíticas conectadas.",
-            "Não é possível conferir a transferência de esforços entre as peças.",
-            "Defina os nós, barras e vínculos analíticos correspondentes.",
-        ));
-    }
-    for obj in &project.objects {
-        if obj.discipline != Discipline::Structure || obj.role != PhysicalRole::AnalyticalSource {
-            continue;
-        }
-        if !project
-            .model
-            .links
-            .iter()
-            .any(|link| link.physical_id == obj.id)
-        {
-            findings.push(finding(
-                "geometria",
-                "unlinked_physical",
-                Severity::Blocker,
-                Some(obj.id),
-                "Peça física sem vínculo explícito com elemento ou região analítica.",
-                "A transferência de esforços desta peça não está definida.",
-                "Associe a peça ao elemento analítico correspondente.",
-            ));
-        }
-        if let Some(surface) = crate::surfaces::metadata(obj)?
-            && surface.surface.supports.is_empty()
-            && surface
-                .surface
-                .edge_conditions
-                .iter()
-                .all(|edge| matches!(&edge.behavior, crate::surfaces::EdgeBehavior::Free {}))
-        {
-            findings.push(finding(
-                "vínculos",
-                "unsupported_surface",
-                Severity::Blocker,
-                Some(obj.id),
-                "Laje ou painel sem apoio explícito registrado.",
-                "Não há caminho de cargas declarado para o contorno.",
-                "Cadastre apoios de superfície ou vínculos de borda com peças existentes.",
-            ));
-        }
-    }
-    let mut adjacency: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
-    for member in &project.model.analytical_members {
-        adjacency
-            .entry(member.start_node_id)
-            .or_default()
-            .push(member.end_node_id);
-        adjacency
-            .entry(member.end_node_id)
-            .or_default()
-            .push(member.start_node_id);
-    }
-    let mut reached = BTreeSet::new();
-    let supports: BTreeSet<_> = state.supports.iter().map(|item| item.node_id).collect();
-    for node in &project.model.analytical_nodes {
-        if !reached.insert(node.id) {
-            continue;
-        }
-        let mut pending = vec![node.id];
-        let mut anchored = false;
-        while let Some(current) = pending.pop() {
-            anchored |= supports.contains(&current);
-            for next in adjacency.get(&current).into_iter().flatten() {
-                if reached.insert(*next) {
-                    pending.push(*next);
-                }
-            }
-        }
-        if !anchored {
-            findings.push(finding(
-                "vínculos",
-                "unsupported_component",
-                Severity::Blocker,
-                Some(node.id),
-                "Conjunto de nós e barras sem apoio em sua componente conectada.",
-                "O subconjunto pode se deslocar sem resistência de contorno.",
-                "Defina os apoios físicos ou conexões analíticas faltantes.",
-            ));
-        }
-    }
+    let attached_nodes = load_path::inspect(project, &state, &mut findings)?;
     let mut coordinates = BTreeMap::new();
     for node in &project.model.analytical_nodes {
         let pos = node.position_m.as_array();
@@ -901,24 +1805,36 @@ pub fn review(project: &Project) -> Result<Review, DomainError> {
                 ),
             ));
         }
-        if !project
-            .model
-            .analytical_members
-            .iter()
-            .any(|m| m.start_node_id == node.id || m.end_node_id == node.id)
-        {
+        if !attached_nodes.contains(&node.id) {
             findings.push(finding(
                 "geometria",
                 "disconnected_node",
                 Severity::Blocker,
                 Some(node.id),
-                "Nó analítico sem nenhuma barra conectada.",
+                "Nó analítico sem barra ou vínculo rígido conectado.",
                 "A transferência de esforços está indefinida.",
-                "Conecte o nó explicitamente à geometria estrutural pertinente.",
+                "Conecte o nó explicitamente à geometria estrutural pertinente e confira suas liberações.",
             ));
         }
     }
     let mut actions = BTreeSet::new();
+    if has_structural_model
+        && project
+            .model
+            .actions
+            .iter()
+            .all(|action| action.force.si() == [0.0; 3] && action.couple.si() == [0.0; 3])
+    {
+        findings.push(finding(
+            "ações",
+            "no_declared_actions",
+            Severity::Blocker,
+            None,
+            "O modelo não tem ações nodais declaradas com valor diferente de zero.",
+            "Esta revisão não supõe peso próprio automático nem entradas de carga ausentes.",
+            "Registre a força ou o momento e o nó onde a ação é aplicada.",
+        ));
+    }
     for action in &project.model.actions {
         let signature = serde_json::to_string(&(
             action.application_node_id,
@@ -1022,6 +1938,14 @@ pub fn review(project: &Project) -> Result<Review, DomainError> {
         "Concluir as verificações de modelagem não certifica esforços nem dimensionamento.",
         "Somente uma etapa futura de solver qualificado poderá produzir resultados.",
     ));
+    findings.sort_by_key(|finding| {
+        let priority = match finding.severity {
+            Severity::Blocker => 0,
+            Severity::Warning => 1,
+            Severity::Info => 2,
+        };
+        (priority, finding.entity_id)
+    });
     Ok(Review {
         project_id: project.id,
         revision: project.revision,
@@ -1039,7 +1963,7 @@ pub fn review(project: &Project) -> Result<Review, DomainError> {
         ready_for_engineering_calculation: !findings
             .iter()
             .any(|f| f.severity == Severity::Blocker)
-            && !project.objects.is_empty(),
+            && has_structural_model,
         calculation_approved: false,
         findings,
     })

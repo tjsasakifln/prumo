@@ -60,6 +60,15 @@ pub(super) fn edit_schema() -> Value {
         "freedoms":degrees,"justification":name}),
         &["id", "member_id", "end", "freedoms", "justification"],
     );
+    let rigid_link = record(
+        json!({"id":id,"independent_node_id":id,"dependent_node_id":id,"justification":name}),
+        &[
+            "id",
+            "independent_node_id",
+            "dependent_node_id",
+            "justification",
+        ],
+    );
     let sample = record(
         json!({"measured_a":number,"actual_a_m":number,
         "measured_b":number,"actual_b_m":number}),
@@ -113,16 +122,30 @@ pub(super) fn edit_schema() -> Value {
         edit("remove_support",json!({"id":id}),&["id"]),
         edit("put_release",json!({"release":release}),&["release"]),
         edit("remove_release",json!({"id":id}),&["id"]),
+        edit("put_rigid_link",json!({"link":rigid_link}),&["link"]),
+        edit("remove_rigid_link",json!({"id":id}),&["id"]),
         edit("put_drawing",json!({"reference":drawing,"expected_sha256":optional_sha}),&["reference"]),
+        edit("import_dxf",json!({"id":id,"label":name,"source_text":{"type":"string","minLength":1,"maxLength":65536,"description":"Texto DXF UTF-8 ou ASCII. Todo o pedido JSON, inclusive escapes e envelope, deve caber nos 64 KiB do transporte local."}, "expected_sha256":optional_sha,"calibration":sample,"origin_m":vector}),
+            &["id","label","source_text","calibration","origin_m"]),
         edit("put_ifc",json!({"reference":ifc,"expected_sha256":optional_sha}),&["reference"]),
         edit("promote_drawing",json!({"reference_id":id,"trace_id":id,"name":name,
             "material_id":optional_id,"confirm_dimensions":{"type":"boolean"}}),
             &["reference_id","trace_id","name","confirm_dimensions"]),
+        edit("promote_drawing_member",json!({"reference_id":id,"trace_id":id,"member_id":id,"name":name,
+            "shape":{"oneOf":[record(json!({"kind":{"const":"beam"}}),&["kind"]),record(json!({"kind":{"const":"column"},"height_m":{"type":"number","exclusiveMinimum":0.000001}}),&["kind","height_m"])]},
+            "material_id":id,"section_id":id,"confirm_dimensions":{"type":"boolean"}}),
+            &["reference_id","trace_id","member_id","name","shape","material_id","section_id","confirm_dimensions"]),
         edit("promote_ifc",json!({"reference_id":id,"guid":name,
             "material_id":optional_id,"confirm_hypotheses":{"type":"boolean"}}),
             &["reference_id","guid","confirm_hypotheses"]),
+        edit("promote_ifc_member",json!({"reference_id":id,"expected_sha256":hash,"guid":name,
+            "object_id":id,"material_id":id,"section_id":id,"confirm_hypotheses":{"type":"boolean"}}),
+            &["reference_id","expected_sha256","guid","object_id","material_id","section_id","confirm_hypotheses"]),
         edit("copy_batch",json!({"object_ids":ids,"translation":point,"linked":{"type":"boolean"}}),
             &["object_ids","translation","linked"]),
+        edit("refresh_linked_copies",json!({"source_ids":ids}),&["source_ids"]),
+        edit("set_framing_section_batch",json!({"object_ids":ids,"section_id":id}),&["object_ids","section_id"]),
+        edit("set_level_batch",json!({"object_ids":ids,"level_id":id,"offset":{"type":"string","minLength":1,"maxLength":256}}),&["object_ids","level_id","offset"]),
         edit("set_material_batch",json!({"object_ids":ids,"material_id":optional_id}),
             &["object_ids","material_id"])
     ]})

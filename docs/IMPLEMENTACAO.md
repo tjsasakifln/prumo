@@ -21,7 +21,7 @@ O planejamento integral permanece nas 250 issues. Esta página identifica o incr
 | PRU-015 | Paredes, núcleos, vigas de acoplamento, escadas, rampas, patamares e continuidade declarada | [Matriz PRU-015](evidencias/PRU-015.md) |
 | PRU-016 a PRU-250 | Planejadas | [Roadmap](../ROADMAP.md) |
 
-As PRU-011 a PRU-015 foram preparadas sobre a PR #258, por solicitação expressa do proprietário. A tabela descreve o código desta branch; não declara as issues encerradas. A integração depende da base PRU-006 a PRU-010, da matriz obrigatória e da distribuição dos pacotes. Consulte o [registro conjunto PRU-011 a PRU-015](evidencias/PRU-011-015.md) para resultados e pendências verificadas.
+O primeiro incremento das PRU-011 a PRU-015 foi integrado pela PR #259. A PR #262 consolidou a base e os aceites das PRU-006 a PRU-010. A [PR #263](https://github.com/tjsasakifln/prumo/pull/263) e o [registro conjunto PRU-011 a PRU-015](evidencias/PRU-011-015.md) distinguem a matriz inicial, as correções e os ensaios da versão revisada. A ordem de aceite segue os estados registrados nas issues.
 
 O incremento modela peças, nós e barras analíticas, materiais, ações, ambientes, redes, circuitos, portas e conexões. Vínculos e conectividade são explícitos. A inspeção produz comprimentos e contagens com bases preservadas e invalidação rastreável. Nenhum solver, dimensionamento normativo, intercâmbio IFC completo ou documento de engenharia está liberado por esse incremento.
 

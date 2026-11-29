@@ -53,6 +53,16 @@ impl ViewportView {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, project: &Project, actions: &mut Vec<UiAction>) {
+        let _ = self.show_with_keyboard_reveal(ui, project, actions, false);
+    }
+
+    pub(crate) fn show_with_keyboard_reveal(
+        &mut self,
+        ui: &mut egui::Ui,
+        project: &Project,
+        actions: &mut Vec<UiAction>,
+        reveal_focus: bool,
+    ) -> Option<(egui::Id, egui::Rect)> {
         self.state.synchronize(project);
         self.kind = self.state.active_view;
         ui.heading("Ambiente 2D/3D");
@@ -105,12 +115,13 @@ impl ViewportView {
         ui.label("Guias tracejadas são referências de eixos e níveis, sem conexão automática.");
         ui.label("Clique em uma peça. Cliques repetidos alternam peças sobrepostas. Tab e Enter operam os controles; na vista, use setas, +, − e Home.");
         self.navigation(ui, actions);
-        self.object_selector(ui, project, actions);
+        let list_focus = self.object_selector(ui, project, actions, reveal_focus);
         self.properties(ui, project);
         self.accessibility(ui, actions);
         if self.export_available && ui.button("Exportar projeto para vista web").on_hover_text("Salva uma cópia JSON do modelo no diretório do projeto para abrir no visualizador web.").clicked() {
             actions.push(UiAction::ExportWebProject);
         }
+        list_focus
     }
 
     pub fn diagnostics(
@@ -405,7 +416,9 @@ impl ViewportView {
         ui: &mut egui::Ui,
         project: &Project,
         actions: &mut Vec<UiAction>,
-    ) {
+        reveal_focus: bool,
+    ) -> Option<(egui::Id, egui::Rect)> {
+        let mut parent_target = None;
         ui.collapsing("Árvore de objetos e seleção",|ui| {
             let label=ui.label("Buscar peça por nome ou identidade");
             ui.text_edit_singleline(&mut self.filter).labelled_by(label.id);
@@ -416,17 +429,37 @@ impl ViewportView {
                 button(ui,actions,"Limpar seleção",ViewCommand::ClearSelection {});
             });
             let filter=self.filter.to_lowercase();
-            egui::ScrollArea::vertical().max_height(190.0).id_salt("viewport-object-tree").show(ui,|ui| {
+            let list = egui::ScrollArea::vertical().max_height(190.0).id_salt("viewport-object-tree").show(ui,|ui| {
+                let mut focused = None;
                 for object in &project.objects {
                     if !filter.is_empty() && !object.name.to_lowercase().contains(&filter) && !object.id.to_string().contains(&filter) { continue; }
                     let (visible,reason)=self.state.visibility(project, object);
                     let selected=self.state.selected_id==Some(object.id);
                     let name=format!("{}{} | {} | Z {:.3} a {:.3} m",if selected{"Selecionado: "}else{""},object.name,if visible{"Visível"}else{reason},object.start_m[2].min(object.end_m[2]),object.start_m[2].max(object.end_m[2]));
-                    if ui.selectable_label(selected,name).on_hover_text(format!("Identidade: {}\nDisciplina: {}",object.id,Self::discipline_label(object.discipline))).clicked() {
+                    let row = ui.selectable_label(selected,name).on_hover_text(format!("Identidade: {}\nDisciplina: {}",object.id,Self::discipline_label(object.discipline)));
+                    if row.clicked() {
                         actions.push(UiAction::View(ViewCommand::Select{object_id:object.id,reveal:true}));
                     }
+                    if reveal_focus && row.has_focus() {
+                        focused = Some((row.id, row.rect));
+                    }
                 }
+                if let Some((_, rect)) = focused
+                    && ui.clip_rect().height() >= rect.height() + 8.0
+                {
+                    crate::reveal_vertically(ui, rect);
+                }
+                focused
             });
+            if let Some((id, rect)) = list.inner {
+                // The outer pane reveals the row's destination within the list,
+                // not its unbounded position in the list's scrollable content.
+                let top = list.inner_rect.top() + 4.0;
+                let bottom = (list.inner_rect.bottom() - 4.0 - rect.height()).max(top);
+                parent_target = Some((id, rect.translate(egui::vec2(
+                    0.0, rect.top().clamp(top, bottom) - rect.top(),
+                ))));
+            }
         });
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(self.state.selected_id.is_some(), |ui| {
@@ -445,6 +478,7 @@ impl ViewportView {
                 );
             });
         });
+        parent_target
     }
 
     fn properties(&self, ui: &mut egui::Ui, project: &Project) {

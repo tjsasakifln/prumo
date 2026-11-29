@@ -879,7 +879,6 @@ fn put_member(
     if id.is_nil() {
         return Err(DomainError::DuplicateIdentity(id));
     }
-    let geometry = resolve_geometry(project, &input)?;
     let old = project
         .objects
         .iter()
@@ -890,6 +889,9 @@ fn put_member(
     if project.objects.iter().any(|o| o.id == id) && old.is_none() {
         return Err(invalid("Identidade pertence a peça de outro tipo."));
     }
+    let truss_id = truss_id.or_else(|| old.as_ref().and_then(|o| o.truss_id));
+    require_axial_truss_bar(truss_id, input.kind)?;
+    let geometry = resolve_geometry(project, &input)?;
     if let Some(old) = &old {
         if old.node_ids.len() != geometry.analytical_points_m.len() {
             return Err(invalid(
@@ -1042,7 +1044,7 @@ fn put_member(
         analytical_chord_length_m: geometry.analytical_chord_length_m,
         maximum_chord_error_m: geometry.maximum_chord_error_m,
         maximum_physical_chord_error_m: geometry.maximum_physical_chord_error_m,
-        truss_id: truss_id.or_else(|| old.as_ref().and_then(|o| o.truss_id)),
+        truss_id,
     };
     let start_m = record.physical_points_m[0];
     let end_m = *record
@@ -1356,12 +1358,28 @@ pub fn regenerate_layout_dependents(project: &mut Project) -> Result<(), DomainE
     *project = candidate;
     Ok(())
 }
+fn require_axial_truss_bar(truss_id: Option<Uuid>, kind: MemberKind) -> Result<(), DomainError> {
+    if truss_id.is_some() && kind != MemberKind::TrussBar {
+        return Err(invalid(
+            "Uma barra pertencente a treliça mantém comportamento somente axial.",
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_project(project: &Project) -> Result<(), DomainError> {
     let mut represented = BTreeSet::new();
+    let mut edges = BTreeMap::new();
+    for member in &project.model.analytical_members {
+        *edges
+            .entry(unordered_nodes(member.start_node_id, member.end_node_id))
+            .or_insert(0usize) += 1;
+    }
     for object in &project.objects {
         let Some(record) = metadata(object)? else {
             continue;
         };
+        require_axial_truss_bar(record.truss_id, record.input.kind)?;
         if object.discipline != Discipline::Structure
             || object.role != PhysicalRole::AnalyticalSource
             || object.material_id != Some(record.input.material_id)
@@ -1480,6 +1498,9 @@ pub fn validate_project(project: &Project) -> Result<(), DomainError> {
                 .iter()
                 .find(|m| m.id == *member_id)
                 .ok_or(DomainError::UnknownReference(*member_id))?;
+            if edges[&unordered_nodes(member.start_node_id, member.end_node_id)] != 1 {
+                return Err(invalid("Ligação analítica duplicada entre os mesmos nós."));
+            }
             if member.start_node_id != record.node_ids[index]
                 || member.end_node_id != record.node_ids[index + 1]
                 || Vector3::from(member.local_y).metric_distance(&Vector3::from(analytical_y(
@@ -1510,4 +1531,8 @@ pub fn validate_project(project: &Project) -> Result<(), DomainError> {
         }
     }
     Ok(())
+}
+
+fn unordered_nodes(first: Uuid, second: Uuid) -> (Uuid, Uuid) {
+    (first.min(second), first.max(second))
 }

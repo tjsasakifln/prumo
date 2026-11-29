@@ -13,6 +13,7 @@ pub mod canonical;
 pub mod catalogue;
 pub mod components;
 pub mod dependencies;
+pub mod dxf_reference;
 pub mod framing;
 pub mod geometry;
 pub mod identity;

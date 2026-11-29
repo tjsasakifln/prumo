@@ -135,6 +135,52 @@ fn ambiguous_measure_stays_visible_and_does_not_create_level() {
     assert_eq!(ui.state().view.layout.level_elevation, "1.000,50 m");
 }
 #[test]
+fn inclined_axes_and_level_offset_preview_follow_current_fields_without_drag() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut ui = harness(directory.path().join("axes.prumo"));
+    click(&mut ui, "Criar projeto");
+    click(&mut ui, "Eixos, níveis e encaixes");
+    text(&mut ui, "Cota do nível", "3,45 m");
+    click(&mut ui, "Criar nível");
+    click(&mut ui, "Eixos ortogonais e inclinados");
+    text(&mut ui, "Direção do eixo (graus)", "45");
+    click(&mut ui, "Criar eixo");
+    click(&mut ui, "Preparar novo eixo");
+    text(&mut ui, "Nome do eixo", "B");
+    text(&mut ui, "Origem do eixo: X (com unidade)", "2 m");
+    text(&mut ui, "Direção do eixo (graus)", "-45");
+    click(&mut ui, "Criar eixo");
+    let before = ui.state().project.as_ref().unwrap().clone();
+
+    click(&mut ui, "Prévia de encaixe");
+    click(&mut ui, "Tipo de encaixe");
+    click(&mut ui, "Interseção");
+    click(&mut ui, "Primeiro eixo");
+    click(&mut ui, "A");
+    click(&mut ui, "Segundo eixo");
+    click(&mut ui, "B");
+    click(&mut ui, "Nível da interseção");
+    click(&mut ui, "Térreo (3.450 m)");
+    text(&mut ui, "Desnível da interseção", "15 cm");
+    click(&mut ui, "Mostrar vínculo proposto");
+    let first_result = "X 1.000000 m | Y 1.000000 m | Z 3.600000 m";
+    assert!(ui.query_by_label(first_result).is_some());
+    assert!(ui.query_by_label("Referência geométrica: A").is_some());
+    assert!(ui.query_by_label("Encaixe por interseção. A proposta não cria vínculo estrutural, hidráulico ou elétrico.").is_some());
+
+    text(&mut ui, "Desnível da interseção", "30 cm");
+    assert!(ui.query_by_label(first_result).is_none());
+    assert!(ui.query_by_label("Prévia de encaixe desatualizada. Confira novamente após alterar os valores ou o projeto.").is_some());
+    click(&mut ui, "Mostrar vínculo proposto");
+    let current_result = "X 1.000000 m | Y 1.000000 m | Z 3.750000 m";
+    assert!(ui.query_by_label(current_result).is_some());
+    text(&mut ui, "Desnível da interseção", "1.000,50 m");
+    click(&mut ui, "Mostrar vínculo proposto");
+    assert!(ui.query_by_label(current_result).is_none());
+    assert!(ui.state().view.layout.message.contains("ambíguo"));
+    assert_eq!(ui.state().project.as_ref(), Some(&before));
+}
+#[test]
 fn member_form_creates_real_physical_and_analytical_objects() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("member.prumo");
@@ -153,6 +199,13 @@ fn member_form_creates_real_physical_and_analytical_objects() {
     assert_eq!(project.model.analytical_members.len(), 1);
     assert_eq!(project.model.links.len(), 1);
     let id = project.objects[0].id;
+    let node_names: Vec<_> = project
+        .model
+        .analytical_nodes
+        .iter()
+        .map(|node| node.name.clone())
+        .collect();
+    let after_creation = project.clone();
     assert_eq!(
         framing::inspect(project, id)
             .unwrap()
@@ -160,6 +213,15 @@ fn member_form_creates_real_physical_and_analytical_objects() {
             .physical_length_m,
         4.
     );
+    click(&mut ui, "Alinhamento, excentricidade e conexões explícitas");
+    click(&mut ui, "Conexão no início");
+    click(&mut ui, &node_names[0]);
+    click(&mut ui, "Conexão no fim");
+    click(&mut ui, &node_names[1]);
+    click(&mut ui, "Conferir peça física e analítica");
+    assert!(ui.state().view.framing.preview.is_none());
+    assert!(ui.state().view.framing.message.contains("duplicada"));
+    assert_eq!(ui.state().project.as_ref(), Some(&after_creation));
     drop(ui);
     let reopened = Desktop::new(path);
     assert_eq!(

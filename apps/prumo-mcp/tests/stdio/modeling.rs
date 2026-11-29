@@ -39,6 +39,184 @@ fn hash(value: &Value) -> &str {
 }
 
 #[tokio::test]
+async fn ifc_manifest_reimports_and_keeps_the_original_parameterized_piece_over_mcp() {
+    use prumo_domain::catalogue::{CatalogEntry, CatalogPayload, CatalogSource, SectionShape};
+    use prumo_domain::identity::IfcGuid;
+    use prumo_domain::model::{MaterialFamily, MaterialInput, ModelEdit};
+    use prumo_domain::units::{DensityInput, DensityUnit, PressureInput, PressureUnit};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("ifc-reimport.prumo");
+    let host = ProjectService::open(&path, AccessMode::ReadWrite, "host").unwrap();
+    let project = host
+        .create("Modelo IFC de prova", LengthUnit::Metre)
+        .unwrap();
+    let project = host
+        .edit_model(
+            project.revision,
+            ModelEdit::AddMaterial {
+                material: MaterialInput {
+                    name: "Aço de prova".into(),
+                    family: MaterialFamily::Steel,
+                    elastic_modulus: PressureInput {
+                        value: 200.0,
+                        unit: PressureUnit::Gigapascal,
+                    },
+                    density: DensityInput {
+                        value: 7850.0,
+                        unit: DensityUnit::KilogramPerCubicMetre,
+                    },
+                    poisson_ratio: 0.3,
+                },
+            },
+        )
+        .unwrap();
+    let material_id = project.model.materials[0].id;
+    let section_id = Uuid::new_v4();
+    let project = host
+        .edit_model(
+            project.revision,
+            ModelEdit::PutCatalogEntry {
+                entry: CatalogEntry {
+                    id: section_id,
+                    revision: 1,
+                    name: "Seção 20 x 40 cm de prova".into(),
+                    source: CatalogSource {
+                        publisher: "Prumo teste".into(),
+                        reference: "Dimensões originais".into(),
+                        edition: "1".into(),
+                        revision: "1".into(),
+                        data_license: "Fixture original".into(),
+                        original_record: None,
+                    },
+                    applicability: vec![],
+                    customization: None,
+                    payload: CatalogPayload::Section {
+                        shape: SectionShape::Rectangle {
+                            width_m: 0.2,
+                            height_m: 0.4,
+                        },
+                    },
+                },
+            },
+        )
+        .unwrap();
+    let reference_id = Uuid::new_v4();
+    let object_id = Uuid::new_v4();
+    let guid = IfcGuid::from_uuid(Uuid::new_v4()).as_str().to_owned();
+    let prior = "a".repeat(64);
+    let later = "b".repeat(64);
+    let edit = |expected_revision, command| {
+        json!({"expected_revision":expected_revision,
+            "edit":{"edit":"edit_precalculation","command":command}})
+    };
+    let stage = |sha: &str, expected: Option<&str>, height: f64| {
+        json!({
+            "operation":"put_ifc","expected_sha256":expected,
+            "reference":{"id":reference_id,"label":"Referência IFC declarada","sha256":sha,"schema":"ifc4",
+                "candidates":[{"guid":guid,"name":"P01","entity_type":"IFCCOLUMN",
+                    "start_m":[1e-7,0,0],"end_m":[1e-7,0,height]}],
+                "unknown_entity_count":0}
+        })
+    };
+    let promote = |sha: &str, id: Uuid| {
+        json!({"operation":"promote_ifc_member",
+        "reference_id":reference_id,"expected_sha256":sha,"guid":guid,"object_id":id,
+        "material_id":material_id,"section_id":section_id,"confirm_hypotheses":true})
+    };
+
+    let mut client = wire(&path, &["--allow-write"]);
+    let staged = wire_call(
+        &mut client,
+        "prumo.model.edit",
+        edit(project.revision, stage(&prior, None, 3.0)),
+    )
+    .await;
+    assert_eq!(staged["project"]["objects"], json!([]));
+    let revision = staged["project"]["revision"].as_u64().unwrap();
+    let promoted = wire_call(
+        &mut client,
+        "prumo.model.edit",
+        edit(revision, promote(&prior, object_id)),
+    )
+    .await;
+    let promoted_project: prumo_domain::Project =
+        serde_json::from_value(promoted["project"].clone()).unwrap();
+    let promoted_item = &promoted_project.objects[0];
+    assert_eq!(promoted_item.id, object_id);
+    let promoted_record = prumo_domain::framing::metadata(promoted_item)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        promoted_record.input.kind,
+        prumo_domain::framing::MemberKind::Column
+    );
+    assert_eq!(promoted_record.input.sections[0].section_id, section_id);
+    assert_eq!(promoted_item.start_m.as_array(), [1e-7, 0.0, 0.0]);
+    assert_eq!(promoted_item.end_m.as_array(), [1e-7, 0.0, 3.0]);
+
+    let revised = wire_call(
+        &mut client,
+        "prumo.model.edit",
+        edit(promoted_project.revision, stage(&later, Some(&prior), 3.4)),
+    )
+    .await;
+    assert_eq!(
+        revised["project"]["objects"],
+        promoted["project"]["objects"]
+    );
+    let revision = revised["project"]["revision"].as_u64().unwrap();
+    let saved_bytes = std::fs::read(&path).unwrap();
+    let report = wire_call(&mut client, "prumo.precalculation.read", json!({})).await;
+    assert_eq!(
+        report["snapshot_sha256"],
+        host.model_snapshot().unwrap().sha256
+    );
+    assert_eq!(report["revision"], revision);
+    assert_eq!(report["state"]["ifc_history"][0]["sha256"], prior);
+    assert_eq!(
+        report["ifc_reviews"][0]["comparison"]["changes"][0]["kind"],
+        "changed"
+    );
+    assert_eq!(
+        report["ifc_reviews"][0]["comparison"]["changes"][0]["fields_changed"],
+        json!(["geometry"])
+    );
+    assert_eq!(
+        report["ifc_reviews"][0]["guid_owners"][0]["entity_id"],
+        object_id.to_string()
+    );
+    assert_eq!(
+        report["ifc_reviews"][0]["guid_owners"][0]["imported_from_sha256"],
+        prior
+    );
+
+    let result = client
+        .request(
+            "tools/call",
+            json!({"name":"prumo.model.edit",
+        "arguments":edit(revision, promote(&later, Uuid::new_v4()))}),
+        )
+        .await;
+    assert_eq!(result["result"]["isError"], true, "{result}");
+    let error = &result["result"]["structuredContent"];
+    assert_eq!(error["code"], "invalid_input");
+    let detail = error["message"].as_str().unwrap();
+    assert!(
+        detail.contains(&guid)
+            && detail.contains(&object_id.to_string())
+            && detail.contains(&prior)
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), saved_bytes);
+    client.stop().await;
+    let opened = Desktop::new(path).project.unwrap();
+    assert_eq!(&opened.objects[0], promoted_item);
+    let identity = &opened.model.identities[&object_id];
+    assert_eq!(identity.ifc_guid.as_ref().unwrap().as_str(), guid);
+    assert_eq!(serde_json::to_value(opened).unwrap(), revised["project"]);
+}
+
+#[tokio::test]
 async fn geometry_queries_and_reviewed_repairs_preserve_units_and_explicit_topology() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("geometry-tools.prumo");
@@ -482,4 +660,52 @@ async fn catalogue_roundtrip_preserves_decimal_sources_versions_assignments_and_
         serde_json::to_value(Desktop::new(path).project.unwrap()).unwrap(),
         final_project
     );
+}
+
+#[tokio::test]
+async fn precalculation_imports_a_real_dxf_and_reviews_the_same_snapshot_without_approval() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("referencia.prumo");
+    let host = ProjectService::open(&path, AccessMode::ReadWrite, "host").unwrap();
+    let project = host
+        .create("Referência rastreável", LengthUnit::Metre)
+        .unwrap();
+    let mut client = wire(&path, &["--allow-write"]);
+    let id = Uuid::new_v4();
+    // Minimal DXF generated by the test, not a supplied trace manifest.
+    let raw = "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nEstrutura\n10\n0\n20\n0\n11\n4000\n21\n0\n0\nENDSEC\n0\nEOF\n";
+    let payload = json!({"edit":"edit_precalculation","command":{
+        "operation":"import_dxf","id":id,"label":"Teste DXF",
+        "source_text":raw,"calibration":{"measured_a":4000,"actual_a_m":4,"measured_b":2000,"actual_b_m":2},
+        "origin_m":[10,20,0]
+    }});
+    let result = wire_call(
+        &mut client,
+        "prumo.model.edit",
+        json!({"expected_revision":project.revision,"edit":payload}),
+    )
+    .await;
+    assert_eq!(result["project"]["revision"], project.revision + 1);
+    assert_eq!(result["project"]["objects"].as_array().unwrap().len(), 0);
+    drop(client);
+
+    let mut reader = wire(&path, &[]);
+    let observed = wire_call(&mut reader, "prumo.precalculation.read", json!({})).await;
+    assert_eq!(
+        observed["state"]["drawings"][0]["sha256"],
+        hash_bytes(raw.as_bytes())
+    );
+    assert_eq!(
+        observed["state"]["drawings"][0]["traces"][0]["b"][0].as_f64(),
+        Some(4000.0)
+    );
+    assert_eq!(
+        observed["state"]["dxf_records"][id.to_string()]["source_text"],
+        raw
+    );
+    let check = wire_call(&mut reader, "prumo.precalculation.review", json!({})).await;
+    assert_eq!(check["snapshot_sha256"], observed["snapshot_sha256"]);
+    assert_eq!(check, host.precalculation_review().unwrap());
+    assert_eq!(check["review"]["calculation_approved"], false);
+    assert_eq!(check["review"]["ready_for_engineering_calculation"], false);
 }

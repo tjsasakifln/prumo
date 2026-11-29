@@ -142,6 +142,9 @@ pub enum AssemblyEdit {
     Update {
         object_id: Uuid,
         assembly: AssemblySpec,
+        /// In new part order. A UUID retains a part of this assembly; null creates one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retained_part_ids: Option<Vec<Option<Uuid>>>,
     },
     Adopt {
         assembly: AssemblySpec,
@@ -166,6 +169,63 @@ pub enum AssemblyEdit {
 pub struct AssemblyPart {
     pub key: String,
     pub object_id: Uuid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PartSource {
+    Wall,
+    Coupling,
+    Flight,
+    Folded,
+    Ramp,
+    Landing,
+}
+
+/// An editor slot, not a persisted part identity. Folded flights expand into
+/// one riser and one tread slot per step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PartSlot {
+    pub source: PartSource,
+    pub index: usize,
+    step: Option<(u16, bool)>,
+}
+
+impl PartSlot {
+    fn new(source: PartSource, index: usize) -> Self {
+        Self {
+            source,
+            index,
+            step: None,
+        }
+    }
+
+    fn folded(index: usize, step: u16, riser: bool) -> Self {
+        Self {
+            source: PartSource::Folded,
+            index,
+            step: Some((step, riser)),
+        }
+    }
+
+    fn key(self) -> String {
+        let i = self.index;
+        match self.source {
+            PartSource::Wall => format!("wall-{i}"),
+            PartSource::Coupling => format!("coupling-{i}"),
+            PartSource::Flight => format!("flight-{i}"),
+            PartSource::Ramp => format!("ramp-{i}"),
+            PartSource::Landing => format!("landing-{i}"),
+            PartSource::Folded => {
+                let (step, riser) = self.step.expect("folded slots have a step");
+                let face = if riser { "riser" } else { "tread" };
+                format!("folded-{i}-{face}-{step}")
+            }
+        }
+    }
+
+    fn compatible_with(self, other: Self) -> bool {
+        self.source == other.source && self.step.map(|(_, r)| r) == other.step.map(|(_, r)| r)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -321,30 +381,22 @@ fn flight_axes(
     Ok((direction, across, run, delta.z))
 }
 
-fn wall_part(
-    spec: &AssemblySpec,
-    panel: &WallPanel,
-    key: String,
-) -> Result<PartPreview, DomainError> {
+fn wall_part(spec: &AssemblySpec, panel: &WallPanel) -> Result<SurfaceSpec, DomainError> {
     validate_name(&panel.name)?;
     positive(panel.thickness_m)?;
-    Ok(PartPreview {
-        key,
-        surface: surface(
-            spec,
-            panel.name.clone(),
-            panel.frame.clone(),
-            panel.outline.clone(),
-            panel.openings.clone(),
-            panel.thickness_m,
-        ),
-    })
+    Ok(surface(
+        spec,
+        panel.name.clone(),
+        panel.frame.clone(),
+        panel.outline.clone(),
+        panel.openings.clone(),
+        panel.thickness_m,
+    ))
 }
 
-fn generated_parts(spec: &AssemblySpec) -> Result<Vec<PartPreview>, DomainError> {
-    validate_name(&spec.name)?;
+pub fn part_slots(shape: &AssemblyShape) -> Result<Vec<PartSlot>, DomainError> {
     // Bound the expansion before allocating or triangulating any generated part.
-    let count = match &spec.shape {
+    let count = match shape {
         AssemblyShape::Wall { .. } => Some(1),
         AssemblyShape::Core {
             panels,
@@ -368,12 +420,52 @@ fn generated_parts(spec: &AssemblySpec) -> Result<Vec<PartPreview>, DomainError>
             })
         }
     };
-    if count.is_none_or(|n| n == 0 || n > MAX_PARTS) {
-        return Err(DomainError::ModelLimit);
+    let count = count
+        .filter(|n| (1..=MAX_PARTS).contains(n))
+        .ok_or(DomainError::ModelLimit)?;
+    let mut slots = Vec::with_capacity(count);
+    let mut simple = |source, len| slots.extend((0..len).map(move |i| PartSlot::new(source, i)));
+    match shape {
+        AssemblyShape::Wall { .. } => simple(PartSource::Wall, 1),
+        AssemblyShape::Core {
+            panels,
+            coupling_beams,
+        } => {
+            simple(PartSource::Wall, panels.len());
+            simple(PartSource::Coupling, coupling_beams.len());
+        }
+        AssemblyShape::Stair {
+            form,
+            flights,
+            landings,
+        } => {
+            if *form == StairForm::Folded {
+                for (i, flight) in flights.iter().enumerate() {
+                    for step in 0..flight.steps {
+                        slots.push(PartSlot::folded(i, step, true));
+                        slots.push(PartSlot::folded(i, step, false));
+                    }
+                }
+                slots.extend((0..landings.len()).map(|i| PartSlot::new(PartSource::Landing, i)));
+            } else {
+                simple(PartSource::Flight, flights.len());
+                simple(PartSource::Landing, landings.len());
+            }
+        }
+        AssemblyShape::Ramp { flights, landings } => {
+            simple(PartSource::Ramp, flights.len());
+            simple(PartSource::Landing, landings.len());
+        }
     }
-    let mut parts = Vec::new();
+    Ok(slots)
+}
+
+fn generated_parts(spec: &AssemblySpec) -> Result<Vec<PartPreview>, DomainError> {
+    validate_name(&spec.name)?;
+    let slots = part_slots(&spec.shape)?;
+    let mut parts = Vec::with_capacity(slots.len());
     match &spec.shape {
-        AssemblyShape::Wall { panel } => parts.push(wall_part(spec, panel, "wall-0".into())?),
+        AssemblyShape::Wall { panel } => parts.push(wall_part(spec, panel)?),
         AssemblyShape::Core {
             panels,
             coupling_beams,
@@ -381,10 +473,10 @@ fn generated_parts(spec: &AssemblySpec) -> Result<Vec<PartPreview>, DomainError>
             if panels.len() < 2 || panels.len() + coupling_beams.len() > MAX_PARTS {
                 return Err(invalid("Núcleo requer de duas a 256 partes."));
             }
-            for (i, panel) in panels.iter().enumerate() {
-                parts.push(wall_part(spec, panel, format!("wall-{i}"))?);
+            for panel in panels {
+                parts.push(wall_part(spec, panel)?);
             }
-            for (i, beam) in coupling_beams.iter().enumerate() {
+            for beam in coupling_beams {
                 validate_name(&beam.name)?;
                 positive(beam.height_m)?;
                 positive(beam.thickness_m)?;
@@ -401,17 +493,14 @@ fn generated_parts(spec: &AssemblySpec) -> Result<Vec<PartPreview>, DomainError>
                     u: (delta / length).into(),
                     v: [0., 0., 1.],
                 };
-                parts.push(PartPreview {
-                    key: format!("coupling-{i}"),
-                    surface: surface(
-                        spec,
-                        beam.name.clone(),
-                        frame,
-                        rectangle(length, beam.height_m),
-                        vec![],
-                        beam.thickness_m,
-                    ),
-                });
+                parts.push(surface(
+                    spec,
+                    beam.name.clone(),
+                    frame,
+                    rectangle(length, beam.height_m),
+                    vec![],
+                    beam.thickness_m,
+                ));
             }
         }
         AssemblyShape::Stair {
@@ -422,7 +511,7 @@ fn generated_parts(spec: &AssemblySpec) -> Result<Vec<PartPreview>, DomainError>
             if flights.is_empty() {
                 return Err(invalid("Informe ao menos um lance de escada."));
             }
-            for (i, flight) in flights.iter().enumerate() {
+            for flight in flights {
                 let (direction, across, run, rise) = flight_axes(flight)?;
                 if !(1..=128).contains(&flight.steps) {
                     return Err(invalid("O lance deve ter de 1 a 128 degraus."));
@@ -439,33 +528,27 @@ fn generated_parts(spec: &AssemblySpec) -> Result<Vec<PartPreview>, DomainError>
                             u: across.into(),
                             v: [0., 0., 1.],
                         };
-                        parts.push(PartPreview {
-                            key: format!("folded-{i}-riser-{j}"),
-                            surface: surface(
-                                spec,
-                                format!("{} espelho {}", flight.name, j + 1),
-                                riser_frame,
-                                rectangle(flight.width_m, riser),
-                                vec![],
-                                flight.thickness_m,
-                            ),
-                        });
+                        parts.push(surface(
+                            spec,
+                            format!("{} espelho {}", flight.name, j + 1),
+                            riser_frame,
+                            rectangle(flight.width_m, riser),
+                            vec![],
+                            flight.thickness_m,
+                        ));
                         let tread_frame = SurfaceFrame {
                             origin_m: point3(origin + Vector3::z() * riser)?,
                             u: direction.into(),
                             v: across.into(),
                         };
-                        parts.push(PartPreview {
-                            key: format!("folded-{i}-tread-{j}"),
-                            surface: surface(
-                                spec,
-                                format!("{} piso {}", flight.name, j + 1),
-                                tread_frame,
-                                rectangle(tread, flight.width_m),
-                                vec![],
-                                flight.thickness_m,
-                            ),
-                        });
+                        parts.push(surface(
+                            spec,
+                            format!("{} piso {}", flight.name, j + 1),
+                            tread_frame,
+                            rectangle(tread, flight.width_m),
+                            vec![],
+                            flight.thickness_m,
+                        ));
                     }
                 } else {
                     let delta = Vector3::from(flight.end_m.as_array())
@@ -476,17 +559,14 @@ fn generated_parts(spec: &AssemblySpec) -> Result<Vec<PartPreview>, DomainError>
                         u: (delta / length).into(),
                         v: across.into(),
                     };
-                    parts.push(PartPreview {
-                        key: format!("flight-{i}"),
-                        surface: below_upper_face(surface(
-                            spec,
-                            flight.name.clone(),
-                            frame,
-                            rectangle(length, flight.width_m),
-                            vec![],
-                            flight.thickness_m,
-                        )),
-                    });
+                    parts.push(below_upper_face(surface(
+                        spec,
+                        flight.name.clone(),
+                        frame,
+                        rectangle(length, flight.width_m),
+                        vec![],
+                        flight.thickness_m,
+                    )));
                 }
             }
             add_landings(&mut parts, spec, landings)?;
@@ -495,7 +575,7 @@ fn generated_parts(spec: &AssemblySpec) -> Result<Vec<PartPreview>, DomainError>
             if flights.is_empty() {
                 return Err(invalid("Informe ao menos um lance de rampa."));
             }
-            for (i, flight) in flights.iter().enumerate() {
+            for flight in flights {
                 let (_, across, _, _) = flight_axes(flight)?;
                 if flight.steps != 0 {
                     return Err(invalid("Rampa não possui degraus: informe steps = 0."));
@@ -508,23 +588,20 @@ fn generated_parts(spec: &AssemblySpec) -> Result<Vec<PartPreview>, DomainError>
                     u: (delta / length).into(),
                     v: across.into(),
                 };
-                parts.push(PartPreview {
-                    key: format!("ramp-{i}"),
-                    surface: below_upper_face(surface(
-                        spec,
-                        flight.name.clone(),
-                        frame,
-                        rectangle(length, flight.width_m),
-                        vec![],
-                        flight.thickness_m,
-                    )),
-                });
+                parts.push(below_upper_face(surface(
+                    spec,
+                    flight.name.clone(),
+                    frame,
+                    rectangle(length, flight.width_m),
+                    vec![],
+                    flight.thickness_m,
+                )));
             }
             add_landings(&mut parts, spec, landings)?;
         }
     }
-    if parts.len() > MAX_PARTS {
-        return Err(DomainError::ModelLimit);
+    if parts.len() != slots.len() {
+        return Err(invalid("A lista de partes diverge da forma gerada."));
     }
     if spec.supports.len() > MAX_PARTS * 4 || spec.continuities.len() > MAX_PARTS * 4 {
         return Err(DomainError::ModelLimit);
@@ -533,33 +610,37 @@ fn generated_parts(spec: &AssemblySpec) -> Result<Vec<PartPreview>, DomainError>
         let part = parts
             .get_mut(support.part)
             .ok_or_else(|| invalid("Apoio referencia parte inexistente."))?;
-        part.surface.supports.push(SurfaceSupport {
+        part.supports.push(SurfaceSupport {
             object_id: support.object_id,
             point: support.point,
         });
     }
-    Ok(parts)
+    Ok(slots
+        .into_iter()
+        .zip(parts)
+        .map(|(slot, surface)| PartPreview {
+            key: slot.key(),
+            surface,
+        })
+        .collect())
 }
 
 fn add_landings(
-    parts: &mut Vec<PartPreview>,
+    parts: &mut Vec<SurfaceSpec>,
     spec: &AssemblySpec,
     landings: &[Landing],
 ) -> Result<(), DomainError> {
-    for (i, landing) in landings.iter().enumerate() {
+    for landing in landings {
         validate_name(&landing.name)?;
         positive(landing.thickness_m)?;
-        parts.push(PartPreview {
-            key: format!("landing-{i}"),
-            surface: below_upper_face(surface(
-                spec,
-                landing.name.clone(),
-                landing.frame.clone(),
-                landing.outline.clone(),
-                vec![],
-                landing.thickness_m,
-            )),
-        });
+        parts.push(below_upper_face(surface(
+            spec,
+            landing.name.clone(),
+            landing.frame.clone(),
+            landing.outline.clone(),
+            vec![],
+            landing.thickness_m,
+        )));
     }
     Ok(())
 }
@@ -741,11 +822,104 @@ fn load(project: &Project, id: Uuid) -> Result<AssemblyRecord, DomainError> {
     metadata(object)?.ok_or_else(|| invalid("A peça não é um conjunto paramétrico."))
 }
 
+fn can_keep_positional_ids(
+    old: &AssemblyRecord,
+    spec: &AssemblySpec,
+    parts: &[PartPreview],
+) -> bool {
+    // Old callers did not send a reconciliation map. An unchanged sibling list
+    // or an unambiguous single entry may keep its place. In any other case a
+    // positional match could silently move a persisted UUID to another part.
+    fn unchanged_or_single<T: PartialEq>(a: &[T], b: &[T]) -> bool {
+        a == b || (a.len() <= 1 && b.len() <= 1)
+    }
+
+    let clear_order = match (&old.assembly.shape, &spec.shape) {
+        (AssemblyShape::Wall { .. }, AssemblyShape::Wall { .. }) => true,
+        (
+            AssemblyShape::Core {
+                panels: a,
+                coupling_beams: c,
+            },
+            AssemblyShape::Core {
+                panels: b,
+                coupling_beams: d,
+            },
+        ) => unchanged_or_single(a, b) && unchanged_or_single(c, d),
+        (
+            AssemblyShape::Stair {
+                form: x,
+                flights: a,
+                landings: c,
+            },
+            AssemblyShape::Stair {
+                form: y,
+                flights: b,
+                landings: d,
+            },
+        ) => x == y && unchanged_or_single(a, b) && unchanged_or_single(c, d),
+        (
+            AssemblyShape::Ramp {
+                flights: a,
+                landings: c,
+            },
+            AssemblyShape::Ramp {
+                flights: b,
+                landings: d,
+            },
+        ) => unchanged_or_single(a, b) && unchanged_or_single(c, d),
+        _ => false,
+    };
+    let same_part =
+        |index: usize| old.parts.get(index).map(|p| &p.key) == parts.get(index).map(|p| &p.key);
+    clear_order
+        && old.assembly.supports.iter().all(|s| same_part(s.part))
+        && old
+            .assembly
+            .continuities
+            .iter()
+            .all(|c| same_part(c.from_part) && same_part(c.to_part))
+}
+
+fn validate_retained_part_ids(
+    old: &AssemblyRecord,
+    next: &AssemblyShape,
+    retained: &[Option<Uuid>],
+) -> Result<(), DomainError> {
+    let next_slots = part_slots(next)?;
+    if retained.len() != next_slots.len() {
+        return Err(invalid(
+            "Informe um UUID existente ou nulo para cada parte na nova ordem.",
+        ));
+    }
+    let old_slots: BTreeMap<_, _> = old
+        .parts
+        .iter()
+        .map(|p| p.object_id)
+        .zip(part_slots(&old.assembly.shape)?)
+        .collect();
+    let mut seen = BTreeSet::new();
+    for (next, id) in next_slots.into_iter().zip(retained.iter().copied()) {
+        if let Some(id) = id
+            && (!seen.insert(id)
+                || !old_slots
+                    .get(&id)
+                    .is_some_and(|old| next.compatible_with(*old)))
+        {
+            return Err(invalid(
+                "UUID de parte repetido, alheio ao conjunto ou incompatível com o tipo da nova parte.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn put_assembly(
     project: &mut Project,
     id: Option<Uuid>,
     spec: AssemblySpec,
     adopt: Option<Vec<Uuid>>,
+    retained: Option<&[Option<Uuid>]>,
     actor: &str,
     revision: u64,
 ) -> Result<Uuid, DomainError> {
@@ -753,6 +927,15 @@ fn put_assembly(
     let (start, end) = reference_endpoints(&prepared.parts)?;
     let aggregate = id.unwrap_or_else(Uuid::new_v4);
     let previous = id.map(|id| load(project, id)).transpose()?;
+    if let Some(old) = &previous {
+        if let Some(retained) = retained {
+            validate_retained_part_ids(old, &spec.shape, retained)?;
+        } else if !can_keep_positional_ids(old, &spec, &prepared.parts) {
+            return Err(invalid(
+                "A mudança de composição é ambígua. Confirme os UUIDs das partes na nova ordem em retained_part_ids.",
+            ));
+        }
+    }
     let old_parts: BTreeMap<_, _> = previous
         .as_ref()
         .map(|r| {
@@ -785,13 +968,11 @@ fn put_assembly(
             }
             id
         } else {
-            surfaces::put_surface(
-                project,
-                old_parts.get(&part.key).copied(),
-                part.surface.clone(),
-                actor,
-                revision,
-            )?
+            let retained_id = match retained {
+                Some(ids) => ids[index],
+                None => old_parts.get(&part.key).copied(),
+            };
+            surfaces::put_surface(project, retained_id, part.surface.clone(), actor, revision)?
         };
         if spec
             .supports
@@ -819,7 +1000,9 @@ fn put_assembly(
                 surfaces::metadata(o)
                     .ok()
                     .flatten()
-                    .is_some_and(|r| r.surface.supports.iter().any(|s| s.object_id == *old_id))
+                    .is_some_and(|r| r.surface.supports.iter().any(|s| s.object_id == *old_id)
+                        || r.surface.edge_conditions.iter().any(|e| matches!(e.behavior,
+                            surfaces::EdgeBehavior::CandidateSupport { object_id } if object_id == *old_id)))
             })
         {
             return Err(invalid(
@@ -870,17 +1053,19 @@ pub fn apply(
     let mut candidate = project.clone();
     match command {
         AssemblyEdit::Create { assembly } => {
-            put_assembly(&mut candidate, None, assembly, None, actor, revision)?;
+            put_assembly(&mut candidate, None, assembly, None, None, actor, revision)?;
         }
         AssemblyEdit::Update {
             object_id,
             assembly,
+            retained_part_ids,
         } => {
             put_assembly(
                 &mut candidate,
                 Some(object_id),
                 assembly,
                 None,
+                retained_part_ids.as_deref(),
                 actor,
                 revision,
             )?;
@@ -891,6 +1076,7 @@ pub fn apply(
                 None,
                 assembly,
                 Some(part_ids),
+                None,
                 actor,
                 revision,
             )?;
@@ -902,7 +1088,15 @@ pub fn apply(
             let mut spec = load(&candidate, object_id)?.assembly;
             spec.role = PhysicalRole::AnalyticalSource;
             spec.material_id = Some(material_id);
-            put_assembly(&mut candidate, Some(object_id), spec, None, actor, revision)?;
+            put_assembly(
+                &mut candidate,
+                Some(object_id),
+                spec,
+                None,
+                None,
+                actor,
+                revision,
+            )?;
         }
         AssemblyEdit::SetSupports {
             object_id,
@@ -910,7 +1104,15 @@ pub fn apply(
         } => {
             let mut spec = load(&candidate, object_id)?.assembly;
             spec.supports = supports;
-            put_assembly(&mut candidate, Some(object_id), spec, None, actor, revision)?;
+            put_assembly(
+                &mut candidate,
+                Some(object_id),
+                spec,
+                None,
+                None,
+                actor,
+                revision,
+            )?;
         }
         AssemblyEdit::SetContinuities {
             object_id,
@@ -918,7 +1120,15 @@ pub fn apply(
         } => {
             let mut spec = load(&candidate, object_id)?.assembly;
             spec.continuities = continuities;
-            put_assembly(&mut candidate, Some(object_id), spec, None, actor, revision)?;
+            put_assembly(
+                &mut candidate,
+                Some(object_id),
+                spec,
+                None,
+                None,
+                actor,
+                revision,
+            )?;
         }
     }
     surfaces::validate_project(&candidate)?;
@@ -985,6 +1195,17 @@ pub fn validate_project(project: &Project) -> Result<(), DomainError> {
         let expected = preview(project, &record.assembly)?;
         let (start, end) = reference_endpoints(&expected.parts)?;
         let a = &record.assembly;
+        if a.supports.iter().any(|s| {
+            s.object_id == object.id
+                || record
+                    .parts
+                    .iter()
+                    .any(|part| part.object_id == s.object_id)
+        }) {
+            return Err(invalid(
+                "Apoios externos não podem apontar para o próprio conjunto. Declare continuidade entre as partes.",
+            ));
+        }
         if record.physical_id != object.id
             || object.discipline != Discipline::Structure
             || object.name != a.name
@@ -1079,7 +1300,13 @@ pub fn translate_object(
     object_id: Uuid,
     delta: [f64; 3],
 ) -> Result<(), DomainError> {
-    let mut spec = load(project, object_id)?.assembly;
+    let record = load(project, object_id)?;
+    let retained: Vec<_> = record
+        .parts
+        .into_iter()
+        .map(|part| Some(part.object_id))
+        .collect();
+    let mut spec = record.assembly;
     match &mut spec.shape {
         AssemblyShape::Wall { panel } => {
             panel.frame.origin_m = shifted(panel.frame.origin_m, delta)?
@@ -1118,6 +1345,7 @@ pub fn translate_object(
         Some(object_id),
         spec,
         None,
+        Some(&retained),
         "deslocamento-parametrico",
         revision,
     )?;

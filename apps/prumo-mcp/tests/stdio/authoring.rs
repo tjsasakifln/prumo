@@ -144,6 +144,27 @@ async fn authoring_queries_and_edits_use_real_mcp_with_durable_previews() {
     .await;
     assert_eq!(inspection["regions"].as_array().unwrap().len(), 2);
     assert_eq!(inspection["revision"], project["revision"]);
+    let mut edited_assembly = inspection["assembly"].clone();
+    edited_assembly["shape"]["landings"][0]["thickness_m"] = json!(0.2);
+    edit(
+        &client,
+        &mut project,
+        json!({"edit":"edit_assemblies","command":{"action":"update","assembly":edited_assembly,"object_id":ramp,
+            "retained_part_ids":[inspection["parts"][0]["object_id"],inspection["parts"][1]["object_id"]]}}),
+    )
+    .await;
+    let updated = call(
+        &client,
+        "prumo.assemblies.inspect",
+        json!({"object_id":ramp}),
+    )
+    .await;
+    assert_eq!(updated["parts"], inspection["parts"]);
+    assert_eq!(
+        updated["regions"][1]["region_id"],
+        inspection["regions"][1]["region_id"]
+    );
+    assert_eq!(updated["regions"][1]["surface"]["thickness_m"], 0.2);
     let unchanged = std::fs::read(&path).unwrap();
     let selected = call(
         &client,

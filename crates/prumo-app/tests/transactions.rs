@@ -119,8 +119,28 @@ fn same_key_cannot_change_payload_or_authenticated_actor() {
 }
 
 #[test]
-fn optimistic_concurrency_allows_only_one_of_two_real_clients() {
+fn optimistic_concurrency_preserves_the_winner_when_two_clients_edit_the_same_piece() {
     let (directory, service, project) = setup();
+    let point = |x| PointInput {
+        values: [x, 0.0, 0.0],
+        unit: LengthUnit::Metre,
+    };
+    let project = service
+        .edit_model(
+            project.revision,
+            ModelEdit::AddPhysical {
+                name: "Peça compartilhada".into(),
+                discipline: Discipline::Structure,
+                start: point(0.0),
+                end: point(4.0),
+                role: PhysicalRole::VisualOnly,
+                material_id: None,
+                environment_id: None,
+            },
+        )
+        .unwrap();
+    let previous_revision = project.revision;
+    let object_id = project.objects[0].id;
     let other = ProjectService::open(
         directory.path().join("modelo.prumo"),
         AccessMode::ReadWrite,
@@ -128,8 +148,21 @@ fn optimistic_concurrency_allows_only_one_of_two_real_clients() {
     )
     .unwrap();
     let barrier = Arc::new(Barrier::new(2));
-    let first_request = TransactionRequest::new(&project, vec![member(1, "Interface", 3.0)]);
-    let second_request = TransactionRequest::new(&project, vec![member(1, "MCP", 5.0)]);
+    let request = |end| {
+        TransactionRequest::new(
+            &project,
+            vec![Command::EditModel {
+                expected_revision: previous_revision,
+                edit: ModelEdit::SetPhysicalGeometry {
+                    object_id,
+                    start: point(0.0),
+                    end: point(end),
+                },
+            }],
+        )
+    };
+    let first_request = request(3.0);
+    let second_request = request(5.0);
     let first_barrier = barrier.clone();
     let first = std::thread::spawn(move || {
         first_barrier.wait();
@@ -139,21 +172,18 @@ fn optimistic_concurrency_allows_only_one_of_two_real_clients() {
         barrier.wait();
         other.execute_transaction(second_request)
     });
-    let outcomes = [first.join().unwrap(), second.join().unwrap()];
-    assert_eq!(outcomes.iter().filter(|outcome| outcome.is_ok()).count(), 1);
-    assert_eq!(
-        outcomes
-            .iter()
-            .filter(|outcome| matches!(
-                outcome,
-                Err(AppError::Conflict {
-                    expected: 1,
-                    actual: 2
-                })
-            ))
-            .count(),
-        1
-    );
+    let (winner, final_x, expected, actual) = match (first.join().unwrap(), second.join().unwrap())
+    {
+        (Ok(winner), Err(AppError::Conflict { expected, actual })) => {
+            (winner, 3.0, expected, actual)
+        }
+        (Err(AppError::Conflict { expected, actual }), Ok(winner)) => {
+            (winner, 5.0, expected, actual)
+        }
+        other => panic!("Esperava uma alteração e um conflito de revisão: {other:?}"),
+    };
+    assert_eq!(expected, previous_revision);
+    assert_eq!(actual, previous_revision + 1);
     let project = ProjectService::open(
         directory.path().join("modelo.prumo"),
         AccessMode::ReadOnly,
@@ -162,7 +192,11 @@ fn optimistic_concurrency_allows_only_one_of_two_real_clients() {
     .unwrap()
     .read()
     .unwrap();
+    assert_eq!(project, winner.project);
+    assert_eq!(project.revision, actual);
     assert_eq!(project.objects.len(), 1);
+    assert_eq!(project.objects[0].id, object_id);
+    assert_eq!(project.objects[0].end_m.as_array(), [final_x, 0.0, 0.0]);
 }
 
 #[test]
