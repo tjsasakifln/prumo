@@ -314,7 +314,7 @@ def stage_mesa(native, stage, hashes):
     # Copy only hash-listed DLLs beside the exact signed-package executable.
     manifest = {}
     for entry in hashes.read_text(encoding='utf-8').splitlines():
-        match = re.fullmatch(r'([0-9a-f]{64})  [.]\/([A-Za-z0-9_.+-]+[.]dll)', entry)
+        match = re.fullmatch(r'([0-9a-f]{64}) [ *][.]\/([A-Za-z0-9_.+-]+[.]dll)', entry)
         expect(match, 'Inventário Mesa contém entrada inválida.')
         checksum, name = match.groups()
         expect(name.casefold() not in manifest, f'Duplicata no inventário Mesa: {name}')
