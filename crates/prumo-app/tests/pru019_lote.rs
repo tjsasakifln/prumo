@@ -1,9 +1,9 @@
 use prumo_app::{AccessMode, ProjectService};
 use prumo_domain::layout::LayoutEdit;
-use prumo_domain::model::ModelEdit;
+use prumo_domain::model::{ModelEdit, PhysicalRole, PointInput};
 use prumo_domain::precalculation::PrecalculationEdit;
 use prumo_domain::transactions::{TransactionHistoryRequest, TransactionRequest};
-use prumo_domain::{Command, LengthUnit};
+use prumo_domain::{Command, Discipline, LengthUnit};
 use uuid::Uuid;
 
 #[test]
@@ -16,11 +16,23 @@ fn level_batch_previews_applies_undoes_and_reopens_two_hundred_pieces() {
         .unwrap();
     for begin in [0, 100] {
         let operations = (begin..begin + 100)
-            .map(|i| Command::AddMember {
-                expected_revision: project.revision,
-                name: format!("Peça {i}"),
-                start: [0.0, 10.0 * f64::from(i), 0.0],
-                end: [100.0, 10.0 * f64::from(i), 0.0],
+            .map(|i| {
+                let position = |x| PointInput {
+                    values: [x, 10.0 * f64::from(i), 0.0],
+                    unit: LengthUnit::Centimetre,
+                };
+                Command::EditModel {
+                    expected_revision: project.revision,
+                    edit: ModelEdit::AddPhysical {
+                        name: format!("Peça {i}"),
+                        discipline: Discipline::Structure,
+                        start: position(0.0),
+                        end: position(100.0),
+                        role: PhysicalRole::VisualOnly,
+                        material_id: None,
+                        environment_id: None,
+                    },
+                }
             })
             .collect();
         project = service
