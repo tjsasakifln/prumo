@@ -33,10 +33,11 @@ pub struct LayoutPanel {
     snap_axis: Option<Uuid>,
     snap_second_axis: Option<Uuid>,
     snap_level: Option<Uuid>,
+    snap_offset: String,
     snap_position: [String; 3],
     snap_towards: [String; 3],
     snap_distance: String,
-    pub snap: Option<SnapProposal>,
+    snap: Option<(SnapRequest, SnapProposal)>,
     pub message: String,
 }
 impl Default for LayoutPanel {
@@ -65,6 +66,7 @@ impl Default for LayoutPanel {
             snap_axis: None,
             snap_second_axis: None,
             snap_level: None,
+            snap_offset: "0 m".into(),
             snap_position: zero_point(),
             snap_towards: ["1 m".into(), "0 m".into(), "0 m".into()],
             snap_distance: "1 m".into(),
@@ -162,6 +164,34 @@ fn submit(project: &Project, command: LayoutEdit, preview: bool, actions: &mut V
 }
 
 impl LayoutPanel {
+    fn snap_request(&self) -> Result<SnapRequest, String> {
+        Ok(match self.snap_mode {
+            0 => SnapRequest::Endpoint {
+                object_id: selected(self.snap_object, "a peça")?,
+                end: self.snap_end,
+            },
+            1 => SnapRequest::Alignment {
+                axis_id: selected(self.snap_axis, "o eixo")?,
+                position: point_input(&self.snap_position)?,
+            },
+            2 => SnapRequest::Intersection {
+                first_axis_id: selected(self.snap_axis, "o primeiro eixo")?,
+                second_axis_id: selected(self.snap_second_axis, "o segundo eixo")?,
+                level_id: selected(self.snap_level, "o nível")?,
+                offset: self.snap_offset.clone(),
+            },
+            _ => SnapRequest::Distance {
+                from: LayoutPoint::Coordinates {
+                    position: point_input(&self.snap_position)?,
+                },
+                towards: LayoutPoint::Coordinates {
+                    position: point_input(&self.snap_towards)?,
+                },
+                distance: self.snap_distance.clone(),
+            },
+        })
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui, project: &Project, actions: &mut Vec<UiAction>) {
         ui.collapsing("Eixos, níveis e encaixes",|ui|{
             ui.label("Digite medidas como 3,2 m, 25 cm ou (3 m + 20 cm) / 2. Um encaixe visual não cria ligação estrutural.");
@@ -202,15 +232,30 @@ impl LayoutPanel {
                 match self.snap_mode{
                     0=>{choose(ui,"Peça de referência",&mut self.snap_object,&objects,"Selecione uma peça");ui.checkbox(&mut self.snap_end,"Usar extremidade final");}
                     1=>{choose(ui,"Eixo de alinhamento",&mut self.snap_axis,&axes,"Selecione um eixo");point_fields(ui,"Posição a alinhar",&mut self.snap_position);}
-                    2=>{choose(ui,"Primeiro eixo",&mut self.snap_axis,&axes,"Selecione um eixo");choose(ui,"Segundo eixo",&mut self.snap_second_axis,&axes,"Selecione outro eixo");choose(ui,"Nível da interseção",&mut self.snap_level,&levels,"Selecione um nível");}
+                    2=>{choose(ui,"Primeiro eixo",&mut self.snap_axis,&axes,"Selecione um eixo");choose(ui,"Segundo eixo",&mut self.snap_second_axis,&axes,"Selecione outro eixo");choose(ui,"Nível da interseção",&mut self.snap_level,&levels,"Selecione um nível");text_field(ui,"Desnível da interseção",&mut self.snap_offset);}
                     _=>{point_fields(ui,"Origem da distância",&mut self.snap_position);point_fields(ui,"Direção da distância",&mut self.snap_towards);text_field(ui,"Distância de encaixe",&mut self.snap_distance);}
                 }
+                let request=self.snap_request();
                 if ui.button("Mostrar vínculo proposto").clicked(){
                     self.snap=None;
-                    let request=(||match self.snap_mode{0=>Ok(SnapRequest::Endpoint{object_id:selected(self.snap_object,"a peça")?,end:self.snap_end}),1=>Ok(SnapRequest::Alignment{axis_id:selected(self.snap_axis,"o eixo")?,position:point_input(&self.snap_position)?}),2=>Ok(SnapRequest::Intersection{first_axis_id:selected(self.snap_axis,"o primeiro eixo")?,second_axis_id:selected(self.snap_second_axis,"o segundo eixo")?,level_id:selected(self.snap_level,"o nível")?,offset:"0 m".into()}),_=>Ok::<_,String>(SnapRequest::Distance{from:LayoutPoint::Coordinates{position:point_input(&self.snap_position)?},towards:LayoutPoint::Coordinates{position:point_input(&self.snap_towards)?},distance:self.snap_distance.clone()})})();
-                    match request.and_then(|r|layout::propose_snap(project,&r).map_err(|e|e.to_string())){Ok(proposal)=>{self.snap=Some(proposal);self.message.clear();},Err(error)=>self.message=error}
+                    match &request {
+                        Ok(input)=>match layout::propose_snap(project,input){Ok(proposal)=>{self.snap=Some((input.clone(),proposal));self.message.clear();},Err(error)=>self.message=error.to_string()},
+                        Err(error)=>self.message=error.clone(),
+                    }
                 }
-                if let Some(snap)=&self.snap{if snap.project_id==project.id&&snap.revision==project.revision{ui.strong(format!("X {:.6} m | Y {:.6} m | Z {:.6} m",snap.point_m[0],snap.point_m[1],snap.point_m[2]));ui.label(&snap.explanation);ui.label(format!("{} referências geométricas; nenhuma conexão estrutural criada.",snap.sources.len()));}else{ui.label("Prévia desatualizada. Gere novamente após a alteração do projeto.");}}
+                if let Some((previous,snap))=&self.snap {
+                    if snap.project_id==project.id&&snap.revision==project.revision&&request.as_ref().ok()==Some(previous) {
+                        ui.strong(format!("X {:.6} m | Y {:.6} m | Z {:.6} m",snap.point_m[0],snap.point_m[1],snap.point_m[2]));
+                        ui.label(&snap.explanation);
+                        for source in &snap.sources {
+                            if let Some((_,name))=objects.iter().chain(&axes).chain(&levels).find(|(id,_)| id==source) {
+                                ui.label(format!("Referência geométrica: {name}"));
+                            }
+                        }
+                    }else{
+                        ui.label("Prévia de encaixe desatualizada. Confira novamente após alterar os valores ou o projeto.");
+                    }
+                }
             });
             if !self.message.is_empty(){ui.label(&self.message);}
         });

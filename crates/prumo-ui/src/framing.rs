@@ -11,7 +11,7 @@ use prumo_domain::{
         SectionVariation,
     },
     layout::{self, LayoutPoint},
-    model::ModelEdit,
+    model::{ModelEdit, apply_model_edit},
     transactions::TransactionRequest,
 };
 use uuid::Uuid;
@@ -164,6 +164,39 @@ impl PointEditor {
         });
     }
 }
+pub struct FramingPreview {
+    id: Uuid,
+    project_id: Uuid,
+    revision: u64,
+    input: FramingInput,
+    geometry: framing::ResolvedGeometry,
+}
+
+impl FramingPreview {
+    fn prepare(project: &Project, id: Uuid, input: FramingInput) -> Result<Self, String> {
+        let mut candidate = project.clone();
+        apply_model_edit(
+            &mut candidate,
+            ModelEdit::EditFraming {
+                command: FramingEdit::PutMember {
+                    id,
+                    input: Box::new(input.clone()),
+                },
+            },
+            "Prévia da interface",
+        )
+        .map_err(|error| error.to_string())?;
+        let geometry = framing::resolve_geometry(&candidate, &input).map_err(|e| e.to_string())?;
+        Ok(Self {
+            id,
+            project_id: project.id,
+            revision: project.revision,
+            input,
+            geometry,
+        })
+    }
+}
+
 pub struct FramingPanel {
     pub name: String,
     pub editing_id: Option<Uuid>,
@@ -184,7 +217,7 @@ pub struct FramingPanel {
     truss_name: String,
     truss_points: Vec<PointEditor>,
     truss_edges: Vec<(String, String)>,
-    pub preview: Option<FramingInput>,
+    pub preview: Option<FramingPreview>,
 }
 impl Default for FramingPanel {
     fn default() -> Self {
@@ -313,12 +346,18 @@ impl FramingPanel {
                 }
             }
             text_field(ui,"Nome da peça estrutural",&mut self.name);
-            egui::ComboBox::from_label("Tipo de peça estrutural").selected_text(kind_name(self.kind)).show_ui(ui,|ui|{
-                for kind in[MemberKind::Column,MemberKind::Beam,MemberKind::Bar,MemberKind::TrussBar]{
-                    ui.selectable_value(&mut self.kind,kind,kind_name(kind));
-                }
-            });
-            ui.checkbox(&mut self.curved,"Viga curva por três pontos");
+            let in_truss=self.editing_id.and_then(|id|project.objects.iter().find(|object|object.id==id))
+                .and_then(|object|framing::metadata(object).ok().flatten()).is_some_and(|record|record.truss_id.is_some());
+            if in_truss {
+                ui.label("Barra de treliça: mantém comportamento somente axial e traçado reto.");
+            } else {
+                egui::ComboBox::from_label("Tipo de peça estrutural").selected_text(kind_name(self.kind)).show_ui(ui,|ui|{
+                    for kind in[MemberKind::Column,MemberKind::Beam,MemberKind::Bar,MemberKind::TrussBar]{
+                        ui.selectable_value(&mut self.kind,kind,kind_name(kind));
+                    }
+                });
+                ui.checkbox(&mut self.curved,"Viga curva por três pontos");
+            }
             self.start.show(ui,"Início da peça",project);
             if self.curved{
                 self.through.show(ui,"Ponto intermediário do arco",project);
@@ -381,19 +420,24 @@ impl FramingPanel {
             });
             if ui.button("Conferir peça física e analítica").clicked(){
                 self.preview=None;
-                match self.input().and_then(|input|framing::resolve_geometry(project,&input).map(|_|input).map_err(|e|e.to_string())){
-                    Ok(input)=>{
-                        self.preview=Some(input);
+                let id=self.editing_id.unwrap_or_else(Uuid::new_v4);
+                match self.input().and_then(|input|FramingPreview::prepare(project,id,input)){
+                    Ok(preview)=>{
+                        self.preview=Some(preview);
                         self.message.clear();
                     }
                     ,Err(error)=>self.message=error}
             }
-            if let Some(input)=&self.preview{
-                if self.input().ok().as_ref()!=Some(input){
+            if let Some(preview)=&self.preview{
+                if preview.project_id!=project.id || preview.revision!=project.revision {
+                    ui.label("O projeto foi alterado. Confira novamente a peça antes de salvar.");
+                }
+                else if self.input().ok().as_ref()!=Some(&preview.input){
                     ui.label("Parâmetros alterados. Confira a peça novamente antes de salvar.");
                 }
-                else if let Ok(geometry)=framing::resolve_geometry(project,input){
-                    geometric_preview(ui,&geometry);
+                else {
+                    let geometry=&preview.geometry;
+                    geometric_preview(ui,geometry);
                     ui.strong(format!("Traçado analítico {:.6} m; {} trechos analíticos",geometry.analytical_path_length_m,geometry.analytical_points_m.len()-1));
                     if geometry.physical_length_is_exact{
                         ui.label(format!("Comprimento físico pela expressão geométrica: {:.6} m.",geometry.physical_length_m));
@@ -422,7 +466,7 @@ impl FramingPanel {
                         let command=Command::EditModel{
                             expected_revision:project.revision,edit:ModelEdit::EditFraming{
                                 command:FramingEdit::PutMember{
-                                    id:self.editing_id.unwrap_or_else(Uuid::new_v4),input:Box::new(input.clone())}
+                                    id:preview.id,input:Box::new(preview.input.clone())}
                             }
                         }
                         ;
@@ -433,6 +477,7 @@ impl FramingPanel {
                         else{
                             actions.push(UiAction::command(command));
                         }
+                        self.preview=None;
                     }
                 }
             }

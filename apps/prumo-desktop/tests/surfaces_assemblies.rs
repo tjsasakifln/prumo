@@ -175,6 +175,104 @@ fn stair_and_landing_widgets_preserve_parts_and_explicit_continuity_after_edit()
 }
 
 #[test]
+fn stair_continuity_can_be_declared_with_individual_edge_selectors() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("manual-continuity.prumo");
+    let mut ui = harness(&path);
+    material(&mut ui);
+    click(&mut ui, "Paredes, núcleos, escadas e rampas");
+    choose(&mut ui, "Material da peça", "Concreto da tarefa");
+    click(&mut ui, "Apoios e continuidade declarada");
+    click(&mut ui, "Declarar união entre bordas");
+    disabled(&ui, "Conferir prévia do conjunto");
+    choose(&mut ui, "Borda de origem", "Borda 2");
+    choose(&mut ui, "Borda de destino", "Borda 4");
+    let before = ui.state().project.as_ref().unwrap().clone();
+    click(&mut ui, "Conferir prévia do conjunto");
+    assert_eq!(ui.state().project.as_ref().unwrap(), &before);
+    click(&mut ui, "Aplicar conjunto conferido");
+    let project = ui.state().project.as_ref().unwrap();
+    let assembly = project
+        .objects
+        .iter()
+        .find(|object| assemblies::metadata(object).unwrap().is_some())
+        .unwrap();
+    let inspection = assemblies::inspect(project, assembly.id).unwrap();
+    let [continuity] = &inspection.continuities[..] else {
+        panic!("Esperava somente a continuidade declarada nos controles.");
+    };
+    assert_eq!(continuity.from_object_id, inspection.parts[0].object_id);
+    assert_eq!(continuity.to_object_id, inspection.parts[1].object_id);
+    assert_eq!((continuity.from_edge, continuity.to_edge), (1, 3));
+}
+
+#[test]
+fn entering_a_folded_step_count_does_not_apply_intermediate_digits() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("folded-step-entry.prumo");
+    let mut ui = harness(&path);
+    material(&mut ui);
+    click(&mut ui, "Paredes, núcleos, escadas e rampas");
+    choose(&mut ui, "Tipo de conjunto", "Escada plissada");
+    let steps = |ui: &Harness<'_, Desktop>| match &ui.state().view.assemblies.draft.shape {
+        assemblies::AssemblyShape::Stair { flights, .. } => flights[0].steps,
+        _ => panic!("escolha de escada não atualizou o formulário"),
+    };
+    assert_eq!(steps(&ui), 16);
+    click(&mut ui, "Quantidade de degraus");
+    ui.key_press_modifiers(
+        Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        },
+        Key::A,
+    );
+    ui.run();
+    ui.get_by_label("Quantidade de degraus").type_text("1");
+    ui.run();
+    assert_eq!(steps(&ui), 16);
+    ui.get_by_label("Quantidade de degraus").type_text("2");
+    ui.run();
+    assert_eq!(steps(&ui), 16);
+    ui.key_press(Key::Enter);
+    ui.run();
+    assert_eq!(steps(&ui), 12);
+}
+
+#[test]
+fn undo_blocks_an_open_assembly_draft_until_it_is_reloaded() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("stale-assembly-draft.prumo");
+    let mut ui = harness(&path);
+    material(&mut ui);
+    click(&mut ui, "Paredes, núcleos, escadas e rampas");
+    choose(&mut ui, "Material da peça", "Concreto da tarefa");
+    click(&mut ui, "Conferir prévia do conjunto");
+    click(&mut ui, "Aplicar conjunto conferido");
+    choose(&mut ui, "Conjunto para editar", "Escada 01");
+    text(&mut ui, "Nome do conjunto", "Escada revisada");
+    click(&mut ui, "Conferir prévia do conjunto");
+    click(&mut ui, "Aplicar conjunto conferido");
+    text(&mut ui, "Nome do conjunto", "Rascunho não salvo");
+    click(&mut ui, "Conferir prévia do conjunto");
+    click(&mut ui, "Alterações em lote e histórico");
+    click(&mut ui, "Desfazer última alteração");
+
+    disabled(&ui, "Conferir prévia do conjunto");
+    disabled(&ui, "Aplicar conjunto conferido");
+    assert_eq!(ui.state().view.assemblies.draft.name, "Rascunho não salvo");
+    click(&mut ui, "Recarregar conjunto salvo");
+    assert_eq!(ui.state().view.assemblies.draft.name, "Escada 01");
+    click(&mut ui, "Conferir prévia do conjunto");
+    assert!(
+        !ui.get_by_label("Aplicar conjunto conferido")
+            .accesskit_node()
+            .is_disabled()
+    );
+}
+
+#[test]
 fn invalid_coordinates_and_collapsed_landing_thickness_cannot_apply_old_previews() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("invalid-parametric-widgets.prumo");
