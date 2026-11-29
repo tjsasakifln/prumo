@@ -24,7 +24,7 @@ from verify_native_restart import basis, mcp, sha, stop
 
 LOW, HIGH = 'Viga térrea', 'Viga superior'
 K = dict(tab=0x09, enter=0x0D, shift=0x10, ctrl=0x11, alt=0x12, esc=0x1B, space=0x20,
-         end=0x23, home=0x24, up=0x26, down=0x28, v=0x56, plus=0xBB, zero=0x30)
+         end=0x23, home=0x24, up=0x26, down=0x28, insert=0x2D, v=0x56, plus=0xBB, zero=0x30)
 
 
 def expect(value, problem):
@@ -179,8 +179,10 @@ class Windows:
     def key(self, *chord):
         expect(self.target and self.user.GetForegroundWindow() == self.target,
                'A janela esperada perdeu foco. Nenhuma tecla enviada a outra janela.')
-        events = [Input(1, Payload(key=Keyboard(K[k], 0, 0, 0, 0))) for k in chord]
-        events += [Input(1, Payload(key=Keyboard(K[k], 0, 2, 0, 0))) for k in reversed(chord)]
+        def event(key, up):
+            flags = (1 if key == 'insert' else 0) | (2 if up else 0)
+            return Input(1, Payload(key=Keyboard(K[key], 0, flags, 0, 0)))
+        events = [event(k, False) for k in chord] + [event(k, True) for k in reversed(chord)]
         batch = (Input * len(events))(*events)
         count = self.user.SendInput(len(events), batch, ctypes.sizeof(Input))
         expect(count == len(events), f'SendInput incompleto ({count}/{len(events)}).')
@@ -483,16 +485,20 @@ console.log(JSON.stringify(result));
 """
 
 
-def web_state(profile, url, basis_record, visible, scale, contrast):
+def observe_web(profile, url):
     # Consulta diagnóstica, nunca envia tecla, foco, comando ou mutação ao aplicativo.
     devtools = profile / 'DevToolsActivePort'
     wait_for(lambda: devtools.is_file(), 8, 'Diagnóstico local do Chrome indisponível.')
     port = devtools.read_text(encoding='utf-8').splitlines()[0]
     expect(port.isascii() and port.isdecimal(), 'Porta de diagnóstico inválida.')
-    observation = json.loads(subprocess.check_output(
+    return json.loads(subprocess.check_output(
         ['node', '--input-type=module', '-e', REPORT_READER, port, url],
         text=True, encoding='utf-8', timeout=12,
         creationflags=subprocess.CREATE_NO_WINDOW))
+
+
+def web_state(profile, url, basis_record, visible, scale, contrast):
+    observation = observe_web(profile, url)
     state = observation['report']
     selection = next((item for item in state['objects'] if item['selected']), None)
     expect(bool(selection) and selection['name'] == HIGH and selection['visible'] is visible,
@@ -506,6 +512,47 @@ def web_state(profile, url, basis_record, visible, scale, contrast):
             'snapshot_sha256': state['snapshot_sha256'],
             'focused_element': observation['focused'],
             'canvas_has_focus': observation['canvasFocus']}
+
+
+def chrome_focus_observed(speech, profile, url, target, label, allow_mode_change=False):
+    trace_file = speech.file.parent / 'chrome-focus-after-key.ndjson'
+
+    def observe(chord='estado inicial'):
+        data = observe_web(profile, url)
+        record = {'stage': speech.stage, 'key': chord, 'dom_focus': data['focused'],
+                  'canvas_focus': data['canvasFocus'], 'nvda_fala': speech.last}
+        with trace_file.open('a', encoding='utf-8') as out:
+            out.write(json.dumps(record, ensure_ascii=False) + '\n')
+        return data['focused']
+
+    def seek():
+        recent = []
+        for i in range(15):
+            position = observe('tab' if i else 'estado inicial')
+            if position == target:
+                if not any(terms(row, [label]) for row in speech.last):
+                    # A pessoa pode consultar o foco; nunca movê-lo com CDP/UIA.
+                    cursor = speech.key('insert', 'tab', delay=1.2)
+                    observe('NVDA+Tab')
+                    speech.said([label], cursor)
+                return True
+            recent.append(position)
+            if (len(recent) >= 6 and recent[-6:-4] == recent[-4:-2] == recent[-2:]):
+                break
+            if i < 14:
+                speech.key('tab', delay=.8)
+        return False
+
+    if seek():
+        return {'used_nvda_focus_mode_shortcut': False}
+    if allow_mode_change:
+        # Forma documentada de alternar modos no NVDA, com teclado real.
+        cursor = speech.key('insert', 'space', delay=1.4)
+        observe('NVDA+Espaço')
+        mode = speech.rows(cursor)
+        if seek():
+            return {'used_nvda_focus_mode_shortcut': True, 'nvda_on_mode_change': mode}
+    raise RuntimeError(f'Não foi possível atingir {label} pelo teclado. Consulte a sequência de foco e fala.')
 
 
 def browser_tests(web, bridge, speech, result, scratch, original):
@@ -555,13 +602,16 @@ def browser_tests(web, bridge, speech, result, scratch, original):
 
             result['chrome-100'] = hide_and_relocate(1., False)
             speech.stage = 'chrome-150-alto-contraste'
-            speech.go('Alto contraste')
+            mode = chrome_focus_observed(speech, profile, url, 'high-contrast', 'Alto contraste',
+                                         allow_mode_change=True)
             speech.key('enter')
-            speech.go('150')
+            chrome_focus_observed(speech, profile, url, 'scale-150', '150')
             speech.key('enter')
             result['chrome-150-alto-contraste'] = hide_and_relocate(1.5, True, reverse=True)
+            result['chrome-150-alto-contraste']['nvda_mode_route'] = mode
             speech.stage = 'chrome-teclado-saida-canvas'
-            speech.go('Restaurar vista gráfica')
+            chrome_focus_observed(speech, profile, url, 'restore-graphics', 'Restaurar vista gráfica',
+                                  allow_mode_change=True)
             # Tab e Shift+Tab são as próprias teclas da pessoa, não comandos CDP.
             speech.key('tab')
             on_canvas = web_state(profile, url, original, True, 1.5, True)
@@ -615,7 +665,8 @@ def run(opt, win, preflight):
             (profile / 'nvda.ini').write_text(
                 '[general]\nlanguage = pt_BR\nsaveConfigurationOnExit = False\n'
                 'showWelcomeDialogAtStartup = False\n[speech]\nsynth = espeak\n'
-                '[keyboard]\nspeakTypedCharacters = 0\nspeakTypedWords = 0\n',
+                '[keyboard]\nspeakTypedCharacters = 0\nspeakTypedWords = 0\n'
+                '[virtualBuffers]\npassThroughAudioIndication = False\n',
                 encoding='utf-8')
             reader = subprocess.Popen([str(opt.nvda), f'--config-path={profile}', f'--log-file={log}',
                                        '--debug-logging', '--disable-addons', '--minimal'])
@@ -623,18 +674,23 @@ def run(opt, win, preflight):
                 wait_for(lambda: log.exists() and log.stat().st_size > 0, 30,
                          'O NVDA portátil não abriu um log próprio.')
                 time.sleep(4)
-                try:
-                    bridge = desktop_tests(native / 'prumo-desktop.exe', project, spoken,
-                                           report['cases'], report['mesa'])
-                    report['fixture_export'] = 'desktop, botão operado por teclado'
-                except Exception as exc:
-                    report['errors'].append(f'desktop: {exc}')
-                    # Prepara apenas a fixture para testar o segundo destino de forma independente.
-                    # Não é uma ação do usuário nem comprova exportação por teclado.
+                if opt.chrome_only:
                     with mcp(binary, project, writable=True) as call:
                         exported = call('prumo.view.export')
                     bridge = folder / exported['file_name']
-                    report['fixture_export'] = 'preparação pelo MCP após falha do desktop'
+                    report['fixture_export'] = 'preparação pelo MCP nesta repetição apenas no Chrome'
+                else:
+                    try:
+                        bridge = desktop_tests(native / 'prumo-desktop.exe', project, spoken,
+                                               report['cases'], report['mesa'])
+                        report['fixture_export'] = 'desktop, botão operado por teclado'
+                    except Exception as exc:
+                        report['errors'].append(f'desktop: {exc}')
+                        # Prepara só a fixture, sem afirmar exportação pela interface.
+                        with mcp(binary, project, writable=True) as call:
+                            exported = call('prumo.view.export')
+                        bridge = folder / exported['file_name']
+                        report['fixture_export'] = 'preparação pelo MCP após falha do desktop'
                 view = json.loads(bridge.read_text(encoding='utf-8'))
                 expect(view['revision'] == original['source_revision'] and view['id'] == original['project_id'],
                        'A exportação não é do mesmo projeto e revisão.')
@@ -662,7 +718,7 @@ def run(opt, win, preflight):
         except Exception as exc:
             report['errors'].append(str(exc))
     report['agent_execution_complete'] = (
-        not opt.native_only and not report['errors'] and len(report['cases']) == 4)
+        not opt.native_only and not report['errors'] and len(report['cases']) == (2 if opt.chrome_only else 4))
     report['environment']['app_keyboard_effect_observed'] = any(
         case.get('passed', False) for case in report['cases'].values())
     report['human_acceptance'] = False
@@ -675,6 +731,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--preflight', action='store_true')
     parser.add_argument('--native-only', action='store_true')
+    parser.add_argument('--chrome-only', action='store_true')
     for arg in ['out', 'native', 'web', 'nvda', 'mesa-dlls', 'mesa-hashes']:
         parser.add_argument('--' + arg, type=Path, required=arg == 'out')
     for arg in ['commit', 'native-sha256', 'web-sha256']:
@@ -690,6 +747,7 @@ def main():
     expect(meta['unlocked_interactive_candidate'],
            'Resultado não ensaiado: sem desktop Windows ativo e acessível ao processo de teclado.')
     if not opt.preflight:
+        expect(not (opt.native_only and opt.chrome_only), 'Escolha apenas um recorte.')
         expect(all([opt.native, opt.web, opt.nvda, opt.commit, opt.native_sha256, opt.web_sha256]),
                'Informe os dois pacotes, o leitor e a identidade e hashes do novo candidato.')
         for value, length in [(opt.commit, 40), (opt.native_sha256, 64), (opt.web_sha256, 64)]:
