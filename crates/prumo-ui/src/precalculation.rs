@@ -948,7 +948,7 @@ impl PrecalculationPanel {
                         );
                     }
                 });
-            ui.label("A cópia de pavimento leva as peças selecionadas ao nível escolhido acima, com novas identidades. Materiais, seções, eixos e níveis são partilhados. Apoios, liberações e cargas da seleção são copiados; vínculo a peça fora da seleção é recusado.");
+            ui.label("A cópia de pavimento leva as peças selecionadas ao nível escolhido acima, com novas identidades. Materiais, seções, eixos e níveis são partilhados. Apoios, liberações e cargas da seleção são copiados; vínculo a peça fora da seleção é recusado. Com vínculo paramétrico, a atualização das cópias vinculadas recria os geradores da origem no nível de destino e preserva as cópias editadas localmente.");
         }
         ui.label("Deslocamento da cópia (m)");
         ui.horizontal(|ui| {
@@ -958,7 +958,7 @@ impl PrecalculationPanel {
         });
         ui.checkbox(
             &mut self.linked,
-            "Registrar vínculo paramétrico com a origem",
+            "Registrar vínculo paramétrico com a origem (cópias e pavimento)",
         );
         ui.checkbox(
             &mut self.confirm_batch,
@@ -1024,6 +1024,7 @@ impl PrecalculationPanel {
                         source_level_id,
                         target_level_id,
                         object_ids: self.selected.iter().copied().collect(),
+                        linked: self.linked,
                     },
                 );
                 self.confirm_batch = false;

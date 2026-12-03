@@ -6,12 +6,17 @@
 //! Materiais, seções, eixos, sistemas locais e níveis são partilhados, nunca
 //! duplicados. Uma referência a entidade fora da seleção é recusada com a
 //! peça e a entidade envolvidas, em vez de ser religada ou descartada.
+//!
+//! Com vínculo paramétrico, cada cópia guarda os níveis e o lote de origem. A
+//! atualização explícita recria o gerador da origem no nível de destino, nas
+//! mesmas identidades da cópia, e preserva as cópias com exceção local.
 use crate::framing::{self, FramingEdit, FramingInput, MemberPath};
 use crate::layout::{self, LayoutPoint, LevelBinding};
 use crate::model::{ActionFrame, Point3, SourceOrigin};
 use crate::precalculation::{Instance, MemberRelease, NodeSupport, PrecalculationState, RigidLink};
 use crate::surfaces::{EdgeBehavior, SurfaceSpec};
 use crate::{DomainError, Project, validate_name};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -21,6 +26,22 @@ const LEVEL_MATCH_TOLERANCE_M: f64 = 1.0e-6;
 
 fn invalid(message: impl Into<String>) -> DomainError {
     DomainError::InvalidModel(message.into())
+}
+
+/// Origem de uma cópia de pavimento: lote e níveis usados na cópia.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreyLink {
+    pub batch_id: Uuid,
+    pub source_level_id: Uuid,
+    pub target_level_id: Uuid,
+}
+
+pub(crate) struct StoreyCopyInput<'a> {
+    pub source_level_id: Uuid,
+    pub target_level_id: Uuid,
+    pub object_ids: &'a [Uuid],
+    pub linked: bool,
 }
 
 /// Identidades criadas pela cópia, da origem para o novo objeto.
@@ -426,12 +447,16 @@ fn remap_surface_links(
 pub(crate) fn copy_storey(
     project: &mut Project,
     state: &mut PrecalculationState,
-    source_level_id: Uuid,
-    target_level_id: Uuid,
-    object_ids: &[Uuid],
+    input: StoreyCopyInput<'_>,
     actor: &str,
     revision: u64,
 ) -> Result<Vec<(Uuid, Uuid)>, DomainError> {
+    let StoreyCopyInput {
+        source_level_id,
+        target_level_id,
+        object_ids,
+        linked,
+    } = input;
     let selected: BTreeSet<_> = object_ids.iter().copied().collect();
     if selected.is_empty()
         || selected.len() != object_ids.len()
@@ -615,13 +640,19 @@ pub(crate) fn copy_storey(
     layout::save(project, &layout_state)?;
     copy_mechanics(project, state, &maps, actor, revision)?;
     let translation = Point3::try_from([0.0, 0.0, levels.dz])?;
+    let link = StoreyLink {
+        batch_id: Uuid::new_v4(),
+        source_level_id,
+        target_level_id,
+    };
     for (source_id, object_id) in &pairs {
         state.instances.push(Instance {
             source_id: *source_id,
             object_id: *object_id,
-            linked: false,
+            linked,
             overridden: false,
             translation_m: Some(translation),
+            storey: Some(link),
         });
     }
     debug_assert_eq!(levels.source_level_id, source_level_id);
@@ -707,4 +738,317 @@ fn copy_mechanics(
         record_origin(project, id, source_id)?;
     }
     Ok(())
+}
+
+/// Atualização de gerador não linear, aplicada depois das peças lineares.
+enum Pending {
+    Surface(Box<SurfaceSpec>),
+    Assembly(Box<crate::assemblies::AssemblySpec>),
+    Plain,
+}
+
+/// Registro paramétrico de um objeto, quando existe.
+enum Generator {
+    Member(framing::FramingRecord),
+    Surface(crate::surfaces::SurfaceRecord),
+    Assembly(crate::assemblies::AssemblyRecord),
+    Plain,
+}
+
+fn generator(object: &crate::PhysicalObject) -> Result<Generator, DomainError> {
+    Ok(if let Some(record) = framing::metadata(object)? {
+        Generator::Member(record)
+    } else if let Some(record) = crate::surfaces::metadata(object)? {
+        Generator::Surface(record)
+    } else if let Some(record) = crate::assemblies::metadata(object)? {
+        Generator::Assembly(record)
+    } else {
+        Generator::Plain
+    })
+}
+
+fn shifted_by(point: Point3, dz: f64) -> Result<Point3, DomainError> {
+    shifted(point, dz)
+}
+
+/// Identidades da origem para a cópia, reconstruídas dos registros atuais de um lote.
+fn batch_maps(snapshot: &Project, pairs: &[(Uuid, Uuid)]) -> Result<Maps, DomainError> {
+    let mut maps = Maps::default();
+    for (source_id, copy_id) in pairs {
+        maps.objects.insert(*source_id, *copy_id);
+        let (Ok(source), Ok(copy)) = (
+            object_by_id(snapshot, *source_id),
+            object_by_id(snapshot, *copy_id),
+        ) else {
+            continue;
+        };
+        match (generator(source)?, generator(copy)?) {
+            (Generator::Member(a), Generator::Member(b)) => {
+                // Discretizações diferentes ficam sem mapa; quem precisar delas recebe erro localizado.
+                if a.node_ids.len() == b.node_ids.len() {
+                    for (x, y) in a.node_ids.iter().zip(&b.node_ids) {
+                        maps.nodes.entry(*x).or_insert(*y);
+                    }
+                }
+                if a.member_ids.len() == b.member_ids.len() {
+                    for (x, y) in a.member_ids.iter().zip(&b.member_ids) {
+                        maps.members.entry(*x).or_insert(*y);
+                    }
+                }
+            }
+            (Generator::Assembly(a), Generator::Assembly(b)) if a.parts.len() == b.parts.len() => {
+                for (x, y) in a.parts.iter().zip(&b.parts) {
+                    maps.objects.insert(x.object_id, y.object_id);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(maps)
+}
+
+/// Atualiza as cópias de pavimento vinculadas, não excepcionadas, das origens selecionadas.
+///
+/// As origens são lidas de um instantâneo anterior à atualização, como na
+/// atualização de cópias simples: atualizar origem e descendente na mesma
+/// chamada não implica cascata. Nomes das cópias, apoios, liberações, ligações
+/// rígidas e ações já copiados permanecem como estão; uma mudança de
+/// discretização ou de conexão da origem é recusada com a cópia envolvida.
+pub(crate) fn refresh_storey_copies(
+    project: &mut Project,
+    state: &PrecalculationState,
+    selected: &BTreeSet<Uuid>,
+    actor: &str,
+    revision: u64,
+) -> Result<usize, DomainError> {
+    let snapshot = project.clone();
+    let mut batches: BTreeMap<Uuid, (StoreyLink, Vec<(Uuid, Uuid)>)> = BTreeMap::new();
+    for instance in &state.instances {
+        if let Some(link) = instance.storey {
+            batches
+                .entry(link.batch_id)
+                .or_insert_with(|| (link, Vec::new()))
+                .1
+                .push((instance.source_id, instance.object_id));
+        }
+    }
+    let wanted: BTreeSet<(Uuid, Uuid)> = state
+        .instances
+        .iter()
+        .filter(|i| {
+            i.storey.is_some() && i.linked && !i.overridden && selected.contains(&i.source_id)
+        })
+        .map(|i| (i.source_id, i.object_id))
+        .collect();
+    if wanted.is_empty() {
+        return Ok(0);
+    }
+    let order: BTreeMap<Uuid, usize> = snapshot
+        .objects
+        .iter()
+        .enumerate()
+        .map(|(i, o)| (o.id, i))
+        .collect();
+    let owned: BTreeSet<Uuid> = snapshot
+        .objects
+        .iter()
+        .filter_map(|o| framing::metadata(o).ok().flatten())
+        .flat_map(|r| r.owned_node_ids)
+        .collect();
+    let mut refreshed = 0;
+    for (link, pairs) in batches.values() {
+        let mut todo: Vec<(Uuid, Uuid)> = pairs
+            .iter()
+            .copied()
+            .filter(|pair| wanted.contains(pair))
+            .collect();
+        if todo.is_empty() {
+            continue;
+        }
+        todo.sort_by_key(|(source, _)| order.get(source).copied().unwrap_or(usize::MAX));
+        let mut levels = LevelMap::new(&snapshot, link.source_level_id, link.target_level_id)?;
+        let maps = batch_maps(&snapshot, pairs)?;
+        let dz = levels.dz;
+        let mut members = Vec::new();
+        let mut node_positions = Vec::new();
+        let mut others = Vec::new();
+        for (source_id, copy_id) in todo {
+            let source = object_by_id(&snapshot, source_id)?;
+            let copy = object_by_id(&snapshot, copy_id)?;
+            match (generator(source)?, generator(copy)?) {
+                (Generator::Member(record), Generator::Member(current)) => {
+                    let mut input = record.input.clone();
+                    input.name = current.input.name.clone();
+                    input.path = match &record.input.path {
+                        MemberPath::Straight { start, end } => MemberPath::Straight {
+                            start: remap_point(start, copy_id, &mut levels, &maps)?,
+                            end: remap_point(end, copy_id, &mut levels, &maps)?,
+                        },
+                        MemberPath::CircularArc {
+                            start,
+                            through,
+                            end,
+                            segments,
+                        } => MemberPath::CircularArc {
+                            start: remap_point(start, copy_id, &mut levels, &maps)?,
+                            through: remap_point(through, copy_id, &mut levels, &maps)?,
+                            end: remap_point(end, copy_id, &mut levels, &maps)?,
+                            segments: *segments,
+                        },
+                    };
+                    for connection in input.connections.iter_mut() {
+                        if let Some(node) = connection {
+                            let target = mapped_node(&maps, *node, copy_id)?;
+                            // Nós sem peça proprietária (treliças) acompanham a origem.
+                            if !owned.contains(node) {
+                                let position = snapshot
+                                    .model
+                                    .analytical_nodes
+                                    .iter()
+                                    .find(|n| n.id == *node)
+                                    .ok_or(DomainError::UnknownReference(*node))?
+                                    .position_m;
+                                node_positions.push((target, shifted_by(position, dz)?));
+                            }
+                            *node = target;
+                        }
+                    }
+                    members.push((copy_id, input));
+                }
+                (Generator::Surface(record), Generator::Surface(current)) => {
+                    let mut spec = remap_surface_links(&record.surface, copy_id, &maps)?;
+                    spec.name = current.surface.name;
+                    spec.frame.origin_m = shifted_by(record.surface.frame.origin_m, dz)?;
+                    others.push((copy_id, source_id, Pending::Surface(Box::new(spec))));
+                }
+                (Generator::Assembly(record), Generator::Assembly(current)) => {
+                    let mut spec = record.assembly.clone();
+                    spec.name = current.assembly.name;
+                    for support in &mut spec.supports {
+                        support.object_id = mapped_object(&maps, support.object_id, copy_id)?;
+                    }
+                    others.push((copy_id, source_id, Pending::Assembly(Box::new(spec))));
+                }
+                (Generator::Plain, Generator::Plain) => {
+                    others.push((copy_id, source_id, Pending::Plain));
+                }
+                _ => {
+                    return Err(invalid(format!(
+                        "Cópia {copy_id}: o tipo de gerador difere da origem {source_id}. Recrie a cópia."
+                    )));
+                }
+            }
+            refreshed += 1;
+        }
+        node_positions.sort_by_key(|(id, _)| *id);
+        node_positions.dedup_by_key(|(id, _)| *id);
+        if !members.is_empty() {
+            framing::refresh_members(project, &node_positions, members, actor, revision)?;
+        }
+        for (copy_id, source_id, pending) in others {
+            match pending {
+                Pending::Surface(spec) => {
+                    crate::surfaces::put_surface(project, Some(copy_id), *spec, actor, revision)
+                        .map_err(|e| invalid(format!("Cópia {copy_id}: {e}")))?;
+                }
+                Pending::Assembly(spec) => {
+                    crate::assemblies::put_assembly(
+                        project,
+                        Some(copy_id),
+                        *spec,
+                        None,
+                        None,
+                        actor,
+                        revision,
+                    )
+                    .map_err(|e| invalid(format!("Cópia {copy_id}: {e}")))?;
+                    crate::assemblies::translate_object(project, copy_id, [0.0, 0.0, dz])?;
+                }
+                Pending::Plain => {
+                    let source = object_by_id(&snapshot, source_id)?.clone();
+                    let target = project
+                        .objects
+                        .iter_mut()
+                        .find(|o| o.id == copy_id)
+                        .ok_or(DomainError::UnknownReference(copy_id))?;
+                    target.start_m = shifted(source.start_m, dz)?;
+                    target.end_m = shifted(source.end_m, dz)?;
+                    target.material_id = source.material_id;
+                    target.role = source.role;
+                }
+            }
+        }
+        for (source_id, copy_id) in pairs.iter().filter(|p| wanted.contains(p)) {
+            copy_assignments_from(project, &snapshot, *source_id, *copy_id)?;
+        }
+    }
+    Ok(refreshed)
+}
+
+/// Copia as atribuições de catálogo do instantâneo da origem para a cópia atual.
+fn copy_assignments_from(
+    project: &mut Project,
+    snapshot: &Project,
+    from: Uuid,
+    to: Uuid,
+) -> Result<(), DomainError> {
+    let value = object_by_id(snapshot, from)?
+        .extensions
+        .get(crate::catalogue::ASSIGNMENTS_KEY)
+        .cloned();
+    let target = project
+        .objects
+        .iter_mut()
+        .find(|o| o.id == to)
+        .ok_or(DomainError::UnknownReference(to))?;
+    match value {
+        Some(value) => {
+            target
+                .extensions
+                .insert(crate::catalogue::ASSIGNMENTS_KEY.into(), value);
+        }
+        None => {
+            target.extensions.remove(crate::catalogue::ASSIGNMENTS_KEY);
+        }
+    }
+    Ok(())
+}
+
+/// Situação das cópias de pavimento vinculadas diante das origens atuais.
+pub(crate) enum LinkedStatus {
+    /// Cópias que a atualização explícita alteraria, com a origem correspondente.
+    Stale(Vec<(Uuid, Uuid)>),
+    /// A atualização seria recusada; o motivo localiza a cópia.
+    Blocked(String),
+}
+
+/// Simula a atualização de todas as cópias vinculadas sem alterar o projeto.
+pub(crate) fn linked_status(
+    project: &Project,
+    state: &PrecalculationState,
+) -> Result<LinkedStatus, DomainError> {
+    let pairs: Vec<(Uuid, Uuid)> = state
+        .instances
+        .iter()
+        .filter(|i| i.storey.is_some() && i.linked && !i.overridden)
+        .map(|i| (i.source_id, i.object_id))
+        .collect();
+    if pairs.is_empty() {
+        return Ok(LinkedStatus::Stale(vec![]));
+    }
+    let selected: BTreeSet<Uuid> = pairs.iter().map(|(source, _)| *source).collect();
+    let mut candidate = project.clone();
+    let revision = project.revision.saturating_add(1);
+    if let Err(error) = refresh_storey_copies(&mut candidate, state, &selected, "revisao", revision)
+    {
+        return Ok(LinkedStatus::Blocked(error.to_string()));
+    }
+    let stale = pairs
+        .into_iter()
+        .filter(|(_, copy)| {
+            project.objects.iter().find(|o| o.id == *copy)
+                != candidate.objects.iter().find(|o| o.id == *copy)
+        })
+        .collect();
+    Ok(LinkedStatus::Stale(stale))
 }

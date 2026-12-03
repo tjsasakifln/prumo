@@ -428,6 +428,10 @@ fn selection(s: &Storey) -> Vec<Uuid> {
 }
 
 fn copy(s: &mut Storey, object_ids: Vec<Uuid>) -> Result<(), DomainError> {
+    copy_with_link(s, object_ids, false)
+}
+
+fn copy_with_link(s: &mut Storey, object_ids: Vec<Uuid>, linked: bool) -> Result<(), DomainError> {
     try_edit(
         &mut s.p,
         ModelEdit::EditPrecalculation {
@@ -435,6 +439,7 @@ fn copy(s: &mut Storey, object_ids: Vec<Uuid>) -> Result<(), DomainError> {
                 source_level_id: s.levels[1],
                 target_level_id: s.levels[2],
                 object_ids,
+                linked,
             },
         },
     )
@@ -641,6 +646,7 @@ fn selecao_incompleta_e_rejeitada_sem_alterar_o_projeto() {
                 source_level_id: s.levels[1],
                 target_level_id: s.levels[1],
                 object_ids: vec![s.slab],
+                linked: false,
             },
         },
     );
@@ -738,6 +744,7 @@ fn nivel_intermediario_ausente_e_erro_explicito() {
                 source_level_id: s.levels[1],
                 target_level_id: attic,
                 object_ids: vec![column],
+                linked: false,
             },
         },
     )
@@ -746,5 +753,282 @@ fn nivel_intermediario_ausente_e_erro_explicito() {
     assert!(error.contains("Térreo"), "{error}");
     assert!(error.contains("7.000000 m"), "{error}");
     assert!(error.contains(&column.to_string()), "{error}");
+    assert_eq!(s.p, snapshot);
+}
+
+fn linked_copy_of(p: &Project, source: Uuid) -> Uuid {
+    let instance = precalculation::state(p)
+        .unwrap()
+        .instances
+        .into_iter()
+        .find(|i| i.source_id == source)
+        .unwrap();
+    assert!(instance.linked);
+    assert!(instance.storey.is_some());
+    instance.object_id
+}
+
+fn overridden(p: &Project, copy: Uuid) -> bool {
+    precalculation::state(p)
+        .unwrap()
+        .instances
+        .into_iter()
+        .find(|i| i.object_id == copy)
+        .unwrap()
+        .overridden
+}
+
+fn second_section(s: &mut Storey) -> Uuid {
+    let id = Uuid::new_v4();
+    let mut entry = section(id);
+    entry.name = "Seção 20x50 da contraprova".into();
+    entry.payload = CatalogPayload::Section {
+        shape: SectionShape::Rectangle {
+            width_m: 0.2,
+            height_m: 0.5,
+        },
+    };
+    edit(&mut s.p, ModelEdit::PutCatalogEntry { entry });
+    id
+}
+
+fn refresh(s: &mut Storey, source_ids: Vec<Uuid>) -> Result<(), DomainError> {
+    try_edit(
+        &mut s.p,
+        ModelEdit::EditPrecalculation {
+            command: PrecalculationEdit::RefreshLinkedCopies { source_ids },
+        },
+    )
+}
+
+fn slab_of(p: &Project, id: Uuid) -> SurfaceSpec {
+    surfaces::metadata(p.objects.iter().find(|o| o.id == id).unwrap())
+        .unwrap()
+        .unwrap()
+        .surface
+}
+
+/// Cópia de pavimento com vínculo paramétrico: a atualização explícita leva as
+/// mudanças da origem às cópias, preserva identidades, nós, apoios e cargas, e
+/// mantém distinta a cópia modificada localmente.
+#[test]
+fn copia_vinculada_de_pavimento_acompanha_origem_e_preserva_excecao() {
+    let mut s = storey();
+    let ids = selection(&s);
+    copy_with_link(&mut s, ids.clone(), true).unwrap();
+    let copies: Vec<Uuid> = ids.iter().map(|id| linked_copy_of(&s.p, *id)).collect();
+    let copy_beam = linked_copy_of(&s.p, s.beam);
+    let copy_p2 = linked_copy_of(&s.p, s.columns[1]);
+    let copy_slab = linked_copy_of(&s.p, s.slab);
+    let beam_nodes = record(&s.p, copy_beam).node_ids;
+    let state_before = precalculation::state(&s.p).unwrap();
+    let actions_before = s.p.model.actions.len();
+
+    // Exceção local: a seção da cópia de P2 muda só nela.
+    let wide = second_section(&mut s);
+    edit(
+        &mut s.p,
+        ModelEdit::EditPrecalculation {
+            command: PrecalculationEdit::SetFramingSectionBatch {
+                object_ids: vec![copy_p2],
+                section_id: wide,
+            },
+        },
+    );
+    assert!(overridden(&s.p, copy_p2));
+
+    // Origem alterada: seção de V1 e de P2, espessura e abertura de L1.
+    edit(
+        &mut s.p,
+        ModelEdit::EditPrecalculation {
+            command: PrecalculationEdit::SetFramingSectionBatch {
+                object_ids: vec![s.beam],
+                section_id: wide,
+            },
+        },
+    );
+    let mut slab = slab_of(&s.p, s.slab);
+    slab.thickness_m = 0.15;
+    slab.openings[0].outline = rectangle(1.0, 1.0, 2.0, 2.0);
+    edit(
+        &mut s.p,
+        ModelEdit::EditSurfaces {
+            command: SurfaceEdit::Update {
+                object_id: s.slab,
+                surface: slab,
+            },
+        },
+    );
+    // A alteração da origem não toca as cópias antes da atualização explícita,
+    // mas a revisão aponta cada cópia vinculada afetada.
+    assert_eq!(
+        record(&s.p, copy_beam).input.sections[0].section_id,
+        s.section
+    );
+    let outdated: std::collections::BTreeSet<_> = precalculation::review(&s.p)
+        .unwrap()
+        .findings
+        .into_iter()
+        .filter(|f| f.code == "linked_copy_outdated")
+        .filter_map(|f| f.entity_id)
+        .collect();
+    assert_eq!(outdated, [copy_beam, copy_slab].into_iter().collect());
+    assert!(!overridden(&s.p, copy_beam));
+    assert!(!overridden(&s.p, copy_slab));
+
+    refresh(&mut s, ids.clone()).unwrap();
+    let p = &s.p;
+    let beam = record(p, copy_beam);
+    assert_eq!(beam.input.sections[0].section_id, wide);
+    assert_eq!(beam.node_ids, beam_nodes, "nós da cópia preservados");
+    assert!(
+        beam.node_ids
+            .iter()
+            .all(|n| (node_z(p, *n) - 6.).abs() < TOL)
+    );
+    let copied_slab = slab_of(p, copy_slab);
+    assert!((copied_slab.thickness_m - 0.15).abs() < TOL);
+    assert_eq!(
+        copied_slab.openings[0].outline,
+        rectangle(1.0, 1.0, 2.0, 2.0)
+    );
+    assert!((copied_slab.frame.origin_m.as_array()[2] - 6.).abs() < TOL);
+    assert_eq!(
+        copied_slab
+            .supports
+            .iter()
+            .map(|x| x.object_id)
+            .collect::<Vec<_>>(),
+        vec![linked_copy_of(p, s.columns[0]), copy_p2]
+    );
+    // A exceção local da cópia de P2 permanece; P2 de origem não mudou de seção.
+    assert_eq!(record(p, copy_p2).input.sections[0].section_id, wide);
+    assert_eq!(
+        record(p, s.columns[1]).input.sections[0].section_id,
+        s.section
+    );
+    // Identidades, apoios, liberações e cargas da cópia não se duplicam.
+    for (source, copy) in ids.iter().zip(&copies) {
+        assert_eq!(linked_copy_of(p, *source), *copy);
+    }
+    let state = precalculation::state(p).unwrap();
+    assert_eq!(state.supports, state_before.supports);
+    assert_eq!(state.releases, state_before.releases);
+    assert_eq!(p.model.actions.len(), actions_before);
+    assert!(!overridden(p, copy_beam));
+    assert!(
+        !precalculation::review(p)
+            .unwrap()
+            .findings
+            .iter()
+            .any(|f| f.code.starts_with("linked_copy"))
+    );
+}
+
+/// A atualização segue a geometria nova da origem e a cota atual do nível de destino.
+#[test]
+fn copia_vinculada_segue_geometria_da_origem_e_cota_do_destino() {
+    let mut s = storey();
+    let ids = selection(&s);
+    copy_with_link(&mut s, ids.clone(), true).unwrap();
+    // P2 da origem passa a ter base deslocada em planta.
+    let mut input = record(&s.p, s.columns[1]).input;
+    if let MemberPath::Straight { start, .. } = &mut input.path {
+        *start = at([4., 0.5, 0.]);
+    }
+    edit(
+        &mut s.p,
+        ModelEdit::EditFraming {
+            command: FramingEdit::PutMember {
+                id: s.columns[1],
+                input: Box::new(input),
+            },
+        },
+    );
+    let column = s.columns[1];
+    refresh(&mut s, vec![column]).unwrap();
+    let copy = record(&s.p, linked_copy_of(&s.p, s.columns[1]));
+    let base =
+        s.p.model
+            .analytical_nodes
+            .iter()
+            .find(|n| n.id == copy.node_ids[0])
+            .unwrap()
+            .position_m
+            .as_array();
+    assert!(
+        (base[0] - 4.).abs() < TOL && (base[1] - 0.5).abs() < TOL && (base[2] - 3.).abs() < TOL
+    );
+    // Só a origem selecionada é atualizada: a viga copiada não muda.
+    let beam = record(&s.p, linked_copy_of(&s.p, s.beam));
+    assert_eq!(beam.input.sections[0].section_id, s.section);
+}
+
+/// Cópia sem vínculo e cópia com exceção não mudam na atualização.
+#[test]
+fn copia_de_pavimento_sem_vinculo_nao_e_atualizada() {
+    let mut s = storey();
+    let ids = selection(&s);
+    copy(&mut s, ids.clone()).unwrap();
+    let wide = second_section(&mut s);
+    edit(
+        &mut s.p,
+        ModelEdit::EditPrecalculation {
+            command: PrecalculationEdit::SetFramingSectionBatch {
+                object_ids: vec![s.beam],
+                section_id: wide,
+            },
+        },
+    );
+    let before = s.p.objects.clone();
+    refresh(&mut s, ids).unwrap();
+    assert_eq!(s.p.objects, before);
+}
+
+/// Apoio novo da origem fora do lote copiado é recusado com a cópia localizada.
+#[test]
+fn copia_vinculada_recusa_apoio_externo_com_localizacao() {
+    let mut s = storey();
+    let ids = selection(&s);
+    copy_with_link(&mut s, ids.clone(), true).unwrap();
+    let copy_slab = linked_copy_of(&s.p, s.slab);
+    // P3 é criado depois da cópia e passa a apoiar L1 de origem.
+    let p3 = Uuid::new_v4();
+    edit(
+        &mut s.p,
+        ModelEdit::EditFraming {
+            command: FramingEdit::PutMember {
+                id: p3,
+                input: Box::new(member(
+                    "P3",
+                    MemberKind::Column,
+                    at([4., 4., 0.]),
+                    at([4., 4., 3.]),
+                    s.material,
+                    s.section,
+                    [None, None],
+                )),
+            },
+        },
+    );
+    let mut slab = slab_of(&s.p, s.slab);
+    slab.supports.push(SurfaceSupport {
+        object_id: p3,
+        point: LocalPoint::new(4., 4.),
+    });
+    edit(
+        &mut s.p,
+        ModelEdit::EditSurfaces {
+            command: SurfaceEdit::Update {
+                object_id: s.slab,
+                surface: slab,
+            },
+        },
+    );
+    let snapshot = s.p.clone();
+    let source = s.slab;
+    let error = refresh(&mut s, vec![source]).unwrap_err().to_string();
+    assert!(error.contains(&copy_slab.to_string()), "{error}");
+    assert!(error.contains(&p3.to_string()), "{error}");
     assert_eq!(s.p, snapshot);
 }

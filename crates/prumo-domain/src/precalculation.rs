@@ -299,6 +299,9 @@ pub struct Instance {
     pub overridden: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub translation_m: Option<Point3>,
+    /// Cópia de pavimento: níveis e lote de origem, usados na atualização vinculada.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storey: Option<crate::storey_copy::StoreyLink>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -459,6 +462,9 @@ pub enum PrecalculationEdit {
         source_level_id: Uuid,
         target_level_id: Uuid,
         object_ids: Vec<Uuid>,
+        /// Mantém as cópias ligadas aos geradores de origem para atualização explícita.
+        #[serde(default)]
+        linked: bool,
     },
     /// Gera um modelo de partida com dimensões informadas e pendências declaradas.
     ApplyStarterTemplate {
@@ -1697,6 +1703,7 @@ pub fn apply(
                     linked,
                     overridden: false,
                     translation_m: Some(Point3::try_from(delta)?),
+                    storey: None,
                 });
             }
         }
@@ -1837,13 +1844,17 @@ pub fn apply(
             source_level_id,
             target_level_id,
             object_ids,
+            linked,
         } => {
             crate::storey_copy::copy_storey(
                 project,
                 &mut state,
-                source_level_id,
-                target_level_id,
-                &object_ids,
+                crate::storey_copy::StoreyCopyInput {
+                    source_level_id,
+                    target_level_id,
+                    object_ids: &object_ids,
+                    linked,
+                },
                 actor,
                 revision,
             )?;
@@ -1906,8 +1917,13 @@ pub fn apply(
             if let Some(missing) = selected.iter().find(|id| !originals.contains_key(id)) {
                 return Err(DomainError::UnknownReference(*missing));
             }
+            // Cópias de pavimento recriam o gerador paramétrico no nível de destino.
+            crate::storey_copy::refresh_storey_copies(project, &state, &selected, actor, revision)?;
             for instance in state.instances.iter().filter(|item| {
-                item.linked && !item.overridden && selected.contains(&item.source_id)
+                item.linked
+                    && !item.overridden
+                    && item.storey.is_none()
+                    && selected.contains(&item.source_id)
             }) {
                 let source = &originals[&instance.source_id];
                 let target = project
@@ -2027,6 +2043,33 @@ pub fn review(project: &Project) -> Result<Review, DomainError> {
                 suggested_action: "Complete o dado no modelo e registre a decisão com justificativa no painel de revisão.".into(),
             });
         }
+    }
+    match crate::storey_copy::linked_status(project, &state)? {
+        crate::storey_copy::LinkedStatus::Stale(pairs) => {
+            for (source, copy) in pairs {
+                findings.push(Finding {
+                    stage: "geometria".into(),
+                    code: "linked_copy_outdated".into(),
+                    severity: Severity::Warning,
+                    entity_id: Some(copy),
+                    explanation: format!(
+                        "A cópia vinculada não acompanha a versão atual da origem {source}."
+                    ),
+                    consequence: "Geometria, seção ou material da cópia diferem da origem até a atualização explícita.".into(),
+                    suggested_action: "Confira a prévia e atualize as cópias vinculadas, ou edite a cópia para registrá-la como exceção.".into(),
+                });
+            }
+        }
+        crate::storey_copy::LinkedStatus::Blocked(reason) => findings.push(Finding {
+            stage: "geometria".into(),
+            code: "linked_copy_refresh_blocked".into(),
+            severity: Severity::Warning,
+            entity_id: None,
+            explanation: format!("A atualização das cópias vinculadas seria recusada: {reason}"),
+            consequence: "As cópias vinculadas permanecem na versão anterior da origem.".into(),
+            suggested_action: "Corrija a origem ou edite a cópia para registrá-la como exceção."
+                .into(),
+        }),
     }
     for obj in &project.objects {
         if obj.discipline == Discipline::Structure

@@ -868,6 +868,38 @@ pub fn apply(
     *project = candidate;
     Ok(())
 }
+/// Reaplica entradas de peças paramétricas existentes num único passo atômico.
+/// Usado pela atualização de cópias vinculadas: as identidades derivadas de nós
+/// e trechos são preservadas, e uma mudança de discretização ou de conexão é
+/// recusada por `put_member`. Nós sem proprietário (nós de treliça) recebem a
+/// posição indicada antes da regeneração das barras.
+pub(crate) fn refresh_members(
+    project: &mut Project,
+    node_positions: &[(Uuid, Point3)],
+    items: Vec<(Uuid, FramingInput)>,
+    actor: &str,
+    revision: u64,
+) -> Result<(), DomainError> {
+    validate_name(actor)?;
+    let mut candidate = project.clone();
+    for (node_id, position) in node_positions {
+        candidate
+            .model
+            .analytical_nodes
+            .iter_mut()
+            .find(|n| n.id == *node_id)
+            .ok_or(DomainError::UnknownReference(*node_id))?
+            .position_m = *position;
+    }
+    for (id, input) in items {
+        put_member(&mut candidate, id, input, actor, revision, None)
+            .map_err(|e| invalid(format!("Cópia {id}: {e}")))?;
+    }
+    regenerate_layout_dependents(&mut candidate)?;
+    validate_project(&candidate)?;
+    *project = candidate;
+    Ok(())
+}
 fn put_member(
     project: &mut Project,
     id: Uuid,

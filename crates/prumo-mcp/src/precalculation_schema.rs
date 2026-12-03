@@ -181,7 +181,7 @@ pub(super) fn edit_schema() -> Value {
         edit("apply_starter_template",json!({"id":id,"input":starter}),&["id","input"]),
         edit("decide_starter_pending",json!({"starter_id":id,"code":name,"justification":name}),
             &["starter_id","code","justification"]),
-        edit("copy_level",json!({"source_level_id":id,"target_level_id":id,"object_ids":ids}),
+        edit("copy_level",json!({"source_level_id":id,"target_level_id":id,"object_ids":ids,"linked":{"type":"boolean","description":"Mantém as cópias ligadas aos geradores de origem; refresh_linked_copies as atualiza e preserva as cópias editadas localmente."}}),
             &["source_level_id","target_level_id","object_ids"]),
         edit("set_framing_section_batch",json!({"object_ids":ids,"section_id":id}),&["object_ids","section_id"]),
         edit("set_level_batch",json!({"object_ids":ids,"level_id":id,"offset":{"type":"string","minLength":1,"maxLength":256}}),&["object_ids","level_id","offset"]),
