@@ -859,3 +859,55 @@ async fn copy_level_over_mcp_creates_traced_copies_and_reopens() {
         serde_json::to_value(&copied).unwrap()
     );
 }
+
+#[tokio::test]
+async fn import_ifc_over_mcp_reads_the_file_without_creating_pieces() {
+    let source =
+        include_str!("../../../../crates/prumo-domain/tests/fixtures/pru018-gerador-b-ifc4-m.ifc");
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("ifc-direto.prumo");
+    let host = ProjectService::open(&path, AccessMode::ReadWrite, "host").unwrap();
+    let project = host.create("IFC direto", LengthUnit::Metre).unwrap();
+    let mut client = wire(&path, &["--allow-write"]);
+    let id = Uuid::new_v4();
+    let result = wire_call(
+        &mut client,
+        "prumo.model.edit",
+        json!({"expected_revision":project.revision,"edit":{"edit":"edit_precalculation",
+            "command":{"operation":"import_ifc","id":id,"label":"Arquitetura B","source_text":source}}}),
+    )
+    .await;
+    assert_eq!(result["project"]["objects"], json!([]));
+    drop(client);
+
+    let mut reader = wire(&path, &[]);
+    let observed = wire_call(&mut reader, "prumo.precalculation.read", json!({})).await;
+    let reading = &observed["state"]["ifc_readings"][id.to_string()];
+    assert_eq!(reading["schema"], "ifc4");
+    assert_eq!(reading["georeference"]["crs_name"], "EPSG:31982");
+    assert_eq!(
+        observed["state"]["ifc"][0]["sha256"],
+        hash_bytes(source.as_bytes())
+    );
+    assert_eq!(
+        observed["state"]["ifc"][0]["candidates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    // Um arquivo malformado é recusado sem alterar o projeto.
+    drop(reader);
+    let mut client = wire(&path, &["--allow-write"]);
+    let before = std::fs::read(&path).unwrap();
+    let response = client
+        .request(
+            "tools/call",
+            json!({"name":"prumo.model.edit","arguments":{"expected_revision":project.revision + 1,
+                "edit":{"edit":"edit_precalculation","command":{"operation":"import_ifc",
+                "id":Uuid::new_v4(),"label":"Truncado","source_text":&source[..source.len() / 2]}}}}),
+        )
+        .await;
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}

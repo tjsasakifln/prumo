@@ -17,6 +17,7 @@ pub mod dxf_reference;
 pub mod framing;
 pub mod geometry;
 pub mod identity;
+pub mod ifc_reader;
 pub mod layout;
 pub mod model;
 mod numeric;

@@ -16,6 +16,9 @@ use crate::UiAction;
 #[path = "precalculation_starter.rs"]
 mod starter;
 
+#[path = "precalculation_ifc.rs"]
+mod ifc_import;
+
 pub struct PrecalculationPanel {
     basis: Option<(Uuid, u64)>,
     node: Option<Uuid>,
@@ -55,6 +58,7 @@ pub struct PrecalculationPanel {
     ifc_confirm: bool,
     ifc_reviewed_basis: Option<(Uuid, u64)>,
     starter: starter::StarterForm,
+    ifc_import: ifc_import::IfcImportForm,
     tab: u8,
 }
 
@@ -99,6 +103,7 @@ impl Default for PrecalculationPanel {
             ifc_confirm: false,
             ifc_reviewed_basis: None,
             starter: starter::StarterForm::default(),
+            ifc_import: ifc_import::IfcImportForm::default(),
             tab: 0,
         }
     }
@@ -709,6 +714,9 @@ impl PrecalculationPanel {
             }
             ui.checkbox(&mut self.ifc_confirm, "Conferi eixo, material, seção, orientação e vínculos ainda não definidos da candidata IFC");
         }
+        if let Some(command) = self.ifc_import.show(ui, project) {
+            Self::preview_edit(actions, project, command);
+        }
         let ifc_reviews = precalculation::ifc_reference_reviews(project, &saved);
         for (source, review) in saved.ifc.iter().zip(ifc_reviews) {
             ui.collapsing(
@@ -720,6 +728,9 @@ impl PrecalculationPanel {
                 ),
                 |ui| {
                     ui.label(format!("SHA da origem: {}", source.sha256));
+                    if let Some(reading) = saved.ifc_readings.get(&source.id) {
+                        ifc_import::show_reading(ui, reading);
+                    }
                     ui.label("Geometria proposta, sem validação de conexão analítica.");
                     ui.label(format!("Entidades não interpretadas: {}", source.unknown_entity_count));
                     if let Some(comparison) = &review.comparison {

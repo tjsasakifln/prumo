@@ -147,6 +147,8 @@ pub(super) fn edit_schema() -> Value {
         edit("import_dxf",json!({"id":id,"label":name,"source_text":{"type":"string","minLength":1,"maxLength":65536,"description":"Texto DXF UTF-8 ou ASCII. Todo o pedido JSON, inclusive escapes e envelope, deve caber nos 64 KiB do transporte local."}, "expected_sha256":optional_sha,"calibration":sample,"origin_m":vector}),
             &["id","label","source_text","calibration","origin_m"]),
         edit("put_ifc",json!({"reference":ifc,"expected_sha256":optional_sha}),&["reference"]),
+        edit("import_ifc",json!({"id":id,"label":name,"source_text":{"type":"string","minLength":1,"maxLength":65536,"description":"Conteúdo STEP do arquivo IFC2X3, IFC4 ou IFC4X3. Todo o pedido JSON deve caber nos 64 KiB do transporte local; arquivos maiores são importados pela interface."},"expected_sha256":optional_sha}),
+            &["id","label","source_text"]),
         edit("promote_drawing",json!({"reference_id":id,"trace_id":id,"name":name,
             "material_id":optional_id,"confirm_dimensions":{"type":"boolean"}}),
             &["reference_id","trace_id","name","confirm_dimensions"]),

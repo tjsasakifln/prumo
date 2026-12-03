@@ -317,6 +317,9 @@ pub struct PrecalculationState {
     pub instances: Vec<Instance>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub starters: Vec<crate::starter::StarterRecord>,
+    /// Leitura direta do arquivo IFC atual de cada referência.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ifc_readings: BTreeMap<Uuid, crate::ifc_reader::IfcReading>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -355,6 +358,14 @@ pub enum PrecalculationEdit {
     },
     PutIfc {
         reference: IfcReference,
+        expected_sha256: Option<String>,
+    },
+    /// Lê o arquivo IFC completo e registra candidatos, pavimentos, materiais,
+    /// georreferência e elementos não interpretados. Não cria peças.
+    ImportIfc {
+        id: Uuid,
+        label: String,
+        source_text: String,
         expected_sha256: Option<String>,
     },
     PromoteDrawing {
@@ -536,6 +547,13 @@ pub fn validate_project(project: &Project) -> Result<(), DomainError> {
     let s = state(project)?;
     if s.starters.len() > MAX_SOURCES {
         return Err(invalid("Modelos de partida acima do limite do projeto."));
+    }
+    for id in s.ifc_readings.keys() {
+        if !s.ifc.iter().any(|reference| reference.id == *id) {
+            return Err(invalid(format!(
+                "Leitura IFC {id} sem referência correspondente."
+            )));
+        }
     }
     let mut starter_ids = BTreeSet::new();
     for starter in &s.starters {
@@ -1293,7 +1311,28 @@ pub fn apply(
             reference,
             expected_sha256,
         } => {
+            state.ifc_readings.remove(&reference.id);
             put_ifc_reference(&mut state, reference, expected_sha256.as_deref())?;
+        }
+        PrecalculationEdit::ImportIfc {
+            id,
+            label,
+            source_text,
+            expected_sha256,
+        } => {
+            validate_name(&label)?;
+            let reading = crate::ifc_reader::read_ifc(&source_text)
+                .map_err(|e| invalid(format!("Arquivo IFC recusado: {e}")))?;
+            let reference = IfcReference {
+                id,
+                label,
+                sha256: crate::canonical::hash_bytes(source_text.as_bytes()),
+                schema: reading.schema,
+                candidates: reading.candidates.clone(),
+                unknown_entity_count: reading.uninterpreted.len(),
+            };
+            put_ifc_reference(&mut state, reference, expected_sha256.as_deref())?;
+            state.ifc_readings.insert(id, reading);
         }
         PrecalculationEdit::PromoteDrawing {
             reference_id,
