@@ -1,4 +1,4 @@
-//! PRU-017: importação de PDF vetorial, PDF raster e imagem PNG como
+//! PRU-017: importação de PDF vetorial, PDF raster e imagem PNG ou JPEG como
 //! referência calibrada, e promoção de contornos fechados a lajes editáveis.
 use crate::precalculation::{
     Calibration, DrawingReference, PrecalculationState, ReferenceFormat, ReferenceTrace,
@@ -25,6 +25,9 @@ pub struct TraceProposal {
     /// Diferença geométrica possível entre a proposta e o traço, na unidade do desenho.
     #[serde(deserialize_with = "crate::numeric::scalar")]
     pub difference: f64,
+    /// Forma reconhecida: faixa ortogonal, segmento inclinado ou corda de arco.
+    #[serde(default)]
+    pub shape: raster_reference::ProposalShape,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -36,6 +39,9 @@ pub struct DrawingFileRecord {
     pub drawing_unit: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_size: Option<[f64; 2]>,
+    /// PDF: página lida, total de páginas e giro de exibição aplicado.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_page: Option<PdfPageRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raster_size_px: Option<[u32; 2]>,
     pub layers: Vec<String>,
@@ -46,6 +52,14 @@ pub struct DrawingFileRecord {
     pub vectorized: Option<VectorizeOptions>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub proposals: BTreeMap<Uuid, TraceProposal>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PdfPageRecord {
+    pub page: u32,
+    pub page_count: u32,
+    pub rotation_degrees: u16,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -118,6 +132,8 @@ pub struct DrawingFileInput {
     pub control_points: Vec<ControlPoint>,
     pub residual_limit_m: Option<f64>,
     pub vectorize: Option<VectorizeOptions>,
+    /// Página do PDF, a partir de 1; ausente lê a primeira.
+    pub page: Option<u32>,
 }
 
 /// Mapeia pixels (Y para baixo) para a unidade do desenho (Y para cima).
@@ -134,6 +150,7 @@ pub(crate) fn import_drawing_file(
     let mut omissions = BTreeMap::new();
     let mut traces = Vec::new();
     let mut page_size = None;
+    let mut pdf_page = None;
     let mut raster: Option<(Raster, PixelMap)> = None;
     let drawing_unit;
     match input.format {
@@ -141,8 +158,13 @@ pub(crate) fn import_drawing_file(
             return Err(invalid("Use a importação DXF própria para arquivos DXF."));
         }
         ReferenceFormat::PdfVector | ReferenceFormat::PdfRaster => {
-            let reading = crate::pdf_reference::read_pdf(&bytes)
+            let reading = crate::pdf_reference::read_pdf_page(&bytes, input.page.unwrap_or(1))
                 .map_err(|e| invalid(format!("PDF recusado: {e}")))?;
+            pdf_page = Some(PdfPageRecord {
+                page: reading.page,
+                page_count: reading.page_count,
+                rotation_degrees: reading.rotation_degrees,
+            });
             let detected = match reading.kind {
                 crate::pdf_reference::PdfKind::Vector => ReferenceFormat::PdfVector,
                 crate::pdf_reference::PdfKind::Raster => ReferenceFormat::PdfRaster,
@@ -203,11 +225,11 @@ pub(crate) fn import_drawing_file(
             }
         }
         ReferenceFormat::Image => {
-            if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-                return Err(invalid("Somente imagens PNG são aceitas neste perfil."));
+            if input.page.is_some() {
+                return Err(invalid("A escolha de página vale somente para PDF."));
             }
             drawing_unit = "px";
-            let decoded = raster_reference::decode_png(&bytes)?;
+            let decoded = raster_reference::decode_image(&bytes)?;
             let h = f64::from(decoded.height);
             raster = Some((decoded, Box::new(move |p: [f64; 2]| [p[0], h - p[1]])));
         }
@@ -217,17 +239,47 @@ pub(crate) fn import_drawing_file(
     if let Some((raster, map)) = &raster {
         raster_size_px = Some([raster.width, raster.height]);
         if let Some(options) = &input.vectorize {
-            for (index, proposal) in raster_reference::vectorize(raster, options)?
-                .into_iter()
-                .enumerate()
-            {
+            let vectorization = raster_reference::vectorize(raster, options)?;
+            if vectorization.unrecognized > 0 {
+                *omissions
+                    .entry("componente_nao_vetorizado".into())
+                    .or_default() += vectorization.unrecognized;
+            }
+            // Diferença convertida para a unidade do desenho pela maior escala local do mapa.
+            let unit = {
+                let o = map([0.0, 0.0]);
+                let x = map([1.0, 0.0]);
+                let y = map([0.0, 1.0]);
+                (x[0] - o[0])
+                    .hypot(x[1] - o[1])
+                    .max((y[0] - o[0]).hypot(y[1] - o[1]))
+            };
+            for (index, proposal) in vectorization.proposals.into_iter().enumerate() {
                 let a = map(proposal.a_px);
                 let b = map(proposal.b_px);
-                // Diferença convertida para a unidade do desenho pela escala local do mapa.
-                let unit = {
-                    let o = map([0.0, 0.0]);
-                    let x = map([1.0, 0.0]);
-                    (x[0] - o[0]).hypot(x[1] - o[1])
+                let shape = match proposal.shape {
+                    raster_reference::ProposalShape::Inclined { .. } => {
+                        raster_reference::ProposalShape::Inclined {
+                            angle_degrees: (b[1] - a[1])
+                                .atan2(b[0] - a[0])
+                                .to_degrees()
+                                .rem_euclid(180.0),
+                        }
+                    }
+                    raster_reference::ProposalShape::ArcChord {
+                        arc,
+                        chord,
+                        chords,
+                        radius,
+                        sweep_degrees,
+                    } => raster_reference::ProposalShape::ArcChord {
+                        arc,
+                        chord,
+                        chords,
+                        radius: radius * unit,
+                        sweep_degrees,
+                    },
+                    other => other,
                 };
                 let id = trace_id(&sha256, 100_000 + index);
                 traces.push(ReferenceTrace {
@@ -242,6 +294,7 @@ pub(crate) fn import_drawing_file(
                     TraceProposal {
                         confidence: proposal.confidence,
                         difference: proposal.half_width_px * unit,
+                        shape,
                     },
                 );
             }
@@ -253,7 +306,7 @@ pub(crate) fn import_drawing_file(
         }
     } else if input.vectorize.is_some() {
         return Err(invalid(
-            "A vetorização assistida exige imagem decodificável (PNG ou imagem PDF sem compressão JPEG).",
+            "A vetorização assistida exige imagem decodificável (PNG, JPEG ou imagem PDF em tons de cinza ou RGB).",
         ));
     }
     let fit = if input.control_points.is_empty() {
@@ -282,6 +335,7 @@ pub(crate) fn import_drawing_file(
             byte_length: bytes.len(),
             drawing_unit: drawing_unit.into(),
             page_size,
+            pdf_page,
             raster_size_px,
             layers,
             omissions,

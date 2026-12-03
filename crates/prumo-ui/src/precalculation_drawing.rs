@@ -68,6 +68,7 @@ pub struct DrawingFileForm {
     vectorize: bool,
     threshold: u8,
     min_length_px: u32,
+    page: u32,
     message: Option<String>,
     contour: BTreeSet<Uuid>,
     contour_thickness_m: f64,
@@ -88,6 +89,7 @@ impl Default for DrawingFileForm {
             vectorize: false,
             threshold: 128,
             min_length_px: 20,
+            page: 1,
             message: None,
             contour: BTreeSet::new(),
             contour_thickness_m: 0.0,
@@ -99,13 +101,13 @@ impl Default for DrawingFileForm {
 impl DrawingFileForm {
     pub fn show(&mut self, ui: &mut egui::Ui) -> Option<PrecalculationEdit> {
         let mut command = None;
-        ui.collapsing("Importar PDF ou imagem PNG", |ui| {
+        ui.collapsing("Importar PDF ou imagem PNG/JPEG", |ui| {
             ui.label("O PDF não declara escala: a referência só ganha medidas pelas duas cotas conferidas. Imagens exigem pontos de controle antes de gerar peças.");
             ui.horizontal(|ui| {
                 for (format, label) in [
                     (ReferenceFormat::PdfVector, "PDF vetorial"),
                     (ReferenceFormat::PdfRaster, "PDF raster"),
-                    (ReferenceFormat::Image, "Imagem PNG"),
+                    (ReferenceFormat::Image, "Imagem PNG ou JPEG"),
                 ] {
                     ui.selectable_value(&mut self.format, format, label);
                 }
@@ -128,6 +130,11 @@ impl DrawingFileForm {
                         Err(error) => Some(format!("Não foi possível ler o arquivo: {error}")),
                     };
                 }
+            }
+            if self.format != ReferenceFormat::Image {
+                let label = ui.label("Página do PDF");
+                ui.add(egui::DragValue::new(&mut self.page).range(1..=10_000))
+                    .labelled_by(label.id);
             }
             ui.label("Cotas de calibração: medida no desenho e valor real (m), duas vezes");
             ui.horizontal(|ui| {
@@ -187,6 +194,7 @@ impl DrawingFileForm {
                         threshold: self.threshold,
                         min_length_px: self.min_length_px,
                     }),
+                    page: (self.format != ReferenceFormat::Image).then_some(self.page),
                 });
             }
             if let Some(message) = &self.message {
@@ -214,6 +222,12 @@ impl DrawingFileForm {
         ));
         if let Some([w, h]) = record.page_size {
             ui.label(format!("Página de {w} x {h} pt"));
+        }
+        if let Some(page) = &record.pdf_page {
+            ui.label(format!(
+                "Página {} de {} | giro de exibição aplicado: {}°",
+                page.page, page.page_count, page.rotation_degrees
+            ));
         }
         if let Some([w, h]) = record.raster_size_px {
             ui.label(format!("Imagem de {w} x {h} px"));

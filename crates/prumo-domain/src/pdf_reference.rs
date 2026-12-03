@@ -1,4 +1,4 @@
-//! PRU-017: leitura de referências PDF (primeira página).
+//! PRU-017: leitura de referências PDF (uma página escolhida).
 //!
 //! O leitor extrai segmentos de caminhos traçados no espaço do usuário da
 //! página, em pontos tipográficos multiplicados por /UserUnit. Uma página PDF
@@ -6,6 +6,10 @@
 //! cotas. Curvas, preenchimentos sem traço, texto e imagens não viram traços;
 //! a contagem de omissões acompanha a leitura. Uma página feita só de imagens é
 //! classificada como raster e pode ter a imagem extraída para calibração.
+//! Imagens sem compressão, Flate ou JPEG (DCTDecode) em cinza ou RGB são
+//! decodificadas. Uma página com /Rotate é lida na orientação de exibição:
+//! as coordenadas giram com a página, sem alterar a escala. PDFs
+//! criptografados continuam recusados; o leitor não guarda nem pede senhas.
 use flate2::read::ZlibDecoder;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,6 +22,9 @@ const MAX_SEGMENTS: usize = 20_000;
 const MAX_STATE_DEPTH: usize = 64;
 const MAX_OBJECT_DEPTH: usize = 32;
 const MAX_PAGE_TREE_DEPTH: usize = 32;
+const MAX_PAGE_NODES: usize = 100_000;
+/// Maior número de página aceito na escolha.
+pub const MAX_PDF_PAGE: u32 = 10_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PdfError {
@@ -288,6 +295,8 @@ impl<'a> Lexer<'a> {
 
 /// Dicionário da página e dos nós ancestrais, do topo para baixo.
 type PageWithAncestors = (BTreeMap<String, Obj>, Vec<BTreeMap<String, Obj>>);
+/// Nó da árvore de páginas ainda por visitar, com seus ancestrais.
+type PendingPageNode<'a> = (&'a BTreeMap<String, Obj>, Vec<BTreeMap<String, Obj>>);
 
 struct Document {
     objects: BTreeMap<u32, Obj>,
@@ -482,7 +491,8 @@ impl Document {
         dict.get(key).map_or(&Obj::Null, |o| self.resolve(o))
     }
 
-    fn first_page(&self) -> Result<PageWithAncestors, PdfError> {
+    /// Página `number` (a partir de 1) em ordem de documento e o total de páginas.
+    fn page(&self, number: u32) -> Result<(PageWithAncestors, u32), PdfError> {
         let catalog = self
             .objects
             .values()
@@ -491,28 +501,50 @@ impl Document {
                 _ => None,
             })
             .ok_or_else(|| invalid("catálogo ausente"))?;
-        let mut node = self
+        let root = self
             .get(catalog, "Pages")
             .dict()
             .ok_or_else(|| invalid("árvore de páginas ausente"))?;
-        let mut ancestors = Vec::new();
-        for _ in 0..MAX_PAGE_TREE_DEPTH {
-            match node.get("Type").and_then(Obj::name) {
-                Some("Page") => return Ok((node.clone(), ancestors)),
-                _ => {
-                    ancestors.push(node.clone());
-                    let kids = match self.get(node, "Kids") {
-                        Obj::Array(kids) if !kids.is_empty() => kids,
-                        _ => return Err(invalid("nó de páginas sem filhos")),
-                    };
-                    node = self
-                        .resolve(&kids[0])
-                        .dict()
-                        .ok_or_else(|| invalid("página inválida"))?;
+        let mut found = None;
+        let mut count = 0u32;
+        let mut visited = 0usize;
+        // Pilha de (nó, ancestrais); filhos empilhados ao contrário preservam a ordem.
+        let mut stack: Vec<PendingPageNode<'_>> = vec![(root, Vec::new())];
+        while let Some((node, ancestors)) = stack.pop() {
+            visited += 1;
+            if visited > MAX_PAGE_NODES {
+                return Err(PdfError::ResourceLimit("100 000 nós na árvore de páginas"));
+            }
+            if node.get("Type").and_then(Obj::name) == Some("Page") {
+                count += 1;
+                if count == number {
+                    found = Some((node.clone(), ancestors));
                 }
+                continue;
+            }
+            if ancestors.len() >= MAX_PAGE_TREE_DEPTH {
+                return Err(PdfError::ResourceLimit("32 níveis na árvore de páginas"));
+            }
+            let kids = match self.get(node, "Kids") {
+                Obj::Array(kids) if !kids.is_empty() => kids,
+                _ => return Err(invalid("nó de páginas sem filhos")),
+            };
+            let mut chain = ancestors.clone();
+            chain.push(node.clone());
+            for kid in kids.iter().rev() {
+                let kid = self
+                    .resolve(kid)
+                    .dict()
+                    .ok_or_else(|| invalid("página inválida"))?;
+                stack.push((kid, chain.clone()));
             }
         }
-        Err(PdfError::ResourceLimit("32 níveis na árvore de páginas"))
+        match found {
+            Some(page) => Ok((page, count)),
+            None => Err(invalid(format!(
+                "a página {number} não existe; o documento tem {count}"
+            ))),
+        }
     }
 }
 
@@ -584,6 +616,11 @@ pub struct PdfImage {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PdfReading {
     pub kind: PdfKind,
+    /// Página lida (a partir de 1) e total de páginas do documento.
+    pub page: u32,
+    pub page_count: u32,
+    /// Giro de exibição aplicado às coordenadas (0, 90, 180 ou 270 graus).
+    pub rotation_degrees: u16,
     pub page_width_pt: f64,
     pub page_height_pt: f64,
     pub user_unit: f64,
@@ -630,6 +667,31 @@ fn image_luma(dict: &BTreeMap<String, Obj>, data: &[u8], doc: &Document) -> Opti
         "DeviceRGB" => 3,
         _ => return None,
     };
+    let filters: Vec<&str> = match dict.get("Filter") {
+        Some(Obj::Name(n)) => vec![n.as_str()],
+        Some(Obj::Array(items)) => items.iter().filter_map(Obj::name).collect(),
+        _ => vec![],
+    };
+    if filters.last() == Some(&"DCTDecode") {
+        // Filtros anteriores ao JPEG (Flate) são aplicados antes da decodificação.
+        let mut before = dict.clone();
+        match &filters[..filters.len() - 1] {
+            [] => {
+                before.remove("Filter");
+            }
+            [single] => {
+                before.insert("Filter".into(), Obj::Name((*single).to_owned()));
+            }
+            _ => return None,
+        }
+        before.remove("DecodeParms");
+        let jpeg = decode(&before, data).ok()?;
+        let raster = crate::raster_reference::decode_jpeg(&jpeg).ok()?;
+        if raster.width as usize != width || raster.height as usize != height {
+            return None;
+        }
+        return Some(raster.luma);
+    }
     let raw = decode(dict, data).ok()?;
     if raw.len() != width.checked_mul(height)?.checked_mul(channels)? {
         return None;
@@ -648,8 +710,18 @@ fn image_luma(dict: &BTreeMap<String, Obj>, data: &[u8], doc: &Document) -> Opti
 
 /// Lê a primeira página: segmentos traçados (vetorial) ou imagens (raster).
 pub fn read_pdf(bytes: &[u8]) -> Result<PdfReading, PdfError> {
+    read_pdf_page(bytes, 1)
+}
+
+/// Lê a página indicada (a partir de 1), na orientação de exibição.
+pub fn read_pdf_page(bytes: &[u8], number: u32) -> Result<PdfReading, PdfError> {
+    if !(1..=MAX_PDF_PAGE).contains(&number) {
+        return Err(invalid(format!(
+            "página {number} fora do intervalo de 1 a {MAX_PDF_PAGE}"
+        )));
+    }
     let doc = Document::parse(bytes)?;
-    let (page, ancestors) = doc.first_page()?;
+    let ((page, ancestors), page_count) = doc.page(number)?;
     let inherited = |key: &str| -> &Obj {
         if page.contains_key(key) {
             return doc.get(&page, key);
@@ -670,14 +742,21 @@ pub fn read_pdf(bytes: &[u8]) -> Result<PdfReading, PdfError> {
     if media.len() != 4 {
         return Err(invalid("MediaBox ausente"));
     }
-    if inherited("Rotate")
-        .number()
-        .unwrap_or(0.0)
-        .rem_euclid(360.0)
-        != 0.0
-    {
-        return Err(PdfError::Unsupported("página girada por /Rotate".into()));
+    let rotate = inherited("Rotate").number().unwrap_or(0.0);
+    if !(rotate.is_finite() && rotate.fract() == 0.0 && rotate.rem_euclid(90.0) == 0.0) {
+        return Err(invalid("/Rotate deve ser múltiplo de 90"));
     }
+    let rotation_degrees = rotate.rem_euclid(360.0) as u16;
+    let (x0, y0) = (media[0].min(media[2]), media[1].min(media[3]));
+    let (box_w, box_h) = ((media[2] - media[0]).abs(), (media[3] - media[1]).abs());
+    // Matriz da página para a exibição: gira no sentido horário e mantém a caixa no
+    // primeiro quadrante. Sem giro, as coordenadas da página ficam inalteradas.
+    let display: Matrix = match rotation_degrees {
+        0 => IDENTITY,
+        90 => [0., -1., 1., 0., -y0, box_w + x0],
+        180 => [-1., 0., 0., -1., box_w + x0, box_h + y0],
+        _ => [0., 1., -1., 0., box_h + y0, -x0],
+    };
     let user_unit = page
         .get("UserUnit")
         .and_then(|u| doc.resolve(u).number())
@@ -717,7 +796,7 @@ pub fn read_pdf(bytes: &[u8]) -> Result<PdfReading, PdfError> {
     let mut segments = Vec::new();
     let mut images = Vec::new();
     let mut layers = BTreeSet::new();
-    let mut ctm = IDENTITY;
+    let mut ctm = display;
     let mut stack: Vec<Matrix> = Vec::new();
     let mut marked: Vec<Option<String>> = Vec::new();
     let mut path: Vec<([f64; 2], [f64; 2])> = Vec::new();
@@ -926,14 +1005,22 @@ pub fn read_pdf(bytes: &[u8]) -> Result<PdfReading, PdfError> {
     } else if !segments.is_empty() {
         PdfKind::Vector
     } else {
-        return Err(invalid(
-            "a primeira página não contém traços nem imagens interpretáveis",
-        ));
+        return Err(invalid(format!(
+            "a página {number} não contém traços nem imagens interpretáveis"
+        )));
+    };
+    let (shown_w, shown_h) = if rotation_degrees.is_multiple_of(180) {
+        (box_w, box_h)
+    } else {
+        (box_h, box_w)
     };
     Ok(PdfReading {
         kind,
-        page_width_pt: (media[2] - media[0]).abs() * user_unit,
-        page_height_pt: (media[3] - media[1]).abs() * user_unit,
+        page: number,
+        page_count,
+        rotation_degrees,
+        page_width_pt: shown_w * user_unit,
+        page_height_pt: shown_h * user_unit,
         user_unit,
         segments,
         images,

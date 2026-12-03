@@ -4,7 +4,7 @@ This file preserves license texts and attributions for the normal/build dependen
 
 The Prumo product license is not defined by these third-party licenses. No dependency has been patched in this release. The original texts below govern the respective components; SPDX metadata alone is not a replacement for their conditions.
 
-Cargo.lock SHA-256: `a8ab99737f5801fbdb22658316796eb47e235fb6df9d26c222b8050375f430fa`
+Cargo.lock SHA-256: `3516c34f4cd7b6391f37246890b78de8151eefdce25feb1d4031fe9e6db9dcf6`
 
 ## Component inventory
 
@@ -339,6 +339,8 @@ Cargo.lock SHA-256: `a8ab99737f5801fbdb22658316796eb47e235fb6df9d26c222b8050375f
 | [zip 9.5.1](https://crates.io/crates/zip/9.5.1) | MIT | [58545fed1565](#license-58545fed1565) |
 | [zlib-rs 0.6.8](https://crates.io/crates/zlib-rs/0.6.8) | Zlib | [ae078f5c300d](#license-ae078f5c300d) |
 | [zmij 1.0.23](https://crates.io/crates/zmij/1.0.23) | MIT | [23f18e03dc49](#license-23f18e03dc49) |
+| [zune-core 0.5.3](https://crates.io/crates/zune-core/0.5.3) | MIT OR Apache-2.0 OR Zlib | [50e6751797c5](#license-50e6751797c5), [d201d14804d3](#license-d201d14804d3), [d30047bca3b5](#license-d30047bca3b5) |
+| [zune-jpeg 0.5.15](https://crates.io/crates/zune-jpeg/0.5.15) | MIT OR Apache-2.0 OR Zlib | [50e6751797c5](#license-50e6751797c5), [d201d14804d3](#license-d201d14804d3), [d30047bca3b5](#license-d30047bca3b5) |
 | [zvariant 5.15.1](https://crates.io/crates/zvariant/5.15.1) | MIT | [260e4ff3fc49](#license-260e4ff3fc49) |
 | [zvariant_derive 5.15.1](https://crates.io/crates/zvariant_derive/5.15.1) | MIT | [260e4ff3fc49](#license-260e4ff3fc49) |
 | [zvariant_utils 4.2.0](https://crates.io/crates/zvariant_utils/4.2.0) | MIT | [23f18e03dc49](#license-23f18e03dc49) |
@@ -4884,6 +4886,8 @@ Sources:
 - crate:x11rb@0.13.2/LICENSE-APACHE
 - crate:zeroize@1.9.1/LICENSE-APACHE
 - crate:zeroize_derive@1.5.0/LICENSE-APACHE
+- crate:zune-core@0.5.3/LICENSE-APACHE
+- crate:zune-jpeg@0.5.15/LICENSE-APACHE
 
 ````text
 Apache License
@@ -14899,6 +14903,35 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ````
 
+### License d201d14804d3
+
+Sources:
+
+- crate:zune-core@0.5.3/LICENSE-ZLIB
+- crate:zune-jpeg@0.5.15/LICENSE-ZLIB
+
+````text
+zlib License
+
+(C) zune-image developers
+
+This software is provided 'as-is', without any express or implied
+warranty. In no event will the authors be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not
+   claim that you wrote the original software. If you use this software
+   in a product, an acknowledgment in the product documentation would be
+   appreciated but is not required.
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+3. This notice may not be removed or altered from any source distribution.
+````
+
 ### License d2e7ec5355c9
 
 Sources:
@@ -14931,6 +14964,37 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+````
+
+### License d30047bca3b5
+
+Sources:
+
+- crate:zune-core@0.5.3/LICENSE-MIT
+- crate:zune-jpeg@0.5.15/LICENSE-MIT
+
+````text
+MIT License
+
+Copyright (c) zune-image developers
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ````
 
 ### License d35629aec828

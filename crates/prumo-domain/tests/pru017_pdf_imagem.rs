@@ -7,7 +7,7 @@ use prumo_domain::catalogue::{CatalogEntry, CatalogPayload, CatalogSource, Secti
 use prumo_domain::model::{
     MaterialFamily, MaterialInput, ModelEdit, SourceOrigin, apply_model_edit,
 };
-use prumo_domain::pdf_reference::{PdfError, PdfKind, read_pdf};
+use prumo_domain::pdf_reference::{PdfError, PdfKind, read_pdf, read_pdf_page};
 use prumo_domain::precalculation::{
     self, Calibration, DrawingMemberShape, PrecalculationEdit, ReferenceFormat,
 };
@@ -163,10 +163,11 @@ fn pdf_truncado_criptografado_girado_ou_excessivo_e_recusado() {
         read_pdf(&encrypted),
         Err(PdfError::Unsupported(_))
     ));
-    let rotated = String::from_utf8_lossy(&vector_pdf(false))
-        .replace("/Count 1 /MediaBox", "/Count 1 /Rotate 90 /MediaBox")
+    // Giro que não é múltiplo de 90 graus não tem orientação de exibição definida.
+    let skewed = String::from_utf8_lossy(&vector_pdf(false))
+        .replace("/Count 1 /MediaBox", "/Count 1 /Rotate 45 /MediaBox")
         .into_bytes();
-    assert!(matches!(read_pdf(&rotated), Err(PdfError::Unsupported(_))));
+    assert!(matches!(read_pdf(&skewed), Err(PdfError::Invalid(_))));
     // Bomba de descompressão: 80 MiB de zeros comprimidos.
     let bomb = zlib(&vec![b' '; 80 * 1024 * 1024]);
     let bomb_pdf = pdf(&[
@@ -372,6 +373,7 @@ fn import(
             residual_limit_m: (!control_points.is_empty()).then_some(0.01),
             control_points,
             vectorize,
+            page: None,
         },
     )
 }
@@ -543,6 +545,7 @@ fn pdf_raster_e_vetorizado_como_proposta_e_exige_conferencia_antes_da_promocao()
             control_points: points,
             residual_limit_m: Some(0.01),
             vectorize: Some(options),
+            page: None,
         },
     )
     .unwrap();
@@ -680,4 +683,247 @@ fn png_deformado_bloqueia_promocao_e_proposta_mantem_confianca_e_diferenca() {
         )
         .is_err()
     );
+}
+
+/// Exibição de uma página girada no sentido horário, calculada de forma
+/// independente do leitor: (u, v) relativos ao canto inferior esquerdo da caixa.
+fn displayed(rotate: i32, p: [f64; 2], origin: [f64; 2], size: [f64; 2]) -> [f64; 2] {
+    let (u, v) = (p[0] - origin[0], p[1] - origin[1]);
+    let [w, h] = size;
+    match rotate.rem_euclid(360) {
+        0 => p,
+        90 => [v, w - u],
+        180 => [w - u, h - v],
+        270 => [h - v, u],
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn pdf_girado_e_lido_na_orientacao_de_exibicao() {
+    for (rotate, media, origin) in [
+        (90_i32, "[0 0 595 842]", [0.0, 0.0]),
+        (180, "[0 0 595 842]", [0.0, 0.0]),
+        (270, "[0 0 595 842]", [0.0, 0.0]),
+        (-90, "[0 0 595 842]", [0.0, 0.0]),
+        (450, "[0 0 595 842]", [0.0, 0.0]),
+        // Caixa com origem negativa: o conteúdo continua dentro da página.
+        (90, "[-100 -50 495 792]", [-100.0, -50.0]),
+    ] {
+        let bytes = String::from_utf8_lossy(&vector_pdf(false))
+            .replace(
+                "/Count 1 /MediaBox [0 0 595 842]",
+                &format!("/Count 1 /Rotate {rotate} /MediaBox {media}"),
+            )
+            .into_bytes();
+        let r = read_pdf(&bytes).unwrap();
+        let normal = rotate.rem_euclid(360);
+        assert_eq!(i32::from(r.rotation_degrees), normal);
+        let size = [595.0, 842.0];
+        let expected_size = if normal % 180 == 0 {
+            (595.0, 842.0)
+        } else {
+            (842.0, 595.0)
+        };
+        assert_eq!((r.page_width_pt, r.page_height_pt), expected_size);
+        // Linha (10,10)-(210,10) e lado do retângulo (150,200)-(150,225) na página.
+        for (a, b) in [
+            ([10.0, 10.0], [210.0, 10.0]),
+            ([150.0, 200.0], [150.0, 225.0]),
+        ] {
+            assert!(
+                segment(
+                    &r,
+                    displayed(rotate, a, origin, size),
+                    displayed(rotate, b, origin, size)
+                ),
+                "giro {rotate}: {:?}",
+                r.segments
+            );
+        }
+        // O giro não altera distâncias: a calibração por cotas continua válida.
+        let line = r
+            .segments
+            .iter()
+            .find(|s| ((s.b[0] - s.a[0]).hypot(s.b[1] - s.a[1]) - 200.0).abs() < TOL);
+        assert!(line.is_some());
+        // Toda a geometria fica dentro da página exibida.
+        for s in &r.segments {
+            for p in [s.a, s.b] {
+                assert!(p[0] >= -TOL && p[0] <= r.page_width_pt + TOL);
+                assert!(p[1] >= -TOL && p[1] <= r.page_height_pt + TOL);
+            }
+        }
+    }
+}
+
+/// Três páginas: a primeira dentro de um nó intermediário que herda a MediaBox.
+fn three_page_pdf() -> Vec<u8> {
+    pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 5 0 R 7 0 R] /Count 3 >>".to_vec(),
+        b"<< /Type /Pages /Parent 2 0 R /Kids [4 0 R] /Count 1 /MediaBox [0 0 420 297] >>".to_vec(),
+        b"<< /Type /Page /Parent 3 0 R /Contents 9 0 R >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 841 594] /Contents 6 0 R >>".to_vec(),
+        stream("", b"0 0 m 300 0 l S 0 0 m 0 150 l S"),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 8 0 R >>".to_vec(),
+        stream("", b"0 0 m 1 1 l S"),
+        stream("", b"0 0 m 10 0 l S"),
+    ])
+}
+
+#[test]
+fn pdf_de_varias_paginas_le_a_pagina_escolhida() {
+    let bytes = three_page_pdf();
+    let first = read_pdf(&bytes).unwrap();
+    assert_eq!((first.page, first.page_count), (1, 3));
+    assert_eq!((first.page_width_pt, first.page_height_pt), (420.0, 297.0));
+    assert!(segment(&first, [0.0, 0.0], [10.0, 0.0]));
+    let second = read_pdf_page(&bytes, 2).unwrap();
+    assert_eq!((second.page, second.page_count), (2, 3));
+    assert_eq!(
+        (second.page_width_pt, second.page_height_pt),
+        (841.0, 594.0)
+    );
+    assert_eq!(second.segments.len(), 2);
+    assert!(segment(&second, [0.0, 0.0], [300.0, 0.0]));
+    assert!(segment(&second, [0.0, 0.0], [0.0, 150.0]));
+    let third = read_pdf_page(&bytes, 3).unwrap();
+    assert!(segment(&third, [0.0, 0.0], [1.0, 1.0]));
+    for missing in [0, 4, 10_001] {
+        assert!(matches!(
+            read_pdf_page(&bytes, missing),
+            Err(PdfError::Invalid(_))
+        ));
+    }
+
+    // A escolha de página chega ao registro da referência e o tamanho exibido acompanha.
+    let (mut p, _, _) = project();
+    let id = Uuid::new_v4();
+    stage(
+        &mut p,
+        PrecalculationEdit::ImportDrawingFile {
+            id,
+            label: "Prancha 2".into(),
+            format: ReferenceFormat::PdfVector,
+            source_base64: base64(&bytes),
+            expected_sha256: None,
+            calibration: calibration(),
+            origin_m: [0.0, 0.0, 0.0],
+            control_points: vec![],
+            residual_limit_m: None,
+            vectorize: None,
+            page: Some(2),
+        },
+    )
+    .unwrap();
+    let state = precalculation::state(&p).unwrap();
+    let record = &state.drawing_files[&id];
+    let page = record.pdf_page.unwrap();
+    assert_eq!(
+        (page.page, page.page_count, page.rotation_degrees),
+        (2, 3, 0)
+    );
+    assert_eq!(record.page_size, Some([841.0, 594.0]));
+    assert_eq!(state.drawings[0].traces.len(), 2);
+    // Página inexistente e página em imagem são recusadas sem alterar o projeto.
+    let snapshot = p.clone();
+    let mut command = |format, page| {
+        stage(
+            &mut p,
+            PrecalculationEdit::ImportDrawingFile {
+                id: Uuid::new_v4(),
+                label: "Recusada".into(),
+                format,
+                source_base64: base64(&bytes),
+                expected_sha256: None,
+                calibration: calibration(),
+                origin_m: [0.0, 0.0, 0.0],
+                control_points: vec![],
+                residual_limit_m: None,
+                vectorize: None,
+                page,
+            },
+        )
+        .unwrap_err()
+        .to_string()
+    };
+    assert!(command(ReferenceFormat::PdfVector, Some(4)).contains("não existe"));
+    assert!(command(ReferenceFormat::Image, Some(1)).contains("somente para PDF"));
+    assert_eq!(p, snapshot);
+}
+
+fn jpeg(pixels: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let image = image::GrayImage::from_raw(width, height, pixels.to_vec()).unwrap();
+    let mut bytes = Vec::new();
+    image
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+    bytes
+}
+
+#[test]
+fn pdf_raster_com_jpeg_e_imagem_jpeg_sao_vetorizados() {
+    let data = jpeg(&gray_image(), 40, 30);
+    let bytes = pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 595 842] >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /XObject << /Im1 5 0 R >> >> >>".to_vec(),
+        stream("", b"q 400 0 0 300 0 0 cm /Im1 Do Q"),
+        stream(
+            "/Type /XObject /Subtype /Image /Width 40 /Height 30 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode",
+            &data,
+        ),
+    ]);
+    let reading = read_pdf(&bytes).unwrap();
+    assert_eq!(reading.kind, PdfKind::Raster);
+    let luma = reading.images[0].luma.as_ref().expect("JPEG decodificado");
+    assert_eq!(luma.len(), 40 * 30);
+    // Linha escura na linha 10 e fundo claro, apesar da compressão com perdas.
+    assert!(luma[10 * 40 + 12] < 128 && luma[5 * 40 + 12] > 128);
+
+    let options = VectorizeOptions {
+        threshold: 128,
+        min_length_px: 10,
+    };
+    let (mut p, _, _) = project();
+    let id = Uuid::new_v4();
+    import(
+        &mut p,
+        id,
+        ReferenceFormat::PdfRaster,
+        &bytes,
+        vec![],
+        Some(options.clone()),
+    )
+    .unwrap();
+    let state = precalculation::state(&p).unwrap();
+    // A linha da imagem (y = 195 pt na página) é proposta, dentro da diferença declarada.
+    let horizontal = state.drawings[0]
+        .traces
+        .iter()
+        .find(|t| (t.a[1] - t.b[1]).abs() < TOL && (t.b[0] - t.a[0]).abs() > 200.0)
+        .expect("proposta horizontal");
+    let difference = state.drawing_files[&id].proposals[&horizontal.id].difference;
+    assert!((horizontal.a[1] - 195.0).abs() <= difference + TOL);
+
+    // Arquivo JPEG importado como imagem.
+    let image_id = Uuid::new_v4();
+    let png_like = jpeg(&gray_image(), 40, 30);
+    import(
+        &mut p,
+        image_id,
+        ReferenceFormat::Image,
+        &png_like,
+        vec![],
+        Some(options),
+    )
+    .unwrap();
+    let state = precalculation::state(&p).unwrap();
+    let record = &state.drawing_files[&image_id];
+    assert_eq!(record.raster_size_px, Some([40, 30]));
+    assert!(!record.proposals.is_empty());
 }

@@ -381,6 +381,9 @@ pub enum PrecalculationEdit {
         residual_limit_m: Option<f64>,
         #[serde(default)]
         vectorize: Option<crate::raster_reference::VectorizeOptions>,
+        /// Página do PDF, a partir de 1; ausente lê a primeira.
+        #[serde(default)]
+        page: Option<u32>,
     },
     /// Converte uma sequência fechada de traços conferidos em laje maciça editável.
     PromoteDrawingContour {
@@ -1371,6 +1374,7 @@ pub fn apply(
             control_points,
             residual_limit_m,
             vectorize,
+            page,
         } => {
             calibration.factors()?;
             let reference = crate::drawing_import::import_drawing_file(
@@ -1386,6 +1390,7 @@ pub fn apply(
                     control_points,
                     residual_limit_m,
                     vectorize,
+                    page,
                 },
             )?;
             state.dxf_records.remove(&id);

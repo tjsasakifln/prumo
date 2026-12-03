@@ -855,9 +855,101 @@ async fn copy_level_over_mcp_creates_traced_copies_and_reopens() {
     assert_eq!(instance["object_id"], json!(copy.id));
     assert_eq!(instance["linked"], false);
     assert_eq!(
-        serde_json::to_value(Desktop::new(path).project.unwrap()).unwrap(),
+        serde_json::to_value(Desktop::new(path.clone()).project.unwrap()).unwrap(),
         serde_json::to_value(&copied).unwrap()
     );
+    drop(reader);
+
+    // Cópia vinculada: a cópia acima sobe mais um pavimento com vínculo, a origem
+    // muda de seção, a revisão aponta a cópia desatualizada e a atualização a acompanha.
+    let mut client = wire(&path, &["--allow-write"]);
+    let mut revision = copied.revision;
+    let top = Uuid::new_v4();
+    let wide = Uuid::new_v4();
+    let wide_entry = CatalogEntry {
+        id: wide,
+        revision: 1,
+        name: "Seção 20 x 50 cm de prova".into(),
+        source: CatalogSource {
+            publisher: "Prumo teste".into(),
+            reference: "Dimensões originais".into(),
+            edition: "1".into(),
+            revision: "1".into(),
+            data_license: "Fixture original".into(),
+            original_record: None,
+        },
+        applicability: vec![],
+        customization: None,
+        payload: CatalogPayload::Section {
+            shape: SectionShape::Rectangle {
+                width_m: 0.2,
+                height_m: 0.5,
+            },
+        },
+    };
+    let mut last = json!(null);
+    for edit in [
+        serde_json::to_value(ModelEdit::EditLayout {
+            command: LayoutEdit::PutLevel {
+                id: top,
+                name: "Nível 9 m".into(),
+                elevation: "9 m".into(),
+            },
+        })
+        .unwrap(),
+        json!({"edit":"edit_precalculation","command":{"operation":"copy_level",
+            "source_level_id":levels[1],"target_level_id":top,"object_ids":[copy.id],"linked":true}}),
+        serde_json::to_value(ModelEdit::PutCatalogEntry { entry: wide_entry }).unwrap(),
+        json!({"edit":"edit_precalculation","command":{"operation":"set_framing_section_batch",
+            "object_ids":[copy.id],"section_id":wide}}),
+    ] {
+        last = wire_call(
+            &mut client,
+            "prumo.model.edit",
+            json!({"expected_revision":revision,"edit":edit}),
+        )
+        .await;
+        revision = last["project"]["revision"].as_u64().unwrap();
+    }
+    let state = wire_call(&mut client, "prumo.precalculation.read", json!({})).await;
+    let linked = state["state"]["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["linked"] == true)
+        .unwrap()
+        .clone();
+    assert_eq!(linked["source_id"], json!(copy.id));
+    assert_eq!(linked["storey"]["target_level_id"], json!(top));
+    let linked_id: Uuid = serde_json::from_value(linked["object_id"].clone()).unwrap();
+    let review = wire_call(&mut client, "prumo.precalculation.review", json!({})).await;
+    assert!(
+        review["review"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "linked_copy_outdated" && f["entity_id"] == json!(linked_id)),
+        "{review}"
+    );
+    let refreshed = wire_call(
+        &mut client,
+        "prumo.model.edit",
+        json!({"expected_revision":revision,"edit":{"edit":"edit_precalculation",
+            "command":{"operation":"refresh_linked_copies","source_ids":[copy.id]}}}),
+    )
+    .await;
+    let refreshed: prumo_domain::Project =
+        serde_json::from_value(refreshed["project"].clone()).unwrap();
+    let object = refreshed
+        .objects
+        .iter()
+        .find(|o| o.id == linked_id)
+        .unwrap();
+    let record = prumo_domain::framing::metadata(object).unwrap().unwrap();
+    assert_eq!(record.input.sections[0].section_id, wide);
+    assert_eq!(object.start_m.as_array(), [0.0, 0.0, 6.0]);
+    assert_eq!(object.end_m.as_array(), [0.0, 0.0, 9.0]);
+    assert_ne!(last, json!(null));
 }
 
 #[tokio::test]
@@ -945,6 +1037,112 @@ async fn import_drawing_file_over_mcp_records_raster_check_without_pieces() {
     // Escalas 0,5 e 0,6 m/px: imagem esticada identificada pela conferência.
     assert_eq!(record["fit"]["deformed"], true);
     assert_eq!(observed["state"]["drawings"][0]["sha256"], hash_bytes(&png));
+
+    // JPEG com traço inclinado: a proposta registra forma, confiança e diferença.
+    let mut jpeg = Vec::new();
+    image::GrayImage::from_fn(80, 60, |x, y| {
+        let on_line = (f64::from(y) - (55.0 - 0.5 * f64::from(x))).abs() <= 1.0 && x > 5 && x < 75;
+        image::Luma([if on_line { 0 } else { 255 }])
+    })
+    .write_to(
+        &mut std::io::Cursor::new(&mut jpeg),
+        image::ImageFormat::Jpeg,
+    )
+    .unwrap();
+    let jpeg_id = Uuid::new_v4();
+    let result = wire_call(
+        &mut client,
+        "prumo.model.edit",
+        json!({"expected_revision":project.revision + 1,"edit":{"edit":"edit_precalculation",
+            "command":{"operation":"import_drawing_file","id":jpeg_id,"label":"Croqui JPEG","format":"image",
+            "source_base64":prumo_ui_free_base64(&jpeg),
+            "calibration":{"measured_a":2,"actual_a_m":1,"measured_b":2,"actual_b_m":1},
+            "origin_m":[0,0,0],"vectorize":{"threshold":128,"min_length_px":12}}}}),
+    )
+    .await;
+    assert_eq!(result["project"]["objects"], json!([]));
+    let observed = wire_call(&mut client, "prumo.precalculation.read", json!({})).await;
+    let proposals = observed["state"]["drawing_files"][jpeg_id.to_string()]["proposals"]
+        .as_object()
+        .unwrap();
+    assert_eq!(proposals.len(), 1, "{proposals:?}");
+    let proposal = proposals.values().next().unwrap();
+    assert_eq!(proposal["shape"]["kind"], "inclined");
+    // Inclinação de 1:2 no desenho: atan(0,5) = 26,57°.
+    let angle = proposal["shape"]["angle_degrees"].as_f64().unwrap();
+    assert!((angle - 26.565).abs() < 1.0, "{angle}");
+
+    // Página escolhida de um PDF com duas páginas; página inexistente é recusada.
+    let page = |content: &str| {
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents {content} >>")
+    };
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_owned(),
+        page("5 0 R"),
+        page("6 0 R").replace("/MediaBox", "/Rotate 90 /MediaBox"),
+        "<< /Length 13 >>\nstream\n0 0 m 9 0 l S\nendstream".to_owned(),
+        "<< /Length 14 >>\nstream\n0 0 m 50 0 l S\nendstream".to_owned(),
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend(format!("{} 0 obj\n{body}\nendobj\n", index + 1).as_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    for offset in offsets {
+        pdf.extend(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    let pdf_id = Uuid::new_v4();
+    let command = |page: u32, id: Uuid| {
+        json!({"edit":"edit_precalculation",
+        "command":{"operation":"import_drawing_file","id":id,"label":"Prancha","format":"pdf_vector",
+        "source_base64":prumo_ui_free_base64(&pdf),
+        "calibration":{"measured_a":50,"actual_a_m":5,"measured_b":50,"actual_b_m":5},
+        "origin_m":[0,0,0],"page":page}})
+    };
+    wire_call(
+        &mut client,
+        "prumo.model.edit",
+        json!({"expected_revision":project.revision + 2,"edit":command(2, pdf_id)}),
+    )
+    .await;
+    let observed = wire_call(&mut client, "prumo.precalculation.read", json!({})).await;
+    let record = &observed["state"]["drawing_files"][pdf_id.to_string()];
+    assert_eq!(
+        record["pdf_page"],
+        json!({"page":2,"page_count":2,"rotation_degrees":90})
+    );
+    assert_eq!(record["page_size"], json!([100.0, 200.0]));
+    let traces = observed["state"]["drawings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == json!(pdf_id))
+        .unwrap()["traces"]
+        .clone();
+    // Linha (0,0)-(50,0) da página girada 90°: exibida de (0,200) a (0,150).
+    assert_eq!(traces[0]["a"], json!([0.0, 200.0, 0.0]));
+    assert_eq!(traces[0]["b"], json!([0.0, 150.0, 0.0]));
+    let before = std::fs::read(&path).unwrap();
+    let response = client
+        .request(
+            "tools/call",
+            json!({"name":"prumo.model.edit","arguments":{"expected_revision":project.revision + 3,
+                "edit":command(3, Uuid::new_v4())}}),
+        )
+        .await;
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
 fn prumo_ui_free_base64(bytes: &[u8]) -> String {
