@@ -896,22 +896,20 @@ pub(crate) fn refresh_storey_copies(
                             segments: *segments,
                         },
                     };
-                    for connection in input.connections.iter_mut() {
-                        if let Some(node) = connection {
-                            let target = mapped_node(&maps, *node, copy_id)?;
-                            // Nós sem peça proprietária (treliças) acompanham a origem.
-                            if !owned.contains(node) {
-                                let position = snapshot
-                                    .model
-                                    .analytical_nodes
-                                    .iter()
-                                    .find(|n| n.id == *node)
-                                    .ok_or(DomainError::UnknownReference(*node))?
-                                    .position_m;
-                                node_positions.push((target, shifted_by(position, dz)?));
-                            }
-                            *node = target;
+                    for node in input.connections.iter_mut().flatten() {
+                        let target = mapped_node(&maps, *node, copy_id)?;
+                        // Nós sem peça proprietária (treliças) acompanham a origem.
+                        if !owned.contains(node) {
+                            let position = snapshot
+                                .model
+                                .analytical_nodes
+                                .iter()
+                                .find(|n| n.id == *node)
+                                .ok_or(DomainError::UnknownReference(*node))?
+                                .position_m;
+                            node_positions.push((target, shifted_by(position, dz)?));
                         }
+                        *node = target;
                     }
                     members.push((copy_id, input));
                 }
