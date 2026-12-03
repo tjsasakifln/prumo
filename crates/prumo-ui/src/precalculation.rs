@@ -19,6 +19,9 @@ mod starter;
 #[path = "precalculation_ifc.rs"]
 mod ifc_import;
 
+#[path = "precalculation_drawing.rs"]
+mod drawing_file;
+
 pub struct PrecalculationPanel {
     basis: Option<(Uuid, u64)>,
     node: Option<Uuid>,
@@ -59,6 +62,7 @@ pub struct PrecalculationPanel {
     ifc_reviewed_basis: Option<(Uuid, u64)>,
     starter: starter::StarterForm,
     ifc_import: ifc_import::IfcImportForm,
+    drawing_file: drawing_file::DrawingFileForm,
     tab: u8,
 }
 
@@ -104,6 +108,7 @@ impl Default for PrecalculationPanel {
             ifc_reviewed_basis: None,
             starter: starter::StarterForm::default(),
             ifc_import: ifc_import::IfcImportForm::default(),
+            drawing_file: drawing_file::DrawingFileForm::default(),
             tab: 0,
         }
     }
@@ -600,7 +605,25 @@ impl PrecalculationPanel {
                 },
             );
         }
+        if let Some(command) = self.drawing_file.show(ui) {
+            Self::preview_edit(actions, project, command);
+        }
         for drawing in &saved.drawings {
+            if let Some(record) = saved.drawing_files.get(&drawing.id) {
+                let mut command = None;
+                ui.collapsing(format!("Leitura e contornos de {}", drawing.label), |ui| {
+                    command = self.drawing_file.show_reference(
+                        ui,
+                        project,
+                        drawing,
+                        record,
+                        self.drawing_material,
+                    );
+                });
+                if let Some(command) = command {
+                    Self::preview_edit(actions, project, command);
+                }
+            }
             let discrepancy = drawing
                 .calibration
                 .factors()

@@ -25,6 +25,8 @@ prumo-components = { path = "crates/prumo-components" }
 prumo-storage = { path = "crates/prumo-storage" }
 prumo-verification = { path = "crates/prumo-verification" }
 rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled", "backup", "limits", "hooks"] }
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+image = { version = "=0.25.10", default-features = false, features = ["png"] }
 zip = { version = "=9.5.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 nalgebra = { version = "=0.35.0", default-features = false, features = ["std"] }
 geo = { version = "=0.33.1", default-features = false }

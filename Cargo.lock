@@ -2861,7 +2861,9 @@ dependencies = [
 name = "prumo-domain"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "geo",
+ "image",
  "nalgebra",
  "robust",
  "serde",
@@ -2891,6 +2893,7 @@ version = "0.1.0"
 dependencies = [
  "egui",
  "egui_kittest",
+ "image",
  "prumo-app",
  "prumo-desktop",
  "prumo-domain",

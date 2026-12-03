@@ -320,6 +320,12 @@ pub struct PrecalculationState {
     /// Leitura direta do arquivo IFC atual de cada referência.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ifc_readings: BTreeMap<Uuid, crate::ifc_reader::IfcReading>,
+    /// Leitura de PDF e imagem de cada referência, com conferência e propostas.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub drawing_files: BTreeMap<Uuid, crate::drawing_import::DrawingFileRecord>,
+    /// Lajes geradas de contornos de referência, com os traços de origem.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contours: Vec<crate::drawing_import::ContourRecord>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -355,6 +361,33 @@ pub enum PrecalculationEdit {
         calibration: Calibration,
         #[serde(deserialize_with = "crate::numeric::vector3")]
         origin_m: [f64; 3],
+    },
+    /// PDF vetorial, PDF raster ou PNG, em base64, com calibração e conferência opcional.
+    ImportDrawingFile {
+        id: Uuid,
+        label: String,
+        format: ReferenceFormat,
+        source_base64: String,
+        expected_sha256: Option<String>,
+        calibration: Calibration,
+        #[serde(deserialize_with = "crate::numeric::vector3")]
+        origin_m: [f64; 3],
+        #[serde(default)]
+        control_points: Vec<crate::raster_reference::ControlPoint>,
+        #[serde(default)]
+        residual_limit_m: Option<f64>,
+        #[serde(default)]
+        vectorize: Option<crate::raster_reference::VectorizeOptions>,
+    },
+    /// Converte uma sequência fechada de traços conferidos em laje maciça editável.
+    PromoteDrawingContour {
+        reference_id: Uuid,
+        trace_ids: Vec<Uuid>,
+        name: String,
+        material_id: Uuid,
+        #[serde(deserialize_with = "crate::numeric::scalar")]
+        thickness_m: f64,
+        confirm_dimensions: bool,
     },
     PutIfc {
         reference: IfcReference,
@@ -547,6 +580,18 @@ pub fn validate_project(project: &Project) -> Result<(), DomainError> {
     let s = state(project)?;
     if s.starters.len() > MAX_SOURCES {
         return Err(invalid("Modelos de partida acima do limite do projeto."));
+    }
+    for id in s.drawing_files.keys() {
+        if !s.drawings.iter().any(|reference| reference.id == *id) {
+            return Err(invalid(format!(
+                "Leitura de desenho {id} sem referência correspondente."
+            )));
+        }
+    }
+    for contour in &s.contours {
+        if contour.trace_ids.is_empty() || contour.trace_ids.len() > 512 {
+            return Err(invalid("Registro de contorno inválido."));
+        }
     }
     for id in s.ifc_readings.keys() {
         if !s.ifc.iter().any(|reference| reference.id == *id) {
@@ -1245,7 +1290,8 @@ pub fn apply(
             reference,
             expected_sha256,
         } => {
-            if state.dxf_records.contains_key(&reference.id)
+            if (state.dxf_records.contains_key(&reference.id)
+                || state.drawing_files.contains_key(&reference.id))
                 && state.drawings.iter().any(|current| {
                     current.id == reference.id
                         && (current.traces != reference.traces
@@ -1275,6 +1321,7 @@ pub fn apply(
             origin_m,
         } => {
             let parsed = crate::dxf_reference::parse_dxf_reference(source_text.as_bytes())?;
+            state.drawing_files.remove(&id);
             if parsed.traces.is_empty() {
                 return Err(invalid(
                     "Este DXF não contém traços no recorte aceito. Nenhuma referência foi gravada.",
@@ -1306,6 +1353,71 @@ pub fn apply(
                     omissions: parsed.omissions,
                 },
             );
+        }
+        PrecalculationEdit::ImportDrawingFile {
+            id,
+            label,
+            format,
+            source_base64,
+            expected_sha256,
+            calibration,
+            origin_m,
+            control_points,
+            residual_limit_m,
+            vectorize,
+        } => {
+            calibration.factors()?;
+            let reference = crate::drawing_import::import_drawing_file(
+                &mut state,
+                crate::drawing_import::DrawingFileInput {
+                    id,
+                    label,
+                    format,
+                    source_base64,
+                    expected_sha256: expected_sha256.clone(),
+                    calibration,
+                    origin_m,
+                    control_points,
+                    residual_limit_m,
+                    vectorize,
+                },
+            )?;
+            state.dxf_records.remove(&id);
+            update_source(
+                &mut state.drawings,
+                id,
+                expected_sha256.as_deref(),
+                |r| r.id,
+                |r| r.sha256.as_str(),
+                reference,
+            )?;
+        }
+        PrecalculationEdit::PromoteDrawingContour {
+            reference_id,
+            trace_ids,
+            name,
+            material_id,
+            thickness_m,
+            confirm_dimensions,
+        } => {
+            if !confirm_dimensions {
+                return Err(invalid(
+                    "Confira as cotas e o contorno antes de gerar a laje.",
+                ));
+            }
+            crate::drawing_import::promote_contour(
+                project,
+                &mut state,
+                crate::drawing_import::ContourInput {
+                    reference_id,
+                    trace_ids,
+                    name,
+                    material_id,
+                    thickness_m,
+                },
+                actor,
+                revision,
+            )?;
         }
         PrecalculationEdit::PutIfc {
             reference,
@@ -1341,6 +1453,7 @@ pub fn apply(
             material_id,
             confirm_dimensions,
         } => {
+            crate::drawing_import::ensure_promotable(&state, reference_id)?;
             if !confirm_dimensions {
                 return Err(invalid("Confira duas cotas antes de promover o traço."));
             }
@@ -1395,6 +1508,7 @@ pub fn apply(
             section_id,
             confirm_dimensions,
         } => {
+            crate::drawing_import::ensure_promotable(&state, reference_id)?;
             if !confirm_dimensions {
                 return Err(invalid(
                     "Confira as duas cotas e confirme o traço antes da promoção.",

@@ -911,3 +911,59 @@ async fn import_ifc_over_mcp_reads_the_file_without_creating_pieces() {
     assert_eq!(response["result"]["isError"], true, "{response}");
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
+
+#[tokio::test]
+async fn import_drawing_file_over_mcp_records_raster_check_without_pieces() {
+    // PNG 2 x 2 em tons de cinza, gerado e verificado independentemente pelo leitor PNG.
+    let mut png = Vec::new();
+    image::GrayImage::from_raw(2, 2, vec![0, 255, 255, 0])
+        .unwrap()
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let encoded = prumo_ui_free_base64(&png);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("imagem.prumo");
+    let host = ProjectService::open(&path, AccessMode::ReadWrite, "host").unwrap();
+    let project = host.create("Imagem", LengthUnit::Metre).unwrap();
+    let mut client = wire(&path, &["--allow-write"]);
+    let id = Uuid::new_v4();
+    let result = wire_call(
+        &mut client,
+        "prumo.model.edit",
+        json!({"expected_revision":project.revision,"edit":{"edit":"edit_precalculation",
+            "command":{"operation":"import_drawing_file","id":id,"label":"Croqui","format":"image",
+            "source_base64":encoded,"calibration":{"measured_a":2,"actual_a_m":1,"measured_b":2,"actual_b_m":1.2},
+            "origin_m":[0,0,0],
+            "control_points":[{"drawing":[0,0],"known_m":[0,0]},{"drawing":[2,0],"known_m":[1,0]},{"drawing":[0,2],"known_m":[0,1.2]}],
+            "residual_limit_m":0.001}}}),
+    )
+    .await;
+    assert_eq!(result["project"]["objects"], json!([]));
+    let observed = wire_call(&mut client, "prumo.precalculation.read", json!({})).await;
+    let record = &observed["state"]["drawing_files"][id.to_string()];
+    assert_eq!(record["raster_size_px"], json!([2, 2]));
+    // Escalas 0,5 e 0,6 m/px: imagem esticada identificada pela conferência.
+    assert_eq!(record["fit"]["deformed"], true);
+    assert_eq!(observed["state"]["drawings"][0]["sha256"], hash_bytes(&png));
+}
+
+fn prumo_ui_free_base64(bytes: &[u8]) -> String {
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            out.push(if i <= chunk.len() {
+                A[((n >> (18 - 6 * i)) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}

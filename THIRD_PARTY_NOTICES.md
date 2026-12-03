@@ -4,7 +4,7 @@ This file preserves license texts and attributions for the normal/build dependen
 
 The Prumo product license is not defined by these third-party licenses. No dependency has been patched in this release. The original texts below govern the respective components; SPDX metadata alone is not a replacement for their conditions.
 
-Cargo.lock SHA-256: `778f54ea7dcdb269a7c8d05af0c4e58878be4c450ab62859249aba1578c7cb5c`
+Cargo.lock SHA-256: `a8ab99737f5801fbdb22658316796eb47e235fb6df9d26c222b8050375f430fa`
 
 ## Component inventory
 

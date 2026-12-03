@@ -40,3 +40,11 @@ pub(crate) fn matrix3<'de, D: Deserializer<'de>>(
 ) -> Result<[[f64; 3]; 3], D::Error> {
     Ok(<[[Finite; 3]; 3]>::deserialize(deserializer)?.map(|row| row.map(|value| value.0)))
 }
+
+pub(crate) fn vector2<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[f64; 2], D::Error> {
+    Ok(<[Finite; 2]>::deserialize(deserializer)?.map(|value| value.0))
+}
+
+pub(crate) fn vector6<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[f64; 6], D::Error> {
+    Ok(<[Finite; 6]>::deserialize(deserializer)?.map(|value| value.0))
+}
