@@ -117,6 +117,25 @@ pub(super) fn edit_schema() -> Value {
         &["values", "unit"],
     );
     let optional_sha = json!({"oneOf":[hash,{"type":"null"}]});
+    let length = json!({"type":"string","minLength":1,"maxLength":256,
+        "description":"Medida com unidade explícita: m, cm ou mm."});
+    let lengths = json!({"type":"array","minItems":1,"maxItems":30,"items":length});
+    let starter = record(
+        json!({"kind":{"type":"string","enum":["house","building","shed"]},"name":name,
+        "material_id":id,"column_section_id":id,"beam_section_id":id,
+        "bays_x":lengths,"bays_y":lengths,"storey_heights":lengths,
+        "slab_thickness":length,"ridge_rise":length}),
+        &[
+            "kind",
+            "name",
+            "material_id",
+            "column_section_id",
+            "beam_section_id",
+            "bays_x",
+            "bays_y",
+            "storey_heights",
+        ],
+    );
     json!({"oneOf":[
         edit("put_support",json!({"support":support}),&["support"]),
         edit("remove_support",json!({"id":id}),&["id"]),
@@ -144,6 +163,11 @@ pub(super) fn edit_schema() -> Value {
         edit("copy_batch",json!({"object_ids":ids,"translation":point,"linked":{"type":"boolean"}}),
             &["object_ids","translation","linked"]),
         edit("refresh_linked_copies",json!({"source_ids":ids}),&["source_ids"]),
+        edit("apply_starter_template",json!({"id":id,"input":starter}),&["id","input"]),
+        edit("decide_starter_pending",json!({"starter_id":id,"code":name,"justification":name}),
+            &["starter_id","code","justification"]),
+        edit("copy_level",json!({"source_level_id":id,"target_level_id":id,"object_ids":ids}),
+            &["source_level_id","target_level_id","object_ids"]),
         edit("set_framing_section_batch",json!({"object_ids":ids,"section_id":id}),&["object_ids","section_id"]),
         edit("set_level_batch",json!({"object_ids":ids,"level_id":id,"offset":{"type":"string","minLength":1,"maxLength":256}}),&["object_ids","level_id","offset"]),
         edit("set_material_batch",json!({"object_ids":ids,"material_id":optional_id}),

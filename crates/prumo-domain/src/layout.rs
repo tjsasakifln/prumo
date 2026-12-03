@@ -320,7 +320,7 @@ pub fn state(project: &Project) -> Result<LayoutState, DomainError> {
         |value| serde_json::from_value(value.clone()).map_err(|e| invalid(e.to_string())),
     )
 }
-fn save(project: &mut Project, state: &LayoutState) -> Result<(), DomainError> {
+pub(crate) fn save(project: &mut Project, state: &LayoutState) -> Result<(), DomainError> {
     project.extensions.insert(
         LAYOUT_KEY.into(),
         serde_json::to_value(state).map_err(|e| invalid(e.to_string()))?,

@@ -13,6 +13,9 @@ use uuid::Uuid;
 
 use crate::UiAction;
 
+#[path = "precalculation_starter.rs"]
+mod starter;
+
 pub struct PrecalculationPanel {
     basis: Option<(Uuid, u64)>,
     node: Option<Uuid>,
@@ -42,6 +45,7 @@ pub struct PrecalculationPanel {
     batch_section: Option<Uuid>,
     batch_level: Option<Uuid>,
     batch_level_offset: String,
+    copy_source_level: Option<Uuid>,
     translation_m: [f64; 3],
     linked: bool,
     confirm_batch: bool,
@@ -50,6 +54,7 @@ pub struct PrecalculationPanel {
     ifc_section: Option<Uuid>,
     ifc_confirm: bool,
     ifc_reviewed_basis: Option<(Uuid, u64)>,
+    starter: starter::StarterForm,
     tab: u8,
 }
 
@@ -84,6 +89,7 @@ impl Default for PrecalculationPanel {
             batch_section: None,
             batch_level: None,
             batch_level_offset: "0 m".into(),
+            copy_source_level: None,
             translation_m: [0.0, 0.0, 3.0],
             linked: false,
             confirm_batch: false,
@@ -92,6 +98,7 @@ impl Default for PrecalculationPanel {
             ifc_section: None,
             ifc_confirm: false,
             ifc_reviewed_basis: None,
+            starter: starter::StarterForm::default(),
             tab: 0,
         }
     }
@@ -113,7 +120,7 @@ impl PrecalculationPanel {
         ui.collapsing("Vínculos, referências, lotes e revisão pré-cálculo", |ui| {
             ui.label("As peças e hipóteses são modeladas, não dimensionadas. O projeto não recebe estabilizações artificiais.");
             ui.horizontal_wrapped(|ui| {
-                for (tab, label) in ["Vínculos", "Referências", "Edição em lote", "Conferência"].iter().enumerate() {
+                for (tab, label) in ["Vínculos", "Referências", "Edição em lote", "Modelos de partida", "Conferência"].iter().enumerate() {
                     ui.selectable_value(&mut self.tab, tab as u8, *label);
                 }
             });
@@ -122,6 +129,11 @@ impl PrecalculationPanel {
                 0 => self.supports(ui, project, actions),
                 1 => self.references(ui, project, actions),
                 2 => self.batch(ui, project, actions),
+                3 => {
+                    if let Some(command) = self.starter.show(ui, project) {
+                        Self::preview_edit(actions, project, command);
+                    }
+                }
                 _ => self.review(ui, project),
             }
         });
@@ -887,6 +899,22 @@ impl PrecalculationPanel {
             let label = ui.label("Afastamento vertical do nível (com unidade)");
             ui.text_edit_singleline(&mut self.batch_level_offset)
                 .labelled_by(label.id);
+            egui::ComboBox::from_label("Pavimento de origem da cópia")
+                .selected_text(
+                    self.copy_source_level
+                        .and_then(|id| context.levels.iter().find(|item| item.id == id))
+                        .map_or("Selecione o pavimento de origem", |item| item.name.as_str()),
+                )
+                .show_ui(ui, |ui| {
+                    for level in &context.levels {
+                        ui.selectable_value(
+                            &mut self.copy_source_level,
+                            Some(level.id),
+                            &level.name,
+                        );
+                    }
+                });
+            ui.label("A cópia de pavimento leva as peças selecionadas ao nível escolhido acima, com novas identidades. Materiais, seções, eixos e níveis são partilhados. Apoios, liberações e cargas da seleção são copiados; vínculo a peça fora da seleção é recusado.");
         }
         ui.label("Deslocamento da cópia (m)");
         ui.horizontal(|ui| {
@@ -945,6 +973,23 @@ impl PrecalculationPanel {
                     PrecalculationEdit::SetMaterialBatch {
                         object_ids: self.selected.iter().copied().collect(),
                         material_id: self.batch_material,
+                    },
+                );
+                self.confirm_batch = false;
+            }
+            if let (Some(source_level_id), Some(target_level_id)) =
+                (self.copy_source_level, self.batch_level)
+                && ui
+                    .add_enabled(enabled, egui::Button::new("Conferir cópia de pavimento"))
+                    .clicked()
+            {
+                Self::preview_edit(
+                    actions,
+                    project,
+                    PrecalculationEdit::CopyLevel {
+                        source_level_id,
+                        target_level_id,
+                        object_ids: self.selected.iter().copied().collect(),
                     },
                 );
                 self.confirm_batch = false;

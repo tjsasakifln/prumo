@@ -914,7 +914,7 @@ fn validate_retained_part_ids(
     Ok(())
 }
 
-fn put_assembly(
+pub(crate) fn put_assembly(
     project: &mut Project,
     id: Option<Uuid>,
     spec: AssemblySpec,

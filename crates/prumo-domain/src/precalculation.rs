@@ -315,6 +315,8 @@ pub struct PrecalculationState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ifc_history: Vec<IfcReference>,
     pub instances: Vec<Instance>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub starters: Vec<crate::starter::StarterRecord>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -407,6 +409,23 @@ pub enum PrecalculationEdit {
     },
     RefreshLinkedCopies {
         source_ids: Vec<Uuid>,
+    },
+    /// Copia peças de um pavimento para outro nível existente, com novas identidades.
+    CopyLevel {
+        source_level_id: Uuid,
+        target_level_id: Uuid,
+        object_ids: Vec<Uuid>,
+    },
+    /// Gera um modelo de partida com dimensões informadas e pendências declaradas.
+    ApplyStarterTemplate {
+        id: Uuid,
+        input: crate::starter::StarterInput,
+    },
+    /// Registra a decisão do projetista sobre uma pendência do modelo de partida.
+    DecideStarterPending {
+        starter_id: Uuid,
+        code: String,
+        justification: String,
     },
 }
 
@@ -515,6 +534,26 @@ fn member_geometry_ok(a: [f64; 3], b: [f64; 3]) -> Result<(), DomainError> {
 
 pub fn validate_project(project: &Project) -> Result<(), DomainError> {
     let s = state(project)?;
+    if s.starters.len() > MAX_SOURCES {
+        return Err(invalid("Modelos de partida acima do limite do projeto."));
+    }
+    let mut starter_ids = BTreeSet::new();
+    for starter in &s.starters {
+        if starter.id.is_nil() || !starter_ids.insert(starter.id) {
+            return Err(invalid("Identidade repetida de modelo de partida."));
+        }
+        validate_name(&starter.input.name)?;
+        for decision in &starter.decisions {
+            validate_name(&decision.justification)?;
+            validate_name(&decision.actor)?;
+            if !starter.pending.iter().any(|p| p.code == decision.code) {
+                return Err(invalid(format!(
+                    "Decisão sobre pendência não declarada no modelo de partida {}.",
+                    starter.id
+                )));
+            }
+        }
+    }
     if s.supports.len() > MAX_ELEMENTS
         || s.releases.len() > MAX_ELEMENTS
         || s.rigid_links.len() > MAX_ELEMENTS
@@ -1641,6 +1680,58 @@ pub fn apply(
                 )?;
             }
         }
+        PrecalculationEdit::CopyLevel {
+            source_level_id,
+            target_level_id,
+            object_ids,
+        } => {
+            crate::storey_copy::copy_storey(
+                project,
+                &mut state,
+                source_level_id,
+                target_level_id,
+                &object_ids,
+                actor,
+                revision,
+            )?;
+        }
+        PrecalculationEdit::ApplyStarterTemplate { id, input } => {
+            if state.starters.iter().any(|item| item.id == id)
+                || project.model.identities.contains_key(&id)
+            {
+                return Err(DomainError::DuplicateIdentity(id));
+            }
+            let record = crate::starter::apply_starter(project, id, input, actor, revision)?;
+            state.starters.push(record);
+        }
+        PrecalculationEdit::DecideStarterPending {
+            starter_id,
+            code,
+            justification,
+        } => {
+            validate_name(&justification)?;
+            let starter = state
+                .starters
+                .iter_mut()
+                .find(|item| item.id == starter_id)
+                .ok_or(DomainError::UnknownReference(starter_id))?;
+            if !starter.pending.iter().any(|item| item.code == code) {
+                return Err(invalid(format!(
+                    "O modelo de partida {starter_id} não declara a pendência \"{code}\"."
+                )));
+            }
+            if starter.decisions.iter().any(|item| item.code == code) {
+                return Err(invalid(format!(
+                    "A pendência \"{code}\" já tem decisão registrada."
+                )));
+            }
+            starter.decisions.push(crate::starter::StarterDecision {
+                code,
+                justification,
+                actor: actor.into(),
+                revision,
+            });
+        }
         PrecalculationEdit::RefreshLinkedCopies { source_ids } => {
             let selected: BTreeSet<_> = source_ids.iter().copied().collect();
             if selected.is_empty()
@@ -1767,6 +1858,22 @@ pub fn review(project: &Project) -> Result<Review, DomainError> {
             "Referências, elementos visuais e objetos de instalações não formam um modelo estrutural.",
             "Insira ou promova peças estruturais e registre a hipótese analítica correspondente.",
         ));
+    }
+    for starter in &state.starters {
+        for item in starter.open_pending() {
+            findings.push(Finding {
+                stage: "projeto".into(),
+                code: format!("starter_pending:{}", item.code),
+                severity: Severity::Blocker,
+                entity_id: Some(starter.id),
+                explanation: format!(
+                    "Modelo de partida \"{}\": {}",
+                    starter.input.name, item.description
+                ),
+                consequence: "O modelo de partida não define esse dado. Sem decisão registrada, o modelo não segue para cálculo.".into(),
+                suggested_action: "Complete o dado no modelo e registre a decisão com justificativa no painel de revisão.".into(),
+            });
+        }
     }
     for obj in &project.objects {
         if obj.discipline == Discipline::Structure

@@ -709,3 +709,153 @@ async fn precalculation_imports_a_real_dxf_and_reviews_the_same_snapshot_without
     assert_eq!(check["review"]["calculation_approved"], false);
     assert_eq!(check["review"]["ready_for_engineering_calculation"], false);
 }
+
+#[tokio::test]
+async fn copy_level_over_mcp_creates_traced_copies_and_reopens() {
+    use prumo_domain::catalogue::{CatalogEntry, CatalogPayload, CatalogSource, SectionShape};
+    use prumo_domain::framing::{
+        FramingEdit, FramingInput, MemberKind, MemberPath, SectionAlignment, SectionStation,
+        SectionVariation,
+    };
+    use prumo_domain::layout::{LayoutEdit, LayoutPoint};
+    use prumo_domain::model::{MaterialFamily, MaterialInput, ModelEdit};
+    use prumo_domain::units::{DensityInput, DensityUnit, PointInput, PressureInput, PressureUnit};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("pavimentos.prumo");
+    let host = ProjectService::open(&path, AccessMode::ReadWrite, "host").unwrap();
+    let mut project = host.create("Pavimentos", LengthUnit::Metre).unwrap();
+    project = host
+        .edit_model(
+            project.revision,
+            ModelEdit::AddMaterial {
+                material: MaterialInput {
+                    name: "Concreto de prova".into(),
+                    family: MaterialFamily::Concrete,
+                    elastic_modulus: PressureInput {
+                        value: 25.0,
+                        unit: PressureUnit::Gigapascal,
+                    },
+                    density: DensityInput {
+                        value: 2500.0,
+                        unit: DensityUnit::KilogramPerCubicMetre,
+                    },
+                    poisson_ratio: 0.2,
+                },
+            },
+        )
+        .unwrap();
+    let material_id = project.model.materials[0].id;
+    let section_id = Uuid::new_v4();
+    project = host
+        .edit_model(
+            project.revision,
+            ModelEdit::PutCatalogEntry {
+                entry: CatalogEntry {
+                    id: section_id,
+                    revision: 1,
+                    name: "Seção 20 x 40 cm de prova".into(),
+                    source: CatalogSource {
+                        publisher: "Prumo teste".into(),
+                        reference: "Dimensões originais".into(),
+                        edition: "1".into(),
+                        revision: "1".into(),
+                        data_license: "Fixture original".into(),
+                        original_record: None,
+                    },
+                    applicability: vec![],
+                    customization: None,
+                    payload: CatalogPayload::Section {
+                        shape: SectionShape::Rectangle {
+                            width_m: 0.2,
+                            height_m: 0.4,
+                        },
+                    },
+                },
+            },
+        )
+        .unwrap();
+    let levels = [Uuid::new_v4(), Uuid::new_v4()];
+    for (id, elevation) in levels.iter().zip(["3 m", "6 m"]) {
+        project = host
+            .edit_model(
+                project.revision,
+                ModelEdit::EditLayout {
+                    command: LayoutEdit::PutLevel {
+                        id: *id,
+                        name: format!("Nível {elevation}"),
+                        elevation: elevation.into(),
+                    },
+                },
+            )
+            .unwrap();
+    }
+    let at = |values| LayoutPoint::Coordinates {
+        position: PointInput {
+            values,
+            unit: LengthUnit::Metre,
+        },
+    };
+    let column = Uuid::new_v4();
+    project = host
+        .edit_model(
+            project.revision,
+            ModelEdit::EditFraming {
+                command: FramingEdit::PutMember {
+                    id: column,
+                    input: Box::new(FramingInput {
+                        name: "P1".into(),
+                        kind: MemberKind::Column,
+                        path: MemberPath::Straight {
+                            start: at([0.0, 0.0, 0.0]),
+                            end: at([0.0, 0.0, 3.0]),
+                        },
+                        material_id,
+                        sections: vec![SectionStation {
+                            fraction: 0.0,
+                            section_id,
+                        }],
+                        variation: SectionVariation::Constant,
+                        alignment: SectionAlignment::Centroid,
+                        eccentricity: PointInput {
+                            values: [0.0; 3],
+                            unit: LengthUnit::Metre,
+                        },
+                        roll_degrees: 0.0,
+                        connections: [None, None],
+                    }),
+                },
+            },
+        )
+        .unwrap();
+
+    let mut client = wire(&path, &["--allow-write"]);
+    let command = json!({"operation":"copy_level","source_level_id":levels[0],
+        "target_level_id":levels[1],"object_ids":[column]});
+    let copied = wire_call(
+        &mut client,
+        "prumo.model.edit",
+        json!({"expected_revision":project.revision,
+            "edit":{"edit":"edit_precalculation","command":command}}),
+    )
+    .await;
+    let copied: prumo_domain::Project = serde_json::from_value(copied["project"].clone()).unwrap();
+    assert_eq!(copied.objects.len(), 2);
+    assert_eq!(copied.model.materials.len(), 1);
+    let copy = copied.objects.iter().find(|o| o.id != column).unwrap();
+    assert_eq!(copy.start_m.as_array(), [0.0, 0.0, 3.0]);
+    assert_eq!(copy.end_m.as_array(), [0.0, 0.0, 6.0]);
+    drop(client);
+
+    // Um leitor sem escrita reabre o pacote e vê a mesma origem rastreada.
+    let mut reader = wire(&path, &[]);
+    let observed = wire_call(&mut reader, "prumo.precalculation.read", json!({})).await;
+    let instance = &observed["state"]["instances"][0];
+    assert_eq!(instance["source_id"], json!(column));
+    assert_eq!(instance["object_id"], json!(copy.id));
+    assert_eq!(instance["linked"], false);
+    assert_eq!(
+        serde_json::to_value(Desktop::new(path).project.unwrap()).unwrap(),
+        serde_json::to_value(&copied).unwrap()
+    );
+}
