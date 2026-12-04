@@ -232,6 +232,16 @@ pub enum ProposalShape {
         #[serde(deserialize_with = "crate::numeric::scalar")]
         angle_degrees: f64,
     },
+    /// Trecho reto de uma polilinha com cantos; confiança e ângulo como no
+    /// segmento inclinado. Trechos vizinhos terminam no mesmo canto.
+    PolylineSegment {
+        /// Índice da polilinha na vetorização; trechos da mesma polilinha partilham o índice.
+        polyline: u32,
+        segment: u32,
+        segments: u32,
+        #[serde(deserialize_with = "crate::numeric::scalar")]
+        angle_degrees: f64,
+    },
     /// Corda de um arco; confiança é a fração do ângulo varrido ocupada por pixels escuros.
     ArcChord {
         /// Índice do arco na vetorização; cordas do mesmo arco partilham o índice.
@@ -273,6 +283,12 @@ pub const CHORD_SAGITTA_PX: f64 = 0.5;
 /// Afastamento máximo admissível dos pixels ao círculo ajustado, em pixels.
 pub const ARC_RESIDUAL_PX: f64 = 2.5;
 const MAX_ARC_CHORDS: u32 = 64;
+/// Fração mínima dos pixels do componente explicada pelos trechos de uma polilinha.
+pub const POLYLINE_MIN_COVERAGE: f64 = 0.9;
+/// Folga, em pixels, do afastamento ao eixo além da meia largura do traço.
+pub const POLYLINE_STRAIGHTNESS_PX: f64 = 0.75;
+const MAX_POLYLINE_SEGMENTS: usize = 32;
+const MAX_POLYLINE_PIXELS: usize = 60_000;
 
 /// Componentes 8-conexos dos índices elegíveis de uma grade w x h, em ordem de varredura.
 fn components(w: usize, h: usize, eligible: impl Fn(usize) -> bool) -> Vec<Vec<usize>> {
@@ -354,6 +370,7 @@ pub fn vectorize(
     let image_size = w.max(h) as f64;
     let mut result = Vectorization::default();
     let mut arcs = 0u32;
+    let mut polylines = 0u32;
     let push = |result: &mut Vectorization, proposals: Vec<Proposal>| {
         if result.proposals.len() + proposals.len() > MAX_PROPOSALS {
             return Err(invalid(
@@ -403,6 +420,7 @@ pub fn vectorize(
             }
             match fit_inclined(&pixels, options)
                 .or_else(|| fit_arc(&pixels, options, arcs, image_size).inspect(|_| arcs += 1))
+                .or_else(|| fit_polyline(&pixels, options, polylines).inspect(|_| polylines += 1))
             {
                 Some(proposals) => push(&mut result, proposals)?,
                 None => result.unrecognized += 1,
@@ -464,6 +482,308 @@ fn fit_inclined(pixels: &[[f64; 2]], options: &VectorizeOptions) -> Option<Vec<P
         half_width_px: half_width,
         shape: ProposalShape::Inclined { angle_degrees },
     }])
+}
+
+/// Espessura típica do traço: mediana, entre os pixels, da menor corrida
+/// horizontal ou vertical que passa pelo pixel.
+fn stroke_thickness(pixels: &[[f64; 2]]) -> f64 {
+    let (mut x0, mut y0, mut x1, mut y1) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
+    let cells: Vec<[i64; 2]> = pixels
+        .iter()
+        .map(|p| [p[0].floor() as i64, p[1].floor() as i64])
+        .collect();
+    for c in &cells {
+        x0 = x0.min(c[0]);
+        y0 = y0.min(c[1]);
+        x1 = x1.max(c[0]);
+        y1 = y1.max(c[1]);
+    }
+    let (w, h) = ((x1 - x0 + 1) as usize, (y1 - y0 + 1) as usize);
+    let mut mask = vec![false; w * h];
+    for c in &cells {
+        mask[(c[1] - y0) as usize * w + (c[0] - x0) as usize] = true;
+    }
+    let run = |x: usize, y: usize, dx: usize, dy: usize| {
+        let mut n = 1usize;
+        let (mut cx, mut cy) = (x, y);
+        while cx + dx < w && cy + dy < h && mask[(cy + dy) * w + cx + dx] {
+            cx += dx;
+            cy += dy;
+            n += 1;
+        }
+        let (mut cx, mut cy) = (x, y);
+        while cx >= dx && cy >= dy && mask[(cy - dy) * w + cx - dx] {
+            cx -= dx;
+            cy -= dy;
+            n += 1;
+        }
+        n
+    };
+    let mut runs: Vec<usize> = cells
+        .iter()
+        .map(|c| {
+            let (x, y) = ((c[0] - x0) as usize, (c[1] - y0) as usize);
+            run(x, y, 1, 0).min(run(x, y, 0, 1))
+        })
+        .collect();
+    runs.sort_unstable();
+    runs[runs.len() / 2] as f64
+}
+
+/// Trecho reto extraído de uma polilinha, antes do acerto dos cantos.
+struct Stretch {
+    a: [f64; 2],
+    b: [f64; 2],
+    confidence: f64,
+    half_width: f64,
+}
+
+/// Reta dominante entre os pixels restantes, por votação de ângulo e distância
+/// (passo de 1 grau e 1 pixel). Retorna a normal e a distância à origem.
+fn dominant_line(pixels: &[[f64; 2]], active: &[bool]) -> Option<([f64; 2], f64)> {
+    let mut reach = 0.0_f64;
+    for (p, on) in pixels.iter().zip(active) {
+        if *on {
+            reach = reach.max(p[0].hypot(p[1]));
+        }
+    }
+    let bins = 2 * (reach.ceil() as usize) + 3;
+    let mut best: Option<(u32, usize, usize)> = None;
+    let mut votes = vec![0u32; bins];
+    for degree in 0..180usize {
+        let angle = (degree as f64).to_radians();
+        let normal = [angle.cos(), angle.sin()];
+        votes.fill(0);
+        for (p, on) in pixels.iter().zip(active) {
+            if *on {
+                let rho = p[0] * normal[0] + p[1] * normal[1];
+                votes[(rho + reach + 1.0).floor() as usize] += 1;
+            }
+        }
+        // Dois compartimentos vizinhos: a reta raramente cai no centro de um só.
+        for bin in 0..bins - 1 {
+            let count = votes[bin] + votes[bin + 1];
+            if best.is_none_or(|(most, _, _)| count > most) {
+                best = Some((count, degree, bin));
+            }
+        }
+    }
+    let (count, degree, bin) = best?;
+    if count == 0 {
+        return None;
+    }
+    let angle = (degree as f64).to_radians();
+    Some(([angle.cos(), angle.sin()], bin as f64 + 1.0 - reach - 1.0))
+}
+
+/// Maior corrida contígua, ao longo da reta, dos pixels ativos dentro da faixa.
+fn longest_run(
+    pixels: &[[f64; 2]],
+    active: &[bool],
+    normal: [f64; 2],
+    rho: f64,
+    tolerance: f64,
+) -> Vec<usize> {
+    let along = [-normal[1], normal[0]];
+    let mut band: Vec<(f64, usize)> = pixels
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| {
+            active[*i] && (p[0] * normal[0] + p[1] * normal[1] - rho).abs() <= tolerance
+        })
+        .map(|(i, p)| (p[0] * along[0] + p[1] * along[1], i))
+        .collect();
+    band.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let (mut best, mut start) = (0..0, 0);
+    for end in 1..=band.len() {
+        if end == band.len() || band[end].0 - band[end - 1].0 > 2.5 {
+            if band[end - 1].0 - band[start].0
+                > band[best.clone()]
+                    .last()
+                    .map_or(-1.0, |l| l.0 - band[best.start].0)
+            {
+                best = start..end;
+            }
+            start = end;
+        }
+    }
+    band[best].iter().map(|(_, i)| *i).collect()
+}
+
+/// Polilinha com cantos: trechos retos extraídos um a um pela reta dominante.
+///
+/// Só é aceita se cada trecho for estreito diante do próprio comprimento e se
+/// os trechos explicarem quase todos os pixels do componente. Caso contrário
+/// nada é proposto e o componente segue contado como não vetorizado.
+fn fit_polyline(
+    pixels: &[[f64; 2]],
+    options: &VectorizeOptions,
+    index: u32,
+) -> Option<Vec<Proposal>> {
+    if pixels.len() < 8 || pixels.len() > MAX_POLYLINE_PIXELS {
+        return None;
+    }
+    let min_length = f64::from(options.min_length_px);
+    let thickness = stroke_thickness(pixels);
+    let tolerance = thickness / 2.0 + 1.5;
+    let mut active = vec![true; pixels.len()];
+    let mut stretches: Vec<Stretch> = Vec::new();
+    while stretches.len() < MAX_POLYLINE_SEGMENTS {
+        let Some((normal, rho)) = dominant_line(pixels, &active) else {
+            break;
+        };
+        let run = longest_run(pixels, &active, normal, rho, tolerance);
+        if run.len() < 2 {
+            break;
+        }
+        // Reajuste pelo eixo principal da corrida e nova coleta na faixa reajustada.
+        let subset: Vec<[f64; 2]> = run.iter().map(|i| pixels[*i]).collect();
+        let (mean, u) = principal_axes(&subset);
+        let refined = [-u[1], u[0]];
+        let refined_rho = mean[0] * refined[0] + mean[1] * refined[1];
+        let run = longest_run(pixels, &active, refined, refined_rho, tolerance);
+        let offsets: Vec<(f64, f64)> = run
+            .iter()
+            .map(|i| {
+                let (dx, dy) = (pixels[*i][0] - mean[0], pixels[*i][1] - mean[1]);
+                (
+                    dx * u[0] + dy * u[1],
+                    (dx * refined[0] + dy * refined[1]).abs(),
+                )
+            })
+            .collect();
+        let t_min = offsets.iter().map(|o| o.0).fold(f64::MAX, f64::min);
+        let t_max = offsets.iter().map(|o| o.0).fold(f64::MIN, f64::max);
+        let length = t_max - t_min + 1.0;
+        // Perto dos extremos a faixa inclui pixels do trecho vizinho, que o canto explica.
+        let trim = if length > 6.0 * tolerance {
+            2.0 * tolerance
+        } else {
+            0.0
+        };
+        let d_max = offsets
+            .iter()
+            .filter(|o| o.0 >= t_min + trim && o.0 <= t_max - trim)
+            .map(|o| o.1)
+            .fold(0.0_f64, f64::max);
+        let half_width = d_max + 0.5;
+        // Largura média do traço: pixels por unidade de comprimento. Um trecho
+        // reto não se afasta do eixo mais que meia largura; uma curva, sim.
+        let width = run.len() as f64 / length;
+        if run.is_empty()
+            || length < min_length
+            || 8.0 * half_width > length
+            || d_max > width / 2.0 + POLYLINE_STRAIGHTNESS_PX
+        {
+            break;
+        }
+        let bins = length.ceil() as usize;
+        let mut occupied = vec![false; bins];
+        for i in &run {
+            let t = (pixels[*i][0] - mean[0]) * u[0] + (pixels[*i][1] - mean[1]) * u[1] - t_min;
+            occupied[(t.floor() as usize).min(bins - 1)] = true;
+            active[*i] = false;
+        }
+        let at = |t: f64| [mean[0] + u[0] * t, mean[1] + u[1] * t];
+        stretches.push(Stretch {
+            a: at(t_min - 0.5),
+            b: at(t_max + 0.5),
+            confidence: occupied.iter().filter(|o| **o).count() as f64 / bins as f64,
+            half_width,
+        });
+    }
+    // Pixels de canto pertencem aos dois trechos; o segundo trecho os recebe aqui.
+    let explained = pixels
+        .iter()
+        .zip(&active)
+        .filter(|(p, on)| {
+            !**on
+                || stretches
+                    .iter()
+                    .any(|s| distance_to_segment(**p, s.a, s.b) <= tolerance)
+        })
+        .count();
+    if stretches.len() < 2 || (explained as f64) < POLYLINE_MIN_COVERAGE * pixels.len() as f64 {
+        return None;
+    }
+    // Cantos: extremos de trechos vizinhos passam ao cruzamento das duas retas.
+    let snap = 2.0 * tolerance + 2.0;
+    for i in 0..stretches.len() {
+        for j in i + 1..stretches.len() {
+            let Some(corner) = intersection(&stretches[i], &stretches[j]) else {
+                continue;
+            };
+            let near = |p: [f64; 2]| (p[0] - corner[0]).hypot(p[1] - corner[1]) <= snap;
+            for first in [true, false] {
+                for second in [true, false] {
+                    let p = if first {
+                        stretches[i].a
+                    } else {
+                        stretches[i].b
+                    };
+                    let q = if second {
+                        stretches[j].a
+                    } else {
+                        stretches[j].b
+                    };
+                    if near(p) && near(q) {
+                        *(if first {
+                            &mut stretches[i].a
+                        } else {
+                            &mut stretches[i].b
+                        }) = corner;
+                        *(if second {
+                            &mut stretches[j].a
+                        } else {
+                            &mut stretches[j].b
+                        }) = corner;
+                    }
+                }
+            }
+        }
+    }
+    let segments = stretches.len() as u32;
+    Some(
+        stretches
+            .into_iter()
+            .enumerate()
+            .map(|(segment, s)| Proposal {
+                a_px: s.a,
+                b_px: s.b,
+                confidence: s.confidence,
+                half_width_px: s.half_width,
+                shape: ProposalShape::PolylineSegment {
+                    polyline: index,
+                    segment: segment as u32,
+                    segments,
+                    // Ângulo no desenho, eixo Y para cima, em [0, 180).
+                    angle_degrees: (-(s.b[1] - s.a[1]))
+                        .atan2(s.b[0] - s.a[0])
+                        .to_degrees()
+                        .rem_euclid(180.0),
+                },
+            })
+            .collect(),
+    )
+}
+
+fn distance_to_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+    (p[0] - a[0] - t * dx).hypot(p[1] - a[1] - t * dy)
+}
+
+/// Cruzamento das retas de dois trechos; nenhum se forem quase paralelas.
+fn intersection(first: &Stretch, second: &Stretch) -> Option<[f64; 2]> {
+    let d1 = [first.b[0] - first.a[0], first.b[1] - first.a[1]];
+    let d2 = [second.b[0] - second.a[0], second.b[1] - second.a[1]];
+    let cross = d1[0] * d2[1] - d1[1] * d2[0];
+    // Abaixo de cerca de 10 graus o cruzamento é mal condicionado.
+    if cross.abs() < 0.17 * d1[0].hypot(d1[1]) * d2[0].hypot(d2[1]) {
+        return None;
+    }
+    let t = ((second.a[0] - first.a[0]) * d2[1] - (second.a[1] - first.a[1]) * d2[0]) / cross;
+    Some([first.a[0] + d1[0] * t, first.a[1] + d1[1] * t])
 }
 
 /// Arco por ajuste algébrico de círculo, aceito se a faixa for estreita diante do raio.

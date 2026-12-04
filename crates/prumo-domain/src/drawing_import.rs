@@ -266,6 +266,20 @@ pub(crate) fn import_drawing_file(
                                 .rem_euclid(180.0),
                         }
                     }
+                    raster_reference::ProposalShape::PolylineSegment {
+                        polyline,
+                        segment,
+                        segments,
+                        ..
+                    } => raster_reference::ProposalShape::PolylineSegment {
+                        polyline,
+                        segment,
+                        segments,
+                        angle_degrees: (b[1] - a[1])
+                            .atan2(b[0] - a[0])
+                            .to_degrees()
+                            .rem_euclid(180.0),
+                    },
                     raster_reference::ProposalShape::ArcChord {
                         arc,
                         chord,

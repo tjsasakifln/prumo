@@ -237,3 +237,153 @@ fn jpeg_e_png_sao_reconhecidos_pela_assinatura() {
     assert!(decode_image(b"GIF89a").is_err());
     assert!(decode_image(&jpeg[..jpeg.len() / 3]).is_err());
 }
+
+fn polyline_segments(
+    result: &prumo_domain::raster_reference::Vectorization,
+) -> Vec<(u32, f64, [f64; 2], [f64; 2])> {
+    result
+        .proposals
+        .iter()
+        .filter_map(|p| match p.shape {
+            ProposalShape::PolylineSegment {
+                polyline,
+                segments,
+                angle_degrees,
+                ..
+            } => {
+                assert_eq!(segments as usize, result.proposals.len());
+                Some((polyline, angle_degrees, p.a_px, p.b_px))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Ângulo no desenho (Y para cima) do segmento em pixels, em [0, 180).
+fn drawing_angle(a: [f64; 2], b: [f64; 2]) -> f64 {
+    (a[1] - b[1])
+        .atan2(b[0] - a[0])
+        .to_degrees()
+        .rem_euclid(180.0)
+}
+
+#[test]
+fn polilinha_inclinada_com_dois_cantos_vira_trechos_ligados_nos_vertices() {
+    // Três trechos inclinados, nenhum horizontal ou vertical.
+    let vertices = [[30.0, 200.0], [120.0, 60.0], [210.0, 170.0], [300.0, 40.0]];
+    let raster = draw(W, H, |x, y| {
+        vertices
+            .windows(2)
+            .any(|s| to_segment([x, y], s[0], s[1]) <= 1.0)
+    });
+    let result = vectorize(&raster, &options()).unwrap();
+    assert_eq!(result.unrecognized, 0, "{:?}", result.proposals);
+    let segments = polyline_segments(&result);
+    assert_eq!(segments.len(), 3, "{:?}", result.proposals);
+    for pair in vertices.windows(2) {
+        let expected = drawing_angle(pair[0], pair[1]);
+        let found = segments
+            .iter()
+            .find(|(_, angle, _, _)| (angle - expected).abs() < 1.0)
+            .unwrap_or_else(|| panic!("sem trecho a {expected} graus: {segments:?}"));
+        // Cada extremo coincide com um vértice desenhado, dentro de 2 px.
+        for vertex in pair {
+            assert!(
+                close(found.2, *vertex, 2.0) || close(found.3, *vertex, 2.0),
+                "{found:?} longe de {vertex:?}"
+            );
+        }
+    }
+    // Os dois cantos internos são partilhados exatamente por dois trechos.
+    for vertex in &vertices[1..3] {
+        let ends: Vec<[f64; 2]> = segments
+            .iter()
+            .flat_map(|s| [s.2, s.3])
+            .filter(|p| close(*p, *vertex, 2.0))
+            .collect();
+        assert_eq!(ends.len(), 2, "{ends:?}");
+        assert_eq!(ends[0], ends[1], "canto partilhado");
+    }
+    assert!(result.proposals.iter().all(|p| p.confidence > 0.95));
+    assert!(result.proposals.iter().all(|p| p.half_width_px <= 2.0));
+}
+
+#[test]
+fn retangulo_inclinado_vira_contorno_fechado_de_quatro_trechos() {
+    // Retângulo de 160 x 90 px girado 25 graus em torno do centro da imagem.
+    let (cx, cy, angle) = (160.0, 120.0, 25f64.to_radians());
+    let corner = |sx: f64, sy: f64| {
+        let (x, y) = (sx * 80.0, sy * 45.0);
+        [
+            cx + x * angle.cos() - y * angle.sin(),
+            cy + x * angle.sin() + y * angle.cos(),
+        ]
+    };
+    let corners = [
+        corner(-1.0, -1.0),
+        corner(1.0, -1.0),
+        corner(1.0, 1.0),
+        corner(-1.0, 1.0),
+    ];
+    let raster = draw(W, H, |x, y| {
+        (0..4).any(|i| to_segment([x, y], corners[i], corners[(i + 1) % 4]) <= 1.0)
+    });
+    let result = vectorize(&raster, &options()).unwrap();
+    assert_eq!(result.unrecognized, 0, "{:?}", result.proposals);
+    let segments = polyline_segments(&result);
+    assert_eq!(segments.len(), 4, "{:?}", result.proposals);
+    // Contorno fechado: cada vértice desenhado é extremo exato de dois trechos.
+    for vertex in &corners {
+        let ends: Vec<[f64; 2]> = segments
+            .iter()
+            .flat_map(|s| [s.2, s.3])
+            .filter(|p| close(*p, *vertex, 2.0))
+            .collect();
+        assert_eq!(ends.len(), 2, "{vertex:?}: {segments:?}");
+        assert_eq!(ends[0], ends[1]);
+    }
+    // Lados com os comprimentos desenhados, dentro de 2 px.
+    let mut lengths: Vec<f64> = segments
+        .iter()
+        .map(|s| (s.2[0] - s.3[0]).hypot(s.2[1] - s.3[1]))
+        .collect();
+    lengths.sort_by(f64::total_cmp);
+    for (found, expected) in lengths.iter().zip([90.0, 90.0, 160.0, 160.0]) {
+        assert!((found - expected).abs() < 2.0, "{lengths:?}");
+    }
+}
+
+#[test]
+fn rabisco_curvo_e_mancha_nao_viram_polilinha() {
+    // Onda suave e elipse: curvas sem canto, que não são polilinha de trechos retos.
+    let wave = draw(W, H, |x, y| {
+        (20.0..300.0).contains(&x) && (y - (120.0 + 50.0 * (x / 40.0).sin())).abs() <= 1.5
+    });
+    let ellipse = draw(W, H, |x, y| {
+        let r = ((x - 160.0) / 130.0).hypot((y - 120.0) / 70.0);
+        (r - 1.0).abs() <= 0.012
+    });
+    for curve in [wave, ellipse] {
+        let result = vectorize(&curve, &options()).unwrap();
+        assert!(
+            result
+                .proposals
+                .iter()
+                .all(|p| !matches!(p.shape, ProposalShape::PolylineSegment { .. })),
+            "{:?}",
+            result.proposals
+        );
+    }
+    // Losango cheio: área, não traço.
+    let blob = draw(W, H, |x, y| (x - 160.0).abs() + (y - 120.0).abs() <= 60.0);
+    let result = vectorize(&blob, &options()).unwrap();
+    assert!(
+        result
+            .proposals
+            .iter()
+            .all(|p| !matches!(p.shape, ProposalShape::PolylineSegment { .. })),
+        "{:?}",
+        result.proposals
+    );
+    assert!(result.unrecognized >= 1);
+}
