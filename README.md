@@ -1,5 +1,7 @@
 # Prumo
 
+> **In English:** Prumo is a desktop BIM application for structural and building-systems design, written in Rust. Today you can create, save and reopen a BIM project through the UI and through a local MCP server, model parametric columns, beams, trusses, slabs with openings, walls, stairs and ramps, and use plan, section and 3D views with shared selection. Edits go through one domain/revision service with audited undo/redo and a transactional `.prumo` file. Structural analysis, design checks and drawing output are not available yet. Work follows a sequence of 250 issues. Docs below are in Portuguese.
+
 **Estruturas e instalações prediais em um projeto BIM. Modelagem por peças e conexões compreensíveis. Interface e agentes trabalhando sobre o mesmo modelo.**
 
 O Prumo será um sistema profissional brasileiro para conceber, calcular, dimensionar, detalhar, compatibilizar e documentar estruturas e instalações. O objetivo é reduzir o esforço de aprendizagem e de operação, mantendo as hipóteses de engenharia claras, os resultados verificáveis e as entregas coerentes.
