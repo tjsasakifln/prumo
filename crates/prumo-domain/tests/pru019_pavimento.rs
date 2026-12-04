@@ -1032,3 +1032,254 @@ fn copia_vinculada_recusa_apoio_externo_com_localizacao() {
     assert!(error.contains(&p3.to_string()), "{error}");
     assert_eq!(s.p, snapshot);
 }
+
+fn hypothesis_copy(p: &Project, source: Uuid) -> Uuid {
+    let links: Vec<_> = precalculation::state(p)
+        .unwrap()
+        .storey_hypotheses
+        .into_iter()
+        .filter(|l| l.source_id == source)
+        .collect();
+    assert_eq!(links.len(), 1, "uma cópia rastreada por hipótese");
+    links[0].copy_id
+}
+
+fn hypothesis_findings(p: &Project) -> Vec<Uuid> {
+    precalculation::review(p)
+        .unwrap()
+        .findings
+        .into_iter()
+        .filter(|f| f.code == "linked_copy_hypothesis_outdated")
+        .filter_map(|f| f.entity_id)
+        .collect()
+}
+
+fn put_support(s: &mut Storey, support: NodeSupport) {
+    edit(
+        &mut s.p,
+        ModelEdit::EditPrecalculation {
+            command: PrecalculationEdit::PutSupport { support },
+        },
+    );
+}
+
+fn lowest_node(p: &Project, object: Uuid) -> Uuid {
+    record(p, object)
+        .node_ids
+        .into_iter()
+        .min_by(|a, b| node_z(p, *a).total_cmp(&node_z(p, *b)))
+        .unwrap()
+}
+
+/// Apoios, liberações e cargas da cópia vinculada seguem a origem na atualização
+/// explícita: hipótese alterada, criada e removida. A hipótese editada na cópia
+/// permanece distinta e a revisão aponta cada diferença antes da atualização.
+#[test]
+fn copia_vinculada_acompanha_apoios_liberacoes_e_cargas_e_preserva_excecao() {
+    let mut s = storey();
+    let ids = selection(&s);
+    copy_with_link(&mut s, ids.clone(), true).unwrap();
+    let before = precalculation::state(&s.p).unwrap();
+    assert_eq!(before.storey_hypotheses.len(), 3, "apoio, liberação e ação");
+    assert!(hypothesis_findings(&s.p).is_empty());
+
+    let p1_base = lowest_node(&s.p, s.columns[0]);
+    let source_support = before
+        .supports
+        .iter()
+        .find(|x| x.node_id == p1_base)
+        .unwrap()
+        .clone();
+    let copy_support = hypothesis_copy(&s.p, source_support.id);
+    let copy_support_node = before
+        .supports
+        .iter()
+        .find(|x| x.id == copy_support)
+        .unwrap()
+        .node_id;
+    assert_eq!(
+        copy_support_node,
+        lowest_node(&s.p, linked_copy_of(&s.p, s.columns[0]))
+    );
+    let beam_member = record(&s.p, s.beam).member_ids[0];
+    let source_release = before
+        .releases
+        .iter()
+        .find(|x| x.member_id == beam_member)
+        .unwrap()
+        .clone();
+    let copy_release = hypothesis_copy(&s.p, source_release.id);
+    let source_action = s.p.model.actions[0].clone();
+    let copy_action = hypothesis_copy(&s.p, source_action.id);
+
+    // Origem: apoio passa a articulado, liberação muda, carga muda e P2 ganha apoio.
+    let mut pinned = source_support.clone();
+    for freedom in &mut pinned.freedoms[3..] {
+        *freedom = Freedom::Free {};
+    }
+    pinned.justification = "Articulação na fundação".into();
+    put_support(&mut s, pinned.clone());
+    let mut release = source_release.clone();
+    release.freedoms[3] = Freedom::Free {};
+    edit(
+        &mut s.p,
+        ModelEdit::EditPrecalculation {
+            command: PrecalculationEdit::PutRelease { release },
+        },
+    );
+    edit(
+        &mut s.p,
+        ModelEdit::SetNodalAction {
+            action_id: source_action.id,
+            action: NodalActionInput {
+                name: source_action.name.clone(),
+                application_node_id: source_action.application_node_id,
+                force: ForceInput {
+                    values: [0., 0., -20.],
+                    unit: ForceUnit::Kilonewton,
+                },
+                couple: MomentInput {
+                    values: [0.; 3],
+                    unit: MomentUnit::NewtonMetre,
+                },
+                frame: source_action.frame.clone(),
+            },
+        },
+    );
+    let p2_base = lowest_node(&s.p, s.columns[1]);
+    let new_support = NodeSupport {
+        id: Uuid::new_v4(),
+        node_id: p2_base,
+        ..source_support.clone()
+    };
+    put_support(&mut s, new_support.clone());
+
+    // Antes da atualização a cópia não muda, e a revisão localiza as quatro diferenças.
+    let stale = precalculation::state(&s.p).unwrap();
+    assert_eq!(
+        stale.supports.iter().find(|x| x.id == copy_support),
+        before.supports.iter().find(|x| x.id == copy_support)
+    );
+    let copy_p2_base = lowest_node(&s.p, linked_copy_of(&s.p, s.columns[1]));
+    let mut found = hypothesis_findings(&s.p);
+    found.sort();
+    let mut expected = vec![copy_support, copy_release, copy_action, copy_p2_base];
+    expected.sort();
+    assert_eq!(found, expected);
+    assert!(
+        stale.storey_hypotheses.iter().all(|l| !l.overridden),
+        "editar a origem não cria exceção na cópia"
+    );
+
+    refresh(&mut s, ids.clone()).unwrap();
+    let synced = precalculation::state(&s.p).unwrap();
+    let support = synced
+        .supports
+        .iter()
+        .find(|x| x.id == copy_support)
+        .unwrap();
+    assert_eq!(support.node_id, copy_support_node);
+    assert_eq!(support.freedoms, pinned.freedoms);
+    assert_eq!(support.justification, pinned.justification);
+    let release = synced
+        .releases
+        .iter()
+        .find(|x| x.id == copy_release)
+        .unwrap();
+    assert_eq!(release.freedoms[3], Freedom::Free {});
+    assert_ne!(release.member_id, beam_member);
+    let source_now = s.p.model.actions.iter().find(|a| a.id == source_action.id);
+    let action = s.p.model.actions.iter().find(|a| a.id == copy_action);
+    assert_eq!(action.unwrap().force, source_now.unwrap().force);
+    assert_ne!(action.unwrap().force, source_action.force);
+    assert_ne!(
+        action.unwrap().application_node_id,
+        source_action.application_node_id
+    );
+    let created = hypothesis_copy(&s.p, new_support.id);
+    let created = synced.supports.iter().find(|x| x.id == created).unwrap();
+    assert_eq!(created.node_id, copy_p2_base);
+    assert_eq!(created.freedoms, new_support.freedoms);
+    assert_eq!(synced.supports.len(), before.supports.len() + 2);
+    assert!(hypothesis_findings(&s.p).is_empty());
+
+    // Atualizar de novo não altera nem duplica hipóteses.
+    let actions = s.p.model.actions.clone();
+    refresh(&mut s, ids.clone()).unwrap();
+    assert_eq!(precalculation::state(&s.p).unwrap(), synced);
+    assert_eq!(s.p.model.actions, actions);
+
+    // Exceção local: o apoio da cópia é editado diretamente e deixa de seguir a origem.
+    let mut local = support.clone();
+    local.justification = "Decisão própria do pavimento superior".into();
+    put_support(&mut s, local.clone());
+    let link = |p: &Project, copy: Uuid| {
+        precalculation::state(p)
+            .unwrap()
+            .storey_hypotheses
+            .into_iter()
+            .find(|l| l.copy_id == copy)
+    };
+    assert!(link(&s.p, copy_support).unwrap().overridden);
+    assert!(!link(&s.p, copy_release).unwrap().overridden);
+    put_support(&mut s, source_support.clone());
+    edit(
+        &mut s.p,
+        ModelEdit::EditPrecalculation {
+            command: PrecalculationEdit::RemoveRelease {
+                id: source_release.id,
+            },
+        },
+    );
+    assert_eq!(hypothesis_findings(&s.p), vec![copy_release]);
+    refresh(&mut s, ids).unwrap();
+    let last = precalculation::state(&s.p).unwrap();
+    assert_eq!(
+        last.supports.iter().find(|x| x.id == copy_support),
+        Some(&local),
+        "a exceção local não é sobrescrita"
+    );
+    assert!(last.releases.iter().all(|x| x.id != copy_release));
+    assert!(link(&s.p, copy_release).is_none());
+    assert!(hypothesis_findings(&s.p).is_empty());
+}
+
+/// Remover diretamente a hipótese da cópia é exceção local: ela não é recriada.
+#[test]
+fn hipotese_removida_na_copia_vinculada_nao_e_recriada() {
+    let mut s = storey();
+    let ids = selection(&s);
+    copy_with_link(&mut s, ids.clone(), true).unwrap();
+    let before = precalculation::state(&s.p).unwrap();
+    let p1_base = lowest_node(&s.p, s.columns[0]);
+    let source = before
+        .supports
+        .iter()
+        .find(|x| x.node_id == p1_base)
+        .unwrap();
+    let copy = hypothesis_copy(&s.p, source.id);
+    edit(
+        &mut s.p,
+        ModelEdit::EditPrecalculation {
+            command: PrecalculationEdit::RemoveSupport { id: copy },
+        },
+    );
+    refresh(&mut s, ids).unwrap();
+    let state = precalculation::state(&s.p).unwrap();
+    assert_eq!(state.supports.len(), before.supports.len() - 1);
+    assert!(hypothesis_findings(&s.p).is_empty());
+}
+
+/// A cópia sem vínculo não rastreia hipóteses nem é atualizada.
+#[test]
+fn copia_sem_vinculo_nao_rastreia_hipoteses() {
+    let mut s = storey();
+    let ids = selection(&s);
+    copy(&mut s, ids).unwrap();
+    assert!(
+        precalculation::state(&s.p)
+            .unwrap()
+            .storey_hypotheses
+            .is_empty()
+    );
+}

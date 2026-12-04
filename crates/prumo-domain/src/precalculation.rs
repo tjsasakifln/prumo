@@ -318,6 +318,9 @@ pub struct PrecalculationState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ifc_history: Vec<IfcReference>,
     pub instances: Vec<Instance>,
+    /// Hipóteses replicadas por cópia de pavimento vinculada, com a origem de cada uma.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub storey_hypotheses: Vec<crate::storey_copy::StoreyHypothesisLink>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub starters: Vec<crate::starter::StarterRecord>,
     /// Leitura direta do arquivo IFC atual de cada referência.
@@ -540,9 +543,15 @@ pub(crate) fn mark_local_instance_edits(
         return Ok(());
     }
     let mut saved = state(after)?;
+    let mut changed = !saved.storey_hypotheses.is_empty()
+        && crate::storey_copy::mark_local_hypothesis_edits(
+            before,
+            &state(before)?,
+            after,
+            &mut saved,
+        );
     let before_objects: BTreeMap<_, _> = before.objects.iter().map(|o| (o.id, o)).collect();
     let after_objects: BTreeMap<_, _> = after.objects.iter().map(|o| (o.id, o)).collect();
-    let mut changed = false;
     for item in &mut saved.instances {
         if item.linked
             && !item.overridden
@@ -1923,7 +1932,9 @@ pub fn apply(
                 return Err(DomainError::UnknownReference(*missing));
             }
             // Cópias de pavimento recriam o gerador paramétrico no nível de destino.
-            crate::storey_copy::refresh_storey_copies(project, &state, &selected, actor, revision)?;
+            crate::storey_copy::refresh_storey_copies(
+                project, &mut state, &selected, actor, revision,
+            )?;
             for instance in state.instances.iter().filter(|item| {
                 item.linked
                     && !item.overridden
@@ -2050,7 +2061,30 @@ pub fn review(project: &Project) -> Result<Review, DomainError> {
         }
     }
     match crate::storey_copy::linked_status(project, &state)? {
-        crate::storey_copy::LinkedStatus::Stale(pairs) => {
+        crate::storey_copy::LinkedStatus::Stale(pairs, hypotheses) => {
+            for change in hypotheses {
+                let kind = change.kind.label();
+                let explanation = match (change.source_id, change.copy_id) {
+                    (Some(source), Some(_)) => format!(
+                        "Cópia vinculada: a hipótese de {kind} difere da hipótese atual da origem {source}."
+                    ),
+                    (Some(source), None) => format!(
+                        "Cópia vinculada: a hipótese de {kind} {source} existe na origem e ainda não existe na cópia."
+                    ),
+                    (None, _) => format!(
+                        "Cópia vinculada: a hipótese de {kind} não existe mais na origem e permanece na cópia."
+                    ),
+                };
+                findings.push(Finding {
+                    stage: "vínculos".into(),
+                    code: "linked_copy_hypothesis_outdated".into(),
+                    severity: Severity::Warning,
+                    entity_id: Some(change.copy_id.unwrap_or(change.anchor_id)),
+                    explanation,
+                    consequence: "A hipótese mecânica do pavimento copiado difere da origem até a atualização explícita.".into(),
+                    suggested_action: "Atualize as cópias vinculadas, ou edite a hipótese da cópia para registrá-la como exceção local.".into(),
+                });
+            }
             for (source, copy) in pairs {
                 findings.push(Finding {
                     stage: "geometria".into(),

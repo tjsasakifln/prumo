@@ -1084,6 +1084,20 @@ impl PrecalculationPanel {
                 ));
             }
         }
+        if let Ok(saved) = precalculation::state(project)
+            && !saved.storey_hypotheses.is_empty()
+        {
+            let local = saved
+                .storey_hypotheses
+                .iter()
+                .filter(|item| item.overridden)
+                .count();
+            ui.label(format!(
+                "Apoios, liberações, ligações rígidas e cargas de cópias vinculadas: {} acompanham a origem na atualização; {} com exceção local preservada.",
+                saved.storey_hypotheses.len() - local,
+                local
+            ));
+        }
         ui.label("A prévia indica cada objeto afetado e eventuais resultados invalidados. Confira e aplique no painel de transações, no início da página. Desfazer permanece disponível no histórico.");
     }
 

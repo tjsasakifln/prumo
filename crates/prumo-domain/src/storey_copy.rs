@@ -10,9 +10,14 @@
 //! Com vínculo paramétrico, cada cópia guarda os níveis e o lote de origem. A
 //! atualização explícita recria o gerador da origem no nível de destino, nas
 //! mesmas identidades da cópia, e preserva as cópias com exceção local.
+//!
+//! Apoios, liberações, ligações rígidas e ações da cópia vinculada guardam a
+//! hipótese de origem. A mesma atualização explícita leva à cópia a hipótese
+//! alterada, criada ou removida na origem. Uma hipótese editada ou removida
+//! diretamente na cópia vira exceção local e não é sobrescrita.
 use crate::framing::{self, FramingEdit, FramingInput, MemberPath};
 use crate::layout::{self, LayoutPoint, LevelBinding};
-use crate::model::{ActionFrame, Point3, SourceOrigin};
+use crate::model::{ActionFrame, NodalAction, Point3, SourceOrigin};
 use crate::precalculation::{Instance, MemberRelease, NodeSupport, PrecalculationState, RigidLink};
 use crate::surfaces::{EdgeBehavior, SurfaceSpec};
 use crate::{DomainError, Project, validate_name};
@@ -35,6 +40,51 @@ pub struct StoreyLink {
     pub batch_id: Uuid,
     pub source_level_id: Uuid,
     pub target_level_id: Uuid,
+}
+
+/// Tipo de hipótese mecânica replicada pela cópia de pavimento.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HypothesisKind {
+    Support,
+    Release,
+    RigidLink,
+    Action,
+}
+
+impl HypothesisKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Support => "apoio",
+            Self::Release => "liberação",
+            Self::RigidLink => "ligação rígida",
+            Self::Action => "ação",
+        }
+    }
+}
+
+/// Vínculo entre uma hipótese da origem e a sua cópia em um pavimento vinculado.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreyHypothesisLink {
+    pub batch_id: Uuid,
+    pub kind: HypothesisKind,
+    pub source_id: Uuid,
+    pub copy_id: Uuid,
+    /// Exceção local: a hipótese da cópia foi editada ou removida diretamente.
+    pub overridden: bool,
+}
+
+/// Diferença que a atualização explícita aplica a uma hipótese da cópia.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct HypothesisChange {
+    pub kind: HypothesisKind,
+    /// Hipótese da origem; ausente quando ela foi removida.
+    pub source_id: Option<Uuid>,
+    /// Hipótese existente na cópia; ausente quando será criada.
+    pub copy_id: Option<Uuid>,
+    /// Nó ou barra da cópia que recebe a hipótese.
+    pub anchor_id: Uuid,
 }
 
 pub(crate) struct StoreyCopyInput<'a> {
@@ -638,13 +688,20 @@ pub(crate) fn copy_storey(
         });
     }
     layout::save(project, &layout_state)?;
-    copy_mechanics(project, state, &maps, actor, revision)?;
-    let translation = Point3::try_from([0.0, 0.0, levels.dz])?;
     let link = StoreyLink {
         batch_id: Uuid::new_v4(),
         source_level_id,
         target_level_id,
     };
+    copy_mechanics(
+        project,
+        state,
+        &maps,
+        linked.then_some(link.batch_id),
+        actor,
+        revision,
+    )?;
+    let translation = Point3::try_from([0.0, 0.0, levels.dz])?;
     for (source_id, object_id) in &pairs {
         state.instances.push(Instance {
             source_id: *source_id,
@@ -660,34 +717,43 @@ pub(crate) fn copy_storey(
 }
 
 /// Apoios, liberações, ligações rígidas e ações seguem os nós e barras copiados.
-/// Uma hipótese que liga a seleção a uma entidade externa é recusada.
+/// Uma hipótese que liga a seleção a uma entidade externa é recusada. Com
+/// vínculo paramétrico, cada cópia guarda a hipótese de origem.
 fn copy_mechanics(
     project: &mut Project,
     state: &mut PrecalculationState,
     maps: &Maps,
+    linked_batch: Option<Uuid>,
     actor: &str,
     revision: u64,
 ) -> Result<(), DomainError> {
+    let mut tracked: Vec<(HypothesisKind, Uuid, Uuid)> = Vec::new();
     let supports: Vec<NodeSupport> = state
         .supports
         .iter()
         .filter_map(|s| {
-            maps.nodes.get(&s.node_id).map(|node| NodeSupport {
-                id: Uuid::new_v4(),
-                node_id: *node,
-                ..s.clone()
-            })
+            maps.nodes
+                .get(&s.node_id)
+                .map(|node| NodeSupport {
+                    id: Uuid::new_v4(),
+                    node_id: *node,
+                    ..s.clone()
+                })
+                .inspect(|copy| tracked.push((HypothesisKind::Support, s.id, copy.id)))
         })
         .collect();
     let releases: Vec<MemberRelease> = state
         .releases
         .iter()
         .filter_map(|r| {
-            maps.members.get(&r.member_id).map(|member| MemberRelease {
-                id: Uuid::new_v4(),
-                member_id: *member,
-                ..r.clone()
-            })
+            maps.members
+                .get(&r.member_id)
+                .map(|member| MemberRelease {
+                    id: Uuid::new_v4(),
+                    member_id: *member,
+                    ..r.clone()
+                })
+                .inspect(|copy| tracked.push((HypothesisKind::Release, r.id, copy.id)))
         })
         .collect();
     let mut links: Vec<RigidLink> = Vec::new();
@@ -696,12 +762,16 @@ fn copy_mechanics(
             maps.nodes.get(&link.independent_node_id),
             maps.nodes.get(&link.dependent_node_id),
         ) {
-            (Some(a), Some(b)) => links.push(RigidLink {
-                id: Uuid::new_v4(),
-                independent_node_id: *a,
-                dependent_node_id: *b,
-                justification: link.justification.clone(),
-            }),
+            (Some(a), Some(b)) => {
+                let id = Uuid::new_v4();
+                tracked.push((HypothesisKind::RigidLink, link.id, id));
+                links.push(RigidLink {
+                    id,
+                    independent_node_id: *a,
+                    dependent_node_id: *b,
+                    justification: link.justification.clone(),
+                });
+            }
             (None, None) => {}
             _ => {
                 return Err(invalid(format!(
@@ -721,23 +791,410 @@ fn copy_mechanics(
         .filter(|a| maps.nodes.contains_key(&a.application_node_id))
         .cloned()
         .collect();
-    for mut action in actions {
-        let source_id = action.id;
-        action.id = Uuid::new_v4();
-        action.application_node_id = maps.nodes[&action.application_node_id];
+    for source in actions {
+        let action = source.remapped(maps, Uuid::new_v4())?;
+        tracked.push((HypothesisKind::Action, source.id, action.id));
+        add_action_copy(project, action, source.id, actor, revision)?;
+    }
+    if let Some(batch_id) = linked_batch {
+        state
+            .storey_hypotheses
+            .extend(
+                tracked
+                    .into_iter()
+                    .map(|(kind, source_id, copy_id)| StoreyHypothesisLink {
+                        batch_id,
+                        kind,
+                        source_id,
+                        copy_id,
+                        overridden: false,
+                    }),
+            );
+    }
+    Ok(())
+}
+
+fn add_action_copy(
+    project: &mut Project,
+    action: NodalAction,
+    source_id: Uuid,
+    actor: &str,
+    revision: u64,
+) -> Result<(), DomainError> {
+    let id = action.id;
+    project.model.actions.push(action);
+    crate::model::record_identity(project, id, actor, revision, false)?;
+    record_origin(project, id, source_id)
+}
+
+fn outside(kind: HypothesisKind, id: Uuid, what: &str, entity: Uuid) -> DomainError {
+    invalid(format!(
+        "Hipótese {id} ({}): {what} {entity} da origem não tem correspondente no pavimento copiado. Inclua a peça na cópia ou edite a hipótese da cópia para registrá-la como exceção.",
+        kind.label()
+    ))
+}
+
+/// Hipótese mecânica que acompanha nós e barras de um pavimento copiado.
+trait Hypothesis: Clone + PartialEq {
+    const KIND: HypothesisKind;
+    fn id(&self) -> Uuid;
+    /// Nós ou barras a que a hipótese se prende.
+    fn anchors(&self) -> Vec<Uuid>;
+    /// A mesma hipótese nas identidades da cópia.
+    fn remapped(&self, maps: &Maps, id: Uuid) -> Result<Self, DomainError>;
+    /// Uma hipótese existente já ocupa o lugar da que seria criada.
+    fn occupies(&self, wanted: &Self) -> bool;
+    fn scope(maps: &Maps) -> &BTreeMap<Uuid, Uuid>;
+}
+
+impl Hypothesis for NodeSupport {
+    const KIND: HypothesisKind = HypothesisKind::Support;
+    fn id(&self) -> Uuid {
+        self.id
+    }
+    fn anchors(&self) -> Vec<Uuid> {
+        vec![self.node_id]
+    }
+    fn remapped(&self, maps: &Maps, id: Uuid) -> Result<Self, DomainError> {
+        let node_id = *maps
+            .nodes
+            .get(&self.node_id)
+            .ok_or_else(|| outside(Self::KIND, self.id, "o nó", self.node_id))?;
+        Ok(Self {
+            id,
+            node_id,
+            ..self.clone()
+        })
+    }
+    fn occupies(&self, wanted: &Self) -> bool {
+        self.node_id == wanted.node_id
+    }
+    fn scope(maps: &Maps) -> &BTreeMap<Uuid, Uuid> {
+        &maps.nodes
+    }
+}
+
+impl Hypothesis for MemberRelease {
+    const KIND: HypothesisKind = HypothesisKind::Release;
+    fn id(&self) -> Uuid {
+        self.id
+    }
+    fn anchors(&self) -> Vec<Uuid> {
+        vec![self.member_id]
+    }
+    fn remapped(&self, maps: &Maps, id: Uuid) -> Result<Self, DomainError> {
+        let member_id = *maps
+            .members
+            .get(&self.member_id)
+            .ok_or_else(|| outside(Self::KIND, self.id, "a barra", self.member_id))?;
+        Ok(Self {
+            id,
+            member_id,
+            ..self.clone()
+        })
+    }
+    fn occupies(&self, wanted: &Self) -> bool {
+        self.member_id == wanted.member_id && self.end == wanted.end
+    }
+    fn scope(maps: &Maps) -> &BTreeMap<Uuid, Uuid> {
+        &maps.members
+    }
+}
+
+impl Hypothesis for RigidLink {
+    const KIND: HypothesisKind = HypothesisKind::RigidLink;
+    fn id(&self) -> Uuid {
+        self.id
+    }
+    fn anchors(&self) -> Vec<Uuid> {
+        vec![self.dependent_node_id, self.independent_node_id]
+    }
+    fn remapped(&self, maps: &Maps, id: Uuid) -> Result<Self, DomainError> {
+        let node = |node_id: Uuid| {
+            maps.nodes
+                .get(&node_id)
+                .copied()
+                .ok_or_else(|| outside(Self::KIND, self.id, "o nó", node_id))
+        };
+        Ok(Self {
+            id,
+            independent_node_id: node(self.independent_node_id)?,
+            dependent_node_id: node(self.dependent_node_id)?,
+            justification: self.justification.clone(),
+        })
+    }
+    fn occupies(&self, wanted: &Self) -> bool {
+        let pair = |link: &Self| {
+            let mut ends = [link.independent_node_id, link.dependent_node_id];
+            ends.sort();
+            ends
+        };
+        pair(self) == pair(wanted)
+    }
+    fn scope(maps: &Maps) -> &BTreeMap<Uuid, Uuid> {
+        &maps.nodes
+    }
+}
+
+impl Hypothesis for NodalAction {
+    const KIND: HypothesisKind = HypothesisKind::Action;
+    fn id(&self) -> Uuid {
+        self.id
+    }
+    fn anchors(&self) -> Vec<Uuid> {
+        vec![self.application_node_id]
+    }
+    fn remapped(&self, maps: &Maps, id: Uuid) -> Result<Self, DomainError> {
+        let mut action = self.clone();
+        action.id = id;
+        action.application_node_id = *maps
+            .nodes
+            .get(&self.application_node_id)
+            .ok_or_else(|| outside(Self::KIND, self.id, "o nó", self.application_node_id))?;
         if let ActionFrame::MemberLocal { member_id } = &mut action.frame {
             *member_id = *maps.members.get(member_id).ok_or_else(|| {
                 invalid(format!(
-                    "Ação {source_id}: o referencial local pertence a barra fora da seleção."
+                    "Ação {}: o referencial local pertence a barra fora da seleção.",
+                    self.id
                 ))
             })?;
         }
-        let id = action.id;
-        project.model.actions.push(action);
+        Ok(action)
+    }
+    fn occupies(&self, wanted: &Self) -> bool {
+        // Várias ações podem atuar no mesmo nó; só a ação idêntica ocupa o lugar.
+        let mut same = self.clone();
+        same.id = wanted.id;
+        same == *wanted
+    }
+    fn scope(maps: &Maps) -> &BTreeMap<Uuid, Uuid> {
+        &maps.nodes
+    }
+}
+
+/// Leva às cópias vinculadas de um lote as hipóteses atuais da origem.
+///
+/// `maps` cobre o lote inteiro; `scope` só as peças atualizadas nesta chamada.
+/// Retorna as hipóteses criadas, para registro de identidade pelo chamador.
+fn sync_kind<T: Hypothesis>(
+    items: &mut Vec<T>,
+    links: &mut Vec<StoreyHypothesisLink>,
+    batch_id: Uuid,
+    maps: &Maps,
+    scope: &Maps,
+    removable: bool,
+    changes: &mut Vec<HypothesisChange>,
+) -> Result<Vec<(Uuid, Uuid)>, DomainError> {
+    let scope_map = T::scope(scope);
+    let scope_copies: BTreeSet<Uuid> = scope_map.values().copied().collect();
+    let in_source = |item: &T| item.anchors().iter().any(|a| scope_map.contains_key(a));
+    let in_copy = |item: &T| item.anchors().iter().any(|a| scope_copies.contains(a));
+    let link_of = |links: &[StoreyHypothesisLink], source_id: Uuid| {
+        links
+            .iter()
+            .find(|l| l.batch_id == batch_id && l.kind == T::KIND && l.source_id == source_id)
+            .copied()
+    };
+    let mut created = Vec::new();
+    for source in items.clone() {
+        match link_of(links, source.id()) {
+            Some(link) if link.overridden => {}
+            Some(link) => {
+                // A cópia ausente já foi registrada como exceção ao ser removida.
+                let Some(position) = items.iter().position(|i| i.id() == link.copy_id) else {
+                    continue;
+                };
+                if !in_source(&source) && !in_copy(&items[position]) {
+                    continue;
+                }
+                let wanted = source.remapped(maps, link.copy_id)?;
+                if items[position] != wanted {
+                    changes.push(HypothesisChange {
+                        kind: T::KIND,
+                        source_id: Some(source.id()),
+                        copy_id: Some(link.copy_id),
+                        anchor_id: wanted.anchors()[0],
+                    });
+                    items[position] = wanted;
+                }
+            }
+            None => {
+                if !in_source(&source) {
+                    continue;
+                }
+                let wanted = source.remapped(maps, Uuid::new_v4())?;
+                // Hipótese posta diretamente na cópia prevalece como decisão local.
+                if items.iter().any(|i| i.occupies(&wanted)) {
+                    continue;
+                }
+                changes.push(HypothesisChange {
+                    kind: T::KIND,
+                    source_id: Some(source.id()),
+                    copy_id: None,
+                    anchor_id: wanted.anchors()[0],
+                });
+                links.push(StoreyHypothesisLink {
+                    batch_id,
+                    kind: T::KIND,
+                    source_id: source.id(),
+                    copy_id: wanted.id(),
+                    overridden: false,
+                });
+                created.push((source.id(), wanted.id()));
+                items.push(wanted);
+            }
+        }
+    }
+    if removable {
+        let gone: Vec<StoreyHypothesisLink> = links
+            .iter()
+            .filter(|l| {
+                l.batch_id == batch_id
+                    && l.kind == T::KIND
+                    && !l.overridden
+                    && !items.iter().any(|i| i.id() == l.source_id)
+            })
+            .copied()
+            .collect();
+        for link in gone {
+            let Some(position) = items.iter().position(|i| i.id() == link.copy_id) else {
+                continue;
+            };
+            if !in_copy(&items[position]) {
+                continue;
+            }
+            changes.push(HypothesisChange {
+                kind: T::KIND,
+                source_id: None,
+                copy_id: Some(link.copy_id),
+                anchor_id: items[position].anchors()[0],
+            });
+            items.remove(position);
+            links.retain(|l| *l != link);
+        }
+    }
+    Ok(created)
+}
+
+fn sync_hypotheses(
+    project: &mut Project,
+    state: &mut PrecalculationState,
+    batch_id: Uuid,
+    (maps, scope): (&Maps, &Maps),
+    (actor, revision): (&str, u64),
+    changes: &mut Vec<HypothesisChange>,
+) -> Result<(), DomainError> {
+    let links = &mut state.storey_hypotheses;
+    sync_kind(
+        &mut state.supports,
+        links,
+        batch_id,
+        maps,
+        scope,
+        true,
+        changes,
+    )?;
+    sync_kind(
+        &mut state.releases,
+        links,
+        batch_id,
+        maps,
+        scope,
+        true,
+        changes,
+    )?;
+    sync_kind(
+        &mut state.rigid_links,
+        links,
+        batch_id,
+        maps,
+        scope,
+        true,
+        changes,
+    )?;
+    // Não há comando que remova ação nodal; a identidade da cópia permanece.
+    let created = sync_kind(
+        &mut project.model.actions,
+        links,
+        batch_id,
+        maps,
+        scope,
+        false,
+        changes,
+    )?;
+    for (source_id, id) in created {
         crate::model::record_identity(project, id, actor, revision, false)?;
         record_origin(project, id, source_id)?;
     }
     Ok(())
+}
+
+/// Hipótese atual de uma cópia rastreada, para reconhecer edição local.
+#[derive(PartialEq)]
+enum HypothesisSnapshot {
+    Support(NodeSupport),
+    Release(MemberRelease),
+    RigidLink(RigidLink),
+    Action(NodalAction),
+}
+
+fn hypothesis_snapshot(
+    project: &Project,
+    state: &PrecalculationState,
+    kind: HypothesisKind,
+    id: Uuid,
+) -> Option<HypothesisSnapshot> {
+    match kind {
+        HypothesisKind::Support => state
+            .supports
+            .iter()
+            .find(|i| i.id == id)
+            .cloned()
+            .map(HypothesisSnapshot::Support),
+        HypothesisKind::Release => state
+            .releases
+            .iter()
+            .find(|i| i.id == id)
+            .cloned()
+            .map(HypothesisSnapshot::Release),
+        HypothesisKind::RigidLink => state
+            .rigid_links
+            .iter()
+            .find(|i| i.id == id)
+            .cloned()
+            .map(HypothesisSnapshot::RigidLink),
+        HypothesisKind::Action => project
+            .model
+            .actions
+            .iter()
+            .find(|i| i.id == id)
+            .cloned()
+            .map(HypothesisSnapshot::Action),
+    }
+}
+
+/// Marca como exceção local a hipótese de cópia vinculada editada ou removida
+/// por um comando que não é a atualização explícita. Retorna se algo mudou.
+pub(crate) fn mark_local_hypothesis_edits(
+    before: &Project,
+    before_state: &PrecalculationState,
+    after: &Project,
+    after_state: &mut PrecalculationState,
+) -> bool {
+    let mut links = std::mem::take(&mut after_state.storey_hypotheses);
+    let mut changed = false;
+    for link in links.iter_mut().filter(|l| !l.overridden) {
+        // Hipótese criada neste mesmo comando ainda não tem estado anterior.
+        let Some(old) = hypothesis_snapshot(before, before_state, link.kind, link.copy_id) else {
+            continue;
+        };
+        if hypothesis_snapshot(after, after_state, link.kind, link.copy_id) != Some(old) {
+            link.overridden = true;
+            changed = true;
+        }
+    }
+    after_state.storey_hypotheses = links;
+    changed
 }
 
 /// Atualização de gerador não linear, aplicada depois das peças lineares.
@@ -811,16 +1268,17 @@ fn batch_maps(snapshot: &Project, pairs: &[(Uuid, Uuid)]) -> Result<Maps, Domain
 ///
 /// As origens são lidas de um instantâneo anterior à atualização, como na
 /// atualização de cópias simples: atualizar origem e descendente na mesma
-/// chamada não implica cascata. Nomes das cópias, apoios, liberações, ligações
-/// rígidas e ações já copiados permanecem como estão; uma mudança de
-/// discretização ou de conexão da origem é recusada com a cópia envolvida.
+/// chamada não implica cascata. Os nomes das cópias permanecem como estão; uma
+/// mudança de discretização ou de conexão da origem é recusada com a cópia
+/// envolvida. Apoios, liberações, ligações rígidas e ações das peças
+/// atualizadas seguem a origem, exceto as hipóteses com exceção local.
 pub(crate) fn refresh_storey_copies(
     project: &mut Project,
-    state: &PrecalculationState,
+    state: &mut PrecalculationState,
     selected: &BTreeSet<Uuid>,
     actor: &str,
     revision: u64,
-) -> Result<usize, DomainError> {
+) -> Result<Vec<HypothesisChange>, DomainError> {
     let snapshot = project.clone();
     let mut batches: BTreeMap<Uuid, (StoreyLink, Vec<(Uuid, Uuid)>)> = BTreeMap::new();
     for instance in &state.instances {
@@ -840,8 +1298,9 @@ pub(crate) fn refresh_storey_copies(
         })
         .map(|i| (i.source_id, i.object_id))
         .collect();
+    let mut changes = Vec::new();
     if wanted.is_empty() {
-        return Ok(0);
+        return Ok(changes);
     }
     let order: BTreeMap<Uuid, usize> = snapshot
         .objects
@@ -855,7 +1314,6 @@ pub(crate) fn refresh_storey_copies(
         .filter_map(|o| framing::metadata(o).ok().flatten())
         .flat_map(|r| r.owned_node_ids)
         .collect();
-    let mut refreshed = 0;
     for (link, pairs) in batches.values() {
         let mut todo: Vec<(Uuid, Uuid)> = pairs
             .iter()
@@ -936,7 +1394,6 @@ pub(crate) fn refresh_storey_copies(
                     )));
                 }
             }
-            refreshed += 1;
         }
         node_positions.sort_by_key(|(id, _)| *id);
         node_positions.dedup_by_key(|(id, _)| *id);
@@ -979,8 +1436,24 @@ pub(crate) fn refresh_storey_copies(
         for (source_id, copy_id) in pairs.iter().filter(|p| wanted.contains(p)) {
             copy_assignments_from(project, &snapshot, *source_id, *copy_id)?;
         }
+        // As identidades de nós e barras são lidas depois da atualização das peças.
+        let refreshed: Vec<(Uuid, Uuid)> = pairs
+            .iter()
+            .copied()
+            .filter(|pair| wanted.contains(pair))
+            .collect();
+        let maps = batch_maps(project, pairs)?;
+        let scope = batch_maps(project, &refreshed)?;
+        sync_hypotheses(
+            project,
+            state,
+            link.batch_id,
+            (&maps, &scope),
+            (actor, revision),
+            &mut changes,
+        )?;
     }
-    Ok(refreshed)
+    Ok(changes)
 }
 
 /// Copia as atribuições de catálogo do instantâneo da origem para a cópia atual.
@@ -1014,8 +1487,8 @@ fn copy_assignments_from(
 
 /// Situação das cópias de pavimento vinculadas diante das origens atuais.
 pub(crate) enum LinkedStatus {
-    /// Cópias que a atualização explícita alteraria, com a origem correspondente.
-    Stale(Vec<(Uuid, Uuid)>),
+    /// Cópias e hipóteses que a atualização explícita alteraria, com a origem correspondente.
+    Stale(Vec<(Uuid, Uuid)>, Vec<HypothesisChange>),
     /// A atualização seria recusada; o motivo localiza a cópia.
     Blocked(String),
 }
@@ -1032,15 +1505,22 @@ pub(crate) fn linked_status(
         .map(|i| (i.source_id, i.object_id))
         .collect();
     if pairs.is_empty() {
-        return Ok(LinkedStatus::Stale(vec![]));
+        return Ok(LinkedStatus::Stale(vec![], vec![]));
     }
     let selected: BTreeSet<Uuid> = pairs.iter().map(|(source, _)| *source).collect();
     let mut candidate = project.clone();
     let revision = project.revision.saturating_add(1);
-    if let Err(error) = refresh_storey_copies(&mut candidate, state, &selected, "revisao", revision)
-    {
-        return Ok(LinkedStatus::Blocked(error.to_string()));
-    }
+    let mut candidate_state = state.clone();
+    let changes = match refresh_storey_copies(
+        &mut candidate,
+        &mut candidate_state,
+        &selected,
+        "revisao",
+        revision,
+    ) {
+        Ok(changes) => changes,
+        Err(error) => return Ok(LinkedStatus::Blocked(error.to_string())),
+    };
     let stale = pairs
         .into_iter()
         .filter(|(_, copy)| {
@@ -1048,5 +1528,5 @@ pub(crate) fn linked_status(
                 != candidate.objects.iter().find(|o| o.id == *copy)
         })
         .collect();
-    Ok(LinkedStatus::Stale(stale))
+    Ok(LinkedStatus::Stale(stale, changes))
 }

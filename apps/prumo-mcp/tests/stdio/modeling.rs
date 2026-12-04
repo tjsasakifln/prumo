@@ -949,6 +949,81 @@ async fn copy_level_over_mcp_creates_traced_copies_and_reopens() {
     assert_eq!(record.input.sections[0].section_id, wide);
     assert_eq!(object.start_m.as_array(), [0.0, 0.0, 6.0]);
     assert_eq!(object.end_m.as_array(), [0.0, 0.0, 9.0]);
+
+    // Hipótese nova na origem: a revisão aponta a diferença no nó da cópia
+    // vinculada e a mesma atualização explícita cria o apoio correspondente.
+    let revision = refreshed.revision;
+    let node_of = |id: Uuid| {
+        let object = refreshed.objects.iter().find(|o| o.id == id).unwrap();
+        prumo_domain::framing::metadata(object)
+            .unwrap()
+            .unwrap()
+            .node_ids[0]
+    };
+    let (source_node, linked_node) = (node_of(copy.id), node_of(linked_id));
+    let support = Uuid::new_v4();
+    let edited = wire_call(
+        &mut client,
+        "prumo.model.edit",
+        json!({"expected_revision":revision,"edit":{"edit":"edit_precalculation",
+            "command":{"operation":"put_support","support":{"id":support,"node_id":source_node,
+                "rotation_to_engineering":[[1.0,0.0,0.0],[0.0,1.0,0.0],[0.0,0.0,1.0]],
+                "freedoms":[{"kind":"fixed"},{"kind":"fixed"},{"kind":"fixed"},
+                    {"kind":"free"},{"kind":"free"},{"kind":"free"}],
+                "justification":"Articulação de prova"}}}}),
+    )
+    .await;
+    let revision = edited["project"]["revision"].as_u64().unwrap();
+    let review = wire_call(&mut client, "prumo.precalculation.review", json!({})).await;
+    assert!(
+        review["review"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| {
+                f["code"] == "linked_copy_hypothesis_outdated"
+                    && f["entity_id"] == json!(linked_node)
+            }),
+        "{review}"
+    );
+    wire_call(
+        &mut client,
+        "prumo.model.edit",
+        json!({"expected_revision":revision,"edit":{"edit":"edit_precalculation",
+            "command":{"operation":"refresh_linked_copies","source_ids":[copy.id]}}}),
+    )
+    .await;
+    let state = wire_call(&mut client, "prumo.precalculation.read", json!({})).await;
+    let tracked = state["state"]["storey_hypotheses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["source_id"] == json!(support))
+        .unwrap_or_else(|| panic!("{state}"))
+        .clone();
+    assert_eq!(tracked["kind"], "support");
+    assert_eq!(tracked["overridden"], false);
+    assert!(
+        state["state"]["supports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| {
+                s["id"] == tracked["copy_id"]
+                    && s["node_id"] == json!(linked_node)
+                    && s["justification"] == "Articulação de prova"
+            }),
+        "{state}"
+    );
+    let review = wire_call(&mut client, "prumo.precalculation.review", json!({})).await;
+    assert!(
+        !review["review"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"].as_str().unwrap().starts_with("linked_copy")),
+        "{review}"
+    );
     assert_ne!(last, json!(null));
 }
 
