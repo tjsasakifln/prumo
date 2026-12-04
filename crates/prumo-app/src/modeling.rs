@@ -45,6 +45,24 @@ pub struct CatalogueMaterialReport {
 }
 
 impl ProjectService {
+    pub fn precalculation_state(&self) -> Result<serde_json::Value, AppError> {
+        let project = self.read()?;
+        let snapshot = prumo_domain::canonical::model_snapshot(&project).map_err(invalid_input)?;
+        let state = prumo_domain::precalculation::state(&project).map_err(invalid_input)?;
+        let ifc_reviews = prumo_domain::precalculation::ifc_reference_reviews(&project, &state);
+        Ok(
+            serde_json::json!({"project_id":project.id,"revision":project.revision,
+            "snapshot_sha256":snapshot.sha256,"state":state,"ifc_reviews":ifc_reviews}),
+        )
+    }
+
+    pub fn precalculation_review(&self) -> Result<serde_json::Value, AppError> {
+        let project = self.read()?;
+        let snapshot = prumo_domain::canonical::model_snapshot(&project).map_err(invalid_input)?;
+        let report = prumo_domain::precalculation::review(&project).map_err(invalid_input)?;
+        Ok(serde_json::json!({"snapshot_sha256":snapshot.sha256,"review":report}))
+    }
+
     pub fn catalogue_view(&self) -> Result<CatalogueView, AppError> {
         let project = self.read()?;
         let snapshot = prumo_domain::canonical::model_snapshot(&project).map_err(invalid_input)?;

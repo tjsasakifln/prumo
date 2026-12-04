@@ -13,14 +13,22 @@ pub mod canonical;
 pub mod catalogue;
 pub mod components;
 pub mod dependencies;
+pub mod drawing_import;
+pub mod dxf_reference;
 pub mod framing;
 pub mod geometry;
 pub mod identity;
+pub mod ifc_reader;
 pub mod layout;
 pub mod model;
 mod numeric;
+pub mod pdf_reference;
+pub mod precalculation;
+pub mod raster_reference;
 pub mod registry;
+pub mod starter;
 pub mod storage;
+pub mod storey_copy;
 pub mod surfaces;
 pub mod transactions;
 pub mod units;
@@ -409,7 +417,8 @@ impl Project {
         layout::validate_project(self)?;
         framing::validate_project(self)?;
         surfaces::validate_project(self)?;
-        assemblies::validate_project(self)
+        assemblies::validate_project(self)?;
+        precalculation::validate_project(self)
     }
 }
 

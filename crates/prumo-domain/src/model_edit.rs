@@ -132,7 +132,17 @@ pub fn apply_model_edit(
         .ok_or(DomainError::InvalidHistory)?;
     let before = active_values(project)?;
     let mut candidate = project.clone();
+    let track_instance_override = !matches!(
+        &edit,
+        ModelEdit::ChangeEngineeringFrame { .. }
+            | ModelEdit::EditPrecalculation {
+                command: crate::precalculation::PrecalculationEdit::RefreshLinkedCopies { .. }
+            }
+    );
     edit_inner(&mut candidate, edit, actor, revision)?;
+    if track_instance_override {
+        crate::precalculation::mark_local_instance_edits(project, &mut candidate)?;
+    }
     candidate.validate_model_contents(revision)?;
     let after = active_values(&candidate)?;
     let mut change = ModelChange::default();
@@ -149,6 +159,7 @@ pub fn apply_model_edit(
         }
     }
     if project.units != candidate.units
+        || project.extensions != candidate.extensions
         || project.model.engineering_frame != candidate.model.engineering_frame
         || project.model.georeference != candidate.model.georeference
     {
@@ -165,6 +176,9 @@ fn edit_inner(
     revision: u64,
 ) -> Result<(), DomainError> {
     match edit {
+        ModelEdit::EditPrecalculation { command } => {
+            crate::precalculation::apply(project, command, actor, revision)?;
+        }
         ModelEdit::EditLayout { command } => {
             crate::layout::apply(project, command, actor, revision)?;
         }
@@ -459,6 +473,7 @@ fn edit_inner(
                 * (Vector3::from(old.origin_world_m.as_array())
                     - Vector3::from(frame.origin_world_m.as_array()));
             transform_all(project, rotation, translation)?;
+            crate::precalculation::rebase_mechanical_coordinates(project, rotation)?;
             project.model.engineering_frame = frame;
         }
         ModelEdit::SetGeoreference { georeference } => project.model.georeference = georeference,

@@ -1,0 +1,5 @@
+# Referências importadas são conferidas byte a byte (SHA-256 do original preservado).
+# A conversão automática de fim de linha no checkout do Windows alteraria esses bytes.
+*.dxf -text
+*.ifc -text
+*.pdf binary
