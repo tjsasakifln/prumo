@@ -582,7 +582,9 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
                 "local_refinement_factor":{"type":"number","exclusiveMinimum":0,"maximum":1},
                 "grading":{"type":"number","exclusiveMinimum":0},
                 "formulation":{"type":"string","enum":["mitc4","full_integration_locking_study"]},
-                "drilling_factor":{"type":"number","minimum":1e-8,"maximum":1}
+                "drilling_factor":{"type":"number","minimum":1e-8,"maximum":1},
+                "support_connection":{"type":"string","enum":["node","section"],
+                    "description":"node (padrão): a barra de apoio toca a malha num único nó (momento concentrado, rotação singular). section: os nós da malha dentro da seção retangular ou circular da barra perpendicular à superfície seguem o nó da barra por vínculos rígidos explícitos (eliminação exata), listados no resumo da malha."}
             }},
             "diaphragm_max_deformation_ratio":{"type":"number","exclusiveMinimum":0,
                 "description":"Critério de uso do diafragma rígido: razão máxima entre a deformação estimada da laje no plano e o deslocamento lateral. Padrão 0,1 (triagem do Prumo, não normativa)."},

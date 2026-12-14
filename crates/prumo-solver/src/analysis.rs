@@ -1935,6 +1935,62 @@ fn solve(
                 diagnostics.push(diagnostic(Severity::Warning, "shear_locking_suspected", format!("Caso '{}', região '{}': energia de cisalhamento transversal {:.3e} J é {:.0} % da energia de flexão e cisalhamento numa região delgada; há indício de travamento. Resultados da região não são aceitáveis.", case.id, region.region, region.shear_energy_j, 100.0 * region.shear_energy_j / (region.bending_energy_j + region.shear_energy_j))));
             }
         }
+        // Flexible and semi-rigid floors: distortion relative to the rigid motion.
+        for (k, d) in plan.diaphragms.iter().enumerate() {
+            if d.kind == crate::coupling::DiaphragmKind::Rigid {
+                continue;
+            }
+            let points: Vec<Vector3<f64>> =
+                d.node_indices.iter().map(|i| model.positions[*i]).collect();
+            let moved: Vec<[f64; 2]> = d
+                .node_indices
+                .iter()
+                .map(|i| {
+                    let v = node_displacement(*i);
+                    [v[0], v[1]]
+                })
+                .collect();
+            let distortion = crate::constraints::in_plane_distortion(&case.id, &points, &moved);
+            let limit = d
+                .in_plane
+                .as_ref()
+                .map_or(crate::constraints::DEFAULT_DISTORTION_LIMIT, |p| {
+                    p.max_deformation_ratio
+                });
+            let (severity, code) = if distortion.ratio > limit {
+                (Severity::Warning, "rigid_hypothesis_would_hide_deformation")
+            } else {
+                (Severity::Information, "in_plane_distortion")
+            };
+            let mut message = diagnostic(
+                severity,
+                code,
+                format!(
+                    "Caso '{}', diafragma '{}': deslocamento no plano até {:.3e} m e afastamento máximo {:.3e} m do melhor movimento rígido (razão {:.3}, limite {:.3}).{}",
+                    case.id,
+                    d.id,
+                    distortion.max_in_plane_displacement_m,
+                    distortion.max_deviation_from_rigid_m,
+                    distortion.ratio,
+                    limit,
+                    if distortion.ratio > limit {
+                        " Um diafragma rígido eliminaria essa deformação."
+                    } else {
+                        ""
+                    }
+                ),
+            );
+            message.constraint = Some(d.id.clone());
+            message.node = Some(d.master_label.clone());
+            diagnostics.push(message);
+            if let Some(report) = result
+                .coupling
+                .as_mut()
+                .and_then(|c| c.diaphragms.get_mut(k))
+            {
+                report.in_plane_distortion.push(distortion);
+            }
+        }
         cases.push(CaseResult {
             id: case.id.clone(),
             displacements,

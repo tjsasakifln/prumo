@@ -12,6 +12,7 @@ use crate::analysis::{LinearAnalysisOptions, TranslationIssue};
 use crate::{AccessMode, AccessScope, AppError, ProjectService, invalid_input};
 use prumo_domain::Project;
 use prumo_domain::canonical::{hash_bytes, model_snapshot};
+use prumo_domain::catalogue::{CatalogPayload, ProjectCatalogue, SectionShape, project_catalogue};
 use prumo_domain::dependencies::{SourceKey, record_linear_analysis};
 use prumo_domain::surfaces::{self, EdgeBehavior, LocalPoint, SurfaceKind};
 use prumo_solver as solver;
@@ -48,6 +49,29 @@ pub struct SurfaceMeshOptions {
     /// Penalidade de giro no plano α (γ = α·G·t), hipótese declarada.
     #[serde(default = "default_drilling")]
     pub drilling_factor: f64,
+    /// Ligação da superfície às barras que a apoiam (PRU-024): por um único
+    /// nó (padrão da PRU-023) ou pela seção da barra, com vínculos rígidos
+    /// explícitos entre o nó da barra e os nós da malha dentro da seção.
+    #[serde(default, skip_serializing_if = "SupportConnection::is_node")]
+    pub support_connection: SupportConnection,
+}
+
+/// Como a barra de apoio se liga à malha da superfície.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportConnection {
+    /// Um nó compartilhado: momento concentrado numa placa (rotação singular).
+    #[default]
+    Node,
+    /// Região rígida do tamanho da seção: os nós da malha dentro da seção da
+    /// barra seguem o nó da barra por vínculos rígidos (eliminação exata).
+    Section,
+}
+
+impl SupportConnection {
+    fn is_node(&self) -> bool {
+        *self == Self::Node
+    }
 }
 
 fn default_factor() -> f64 {
@@ -69,6 +93,7 @@ impl Default for SurfaceMeshOptions {
             grading: default_grading(),
             formulation: solver::ShellFormulation::Mitc4,
             drilling_factor: default_drilling(),
+            support_connection: SupportConnection::Node,
         }
     }
 }
@@ -78,6 +103,20 @@ impl Default for SurfaceMeshOptions {
 pub struct SharedNode {
     pub support_object_id: Uuid,
     pub analytical_node_id: Uuid,
+}
+
+/// Ligação pela seção (PRU-024): nós da malha vinculados rigidamente ao nó
+/// da barra de apoio, com o contorno da seção no plano local da superfície.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SectionLinkSummary {
+    pub support_object_id: Uuid,
+    pub analytical_node_id: Uuid,
+    pub section_id: Uuid,
+    /// `rectangle` ou `circle` (polígono de oito vértices na malha).
+    pub shape: String,
+    pub linked_nodes: usize,
+    pub footprint_local_m: Vec<[f64; 2]>,
 }
 
 /// Malha gerada para uma superfície, com a qualidade medida.
@@ -101,6 +140,8 @@ pub struct SurfaceMeshSummary {
     pub area_error: f64,
     pub refinement_features: usize,
     pub shared_nodes: Vec<SharedNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub section_links: Vec<SectionLinkSummary>,
     /// Quadriláteros no plano local (u, v) da superfície, para desenho.
     pub outline_quads_local_m: Vec<[[f64; 2]; 4]>,
 }
@@ -108,6 +149,8 @@ pub struct SurfaceMeshSummary {
 pub(crate) struct SurfaceTranslation {
     pub nodes: Vec<solver::Node>,
     pub shells: Vec<solver::Shell>,
+    /// Vínculos rígidos da ligação pela seção, explícitos no contrato do motor.
+    pub links: Vec<solver::RigidLink>,
     pub summaries: Vec<SurfaceMeshSummary>,
     /// Raio fixo das regiões singulares, igual em todos os níveis de refinamento.
     pub singular_radius_m: Option<f64>,
@@ -149,8 +192,14 @@ pub(crate) fn translate_surfaces(
     let mut out = SurfaceTranslation {
         nodes: Vec::new(),
         shells: Vec::new(),
+        links: Vec::new(),
         summaries: Vec::new(),
         singular_radius_m: None,
+    };
+    let catalogue = if mesh_options.support_connection == SupportConnection::Section {
+        Some(project_catalogue(project).map_err(invalid_input)?)
+    } else {
+        None
     };
     let mut radius: f64 = 0.0;
     for object in &project.objects {
@@ -202,6 +251,8 @@ pub(crate) fn translate_surfaces(
         let preview = surfaces::preview(project, spec).map_err(invalid_input)?;
         let mut hard_points = Vec::new();
         let mut shared = Vec::new();
+        let mut corner_ids = BTreeSet::new();
+        let mut footprints: Vec<(Uuid, Uuid, Footprint)> = Vec::new();
         for (support, contact) in spec.supports.iter().zip(&preview.supports) {
             if !contact.material_present {
                 issues.push(issue("surface_support_outside_material", format!("O apoio da superfície '{}' na peça {} está sem material (abertura); não há ligação.", spec.name, support.object_id), &[object.id, support.object_id]));
@@ -213,27 +264,27 @@ pub(crate) fn translate_surfaces(
                 .point(support.point, 0.0)
                 .map_err(invalid_input)?
                 .as_array();
-            let node = project
+            let framing = project
                 .objects
                 .iter()
                 .find(|o| o.id == support.object_id)
                 .map(prumo_domain::framing::metadata)
                 .transpose()
                 .map_err(invalid_input)?
-                .flatten()
-                .and_then(|framing| {
-                    project.model.analytical_nodes.iter().find(|n| {
-                        framing.node_ids.contains(&n.id)
-                            && n.position_m
-                                .as_array()
-                                .iter()
-                                .zip(&target)
-                                .map(|(a, b)| (a - b).powi(2))
-                                .sum::<f64>()
-                                .sqrt()
-                                <= SUPPORT_NODE_TOLERANCE_M
-                    })
-                });
+                .flatten();
+            let node = framing.as_ref().and_then(|framing| {
+                project.model.analytical_nodes.iter().find(|n| {
+                    framing.node_ids.contains(&n.id)
+                        && n.position_m
+                            .as_array()
+                            .iter()
+                            .zip(&target)
+                            .map(|(a, b)| (a - b).powi(2))
+                            .sum::<f64>()
+                            .sqrt()
+                            <= SUPPORT_NODE_TOLERANCE_M
+                })
+            });
             let Some(node) = node else {
                 issues.push(issue("surface_support_without_member_node", format!("O apoio da superfície '{}' cita a peça {}, mas nenhum nó analítico dessa peça coincide com o ponto declarado (tolerância {SUPPORT_NODE_TOLERANCE_M} m). A ligação não é inventada por proximidade.", spec.name, support.object_id), &[object.id, support.object_id]));
                 refused = true;
@@ -244,6 +295,44 @@ pub(crate) fn translate_surfaces(
                 position: [support.point.x_m, support.point.y_m],
                 refine: true,
             });
+            if let (Some(catalogue), Some(framing)) = (&catalogue, &framing) {
+                match footprint(project, catalogue, framing, node, spec) {
+                    Ok(f) => {
+                        sources.insert(SourceKey {
+                            kind: prumo_domain::dependencies::SourceKind::CatalogEntry,
+                            id: f.section_id,
+                        });
+                        let rings: Vec<Vec<[f64; 2]>> = std::iter::once(&spec.outline)
+                            .chain(spec.openings.iter().map(|o| &o.outline))
+                            .map(|ring| ring.iter().map(|p| [p.x_m, p.y_m]).collect())
+                            .collect();
+                        for (k, corner) in
+                            clipped_vertices(&f.corners, &rings).into_iter().enumerate()
+                        {
+                            let id = format!("{}:secao:{}:{k}", region.id, node.id);
+                            corner_ids.insert(id.clone());
+                            hard_points.push(HardPoint {
+                                id,
+                                position: corner,
+                                refine: false,
+                            });
+                        }
+                        footprints.push((support.object_id, node.id, f));
+                    }
+                    Err((code, message)) => {
+                        issues.push(issue(
+                            code,
+                            format!(
+                                "Superfície '{}', apoio na peça {}: {message}",
+                                spec.name, support.object_id
+                            ),
+                            &[object.id, support.object_id],
+                        ));
+                        refused = true;
+                        continue;
+                    }
+                }
+            }
             shared.push(SharedNode {
                 support_object_id: support.object_id,
                 analytical_node_id: node.id,
@@ -307,7 +396,7 @@ pub(crate) fn translate_surfaces(
             .collect();
         let mut names = Vec::with_capacity(m.nodes.len());
         for (i, p) in m.nodes.iter().enumerate() {
-            if let Some(id) = hard.get(&i) {
+            if let Some(id) = hard.get(&i).filter(|id| !corner_ids.contains(*id)) {
                 names.push(id.clone());
             } else {
                 let name = format!("{}:n{i}", region.id);
@@ -321,6 +410,33 @@ pub(crate) fn translate_surfaces(
                 });
                 names.push(name);
             }
+        }
+        // Ligação pela seção: todo nó da malha dentro da seção segue o nó da
+        // barra (seis graus). Sem nó além do próprio apoio, nada é presumido.
+        let mut section_links = Vec::new();
+        for (support_object_id, node_id, f) in &footprints {
+            let master = node_id.to_string();
+            let mut linked = 0;
+            for (i, p) in m.nodes.iter().enumerate() {
+                if names[i] == master || !f.contains(*p) {
+                    continue;
+                }
+                out.links.push(solver::RigidLink {
+                    id: format!("{}:secao:{}:{i}", region.id, node_id),
+                    master_node: master.clone(),
+                    slave_node: names[i].clone(),
+                    coupled: [true; 6],
+                });
+                linked += 1;
+            }
+            section_links.push(SectionLinkSummary {
+                support_object_id: *support_object_id,
+                analytical_node_id: *node_id,
+                section_id: f.section_id,
+                shape: f.shape.into(),
+                linked_nodes: linked,
+                footprint_local_m: f.corners.clone(),
+            });
         }
         let normal = spec.frame.normal();
         for (k, quad) in m.quads.iter().enumerate() {
@@ -356,6 +472,7 @@ pub(crate) fn translate_surfaces(
             area_error: m.quality.area_error,
             refinement_features: m.features.len(),
             shared_nodes: shared,
+            section_links,
             outline_quads_local_m: if m.quads.len() <= 20_000 {
                 m.quads.iter().map(|q| q.map(|i| m.nodes[i])).collect()
             } else {
@@ -365,6 +482,229 @@ pub(crate) fn translate_surfaces(
     }
     out.singular_radius_m = (radius > 0.0).then_some(radius);
     Ok(out)
+}
+
+/// Contorno da seção da barra de apoio no plano local da superfície.
+struct Footprint {
+    section_id: Uuid,
+    shape: &'static str,
+    corners: Vec<[f64; 2]>,
+    centre: [f64; 2],
+    /// Retângulo: eixos y e z da barra no plano local e meias dimensões.
+    axes: [[f64; 2]; 2],
+    half: [f64; 2],
+    /// Círculo: raio.
+    radius: Option<f64>,
+}
+
+/// Tolerância relativa do teste de pertinência ao contorno da seção.
+const FOOTPRINT_TOLERANCE: f64 = 1.0e-7;
+
+impl Footprint {
+    fn contains(&self, p: [f64; 2]) -> bool {
+        let d = [p[0] - self.centre[0], p[1] - self.centre[1]];
+        match self.radius {
+            Some(r) => d[0].hypot(d[1]) <= r * (1.0 + FOOTPRINT_TOLERANCE),
+            None => (0..2).all(|k| {
+                let a = self.axes[k];
+                (d[0] * a[0] + d[1] * a[1]).abs() <= self.half[k] * (1.0 + FOOTPRINT_TOLERANCE)
+            }),
+        }
+    }
+}
+
+/// Seção da barra que chega ao nó, perpendicular à superfície.
+fn footprint(
+    project: &Project,
+    catalogue: &ProjectCatalogue,
+    framing: &prumo_domain::framing::FramingRecord,
+    node: &prumo_domain::model::AnalyticalNode,
+    spec: &surfaces::SurfaceSpec,
+) -> Result<Footprint, (&'static str, String)> {
+    let member = project
+        .model
+        .analytical_members
+        .iter()
+        .find(|m| {
+            framing.member_ids.contains(&m.id)
+                && (m.start_node_id == node.id || m.end_node_id == node.id)
+        })
+        .ok_or((
+            "section_link_without_member",
+            "nenhuma barra da peça chega ao nó de apoio.".to_owned(),
+        ))?;
+    let position = |id: Uuid| {
+        project
+            .model
+            .analytical_nodes
+            .iter()
+            .find(|n| n.id == id)
+            .map(|n| n.position_m.as_array())
+    };
+    let (Some(a), Some(b)) = (position(member.start_node_id), position(member.end_node_id)) else {
+        return Err((
+            "section_link_without_member",
+            "a barra cita nó inexistente.".into(),
+        ));
+    };
+    let x = unit(sub(b, a));
+    let normal = spec.frame.normal();
+    if (dot(x, normal).abs() - 1.0).abs() > 1.0e-6 {
+        return Err(("section_link_axis_not_normal", "o eixo da barra não é perpendicular à superfície; a seção não define uma região plana da malha.".into()));
+    }
+    let y = unit(sub(member.local_y, scale(x, dot(x, member.local_y))));
+    let z = cross(x, y);
+    // Estação de seção mais próxima do nó ao longo da peça.
+    let at = framing
+        .node_ids
+        .iter()
+        .position(|id| *id == node.id)
+        .map_or(0.0, |k| {
+            k as f64 / (framing.node_ids.len().max(2) - 1) as f64
+        });
+    let station = framing
+        .input
+        .sections
+        .iter()
+        .min_by(|p, q| (p.fraction - at).abs().total_cmp(&(q.fraction - at).abs()))
+        .ok_or((
+            "section_link_without_section",
+            "a peça não tem seção.".to_owned(),
+        ))?;
+    let entry = catalogue.latest(station.section_id).map_err(|_| {
+        (
+            "unknown_section",
+            "seção inexistente no catálogo.".to_owned(),
+        )
+    })?;
+    let CatalogPayload::Section { shape } = &entry.payload else {
+        return Err((
+            "catalog_entry_not_section",
+            "o item de catálogo não é uma seção.".into(),
+        ));
+    };
+    let (u, v) = (spec.frame.u, spec.frame.v);
+    let origin = spec.frame.origin_m.as_array();
+    let p = node.position_m.as_array();
+    let local = |q: [f64; 3]| [dot(sub(q, origin), u), dot(sub(q, origin), v)];
+    let at_offset = |dy: f64, dz: f64| local(add(p, add(scale(y, dy), scale(z, dz))));
+    let centre = local(p);
+    let axes = [[dot(y, u), dot(y, v)], [dot(z, u), dot(z, v)]];
+    match shape {
+        SectionShape::Rectangle { width_m, height_m } => {
+            let (hy, hz) = (0.5 * width_m, 0.5 * height_m);
+            let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+                .iter()
+                .map(|(sy, sz)| at_offset(sy * hy, sz * hz))
+                .collect();
+            Ok(Footprint { section_id: station.section_id, shape: "rectangle", corners, centre, axes, half: [hy, hz], radius: None })
+        }
+        SectionShape::Circle { diameter_m } => {
+            let r = 0.5 * diameter_m;
+            let corners = (0..8)
+                .map(|k| {
+                    let t = std::f64::consts::FRAC_PI_4 * k as f64;
+                    at_offset(r * t.cos(), r * t.sin())
+                })
+                .collect();
+            Ok(Footprint { section_id: station.section_id, shape: "circle", corners, centre, axes, half: [r, r], radius: Some(r) })
+        }
+        _ => Err(("section_link_shape_unsupported", "a ligação pela seção só é qualificada para seções retangulares e circulares maciças; nenhuma região rígida é presumida para outras formas.".into())),
+    }
+}
+
+/// Vértices do contorno da seção dentro do material (contorno externo menos
+/// aberturas) e interseções das suas arestas com as bordas: a malha passa a
+/// ter nós exatamente no contorno da seção recortado pela superfície.
+fn clipped_vertices(polygon: &[[f64; 2]], rings: &[Vec<[f64; 2]>]) -> Vec<[f64; 2]> {
+    let extent = rings
+        .iter()
+        .flatten()
+        .chain(polygon)
+        .fold(0.0_f64, |m, p| m.max(p[0].abs()).max(p[1].abs()))
+        .max(1.0);
+    let eps = 1.0e-9 * extent;
+    let on_edge = |p: [f64; 2]| {
+        rings.iter().any(|ring| {
+            (0..ring.len()).any(|k| {
+                let (a, b) = (ring[k], ring[(k + 1) % ring.len()]);
+                let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                let len2 = dx * dx + dy * dy;
+                let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0);
+                (p[0] - a[0] - t * dx).hypot(p[1] - a[1] - t * dy) <= eps
+            })
+        })
+    };
+    let inside = |p: [f64; 2]| {
+        on_edge(p)
+            || (point_in_ring(p, &rings[0]) && !rings[1..].iter().any(|h| point_in_ring(p, h)))
+    };
+    let mut out: Vec<[f64; 2]> = Vec::new();
+    let push = |p: [f64; 2], out: &mut Vec<[f64; 2]>| {
+        if !out.iter().any(|q| (q[0] - p[0]).hypot(q[1] - p[1]) <= eps) {
+            out.push(p);
+        }
+    };
+    for k in 0..polygon.len() {
+        let (a, b) = (polygon[k], polygon[(k + 1) % polygon.len()]);
+        if inside(a) {
+            push(a, &mut out);
+        }
+        for ring in rings {
+            for j in 0..ring.len() {
+                let (c, d) = (ring[j], ring[(j + 1) % ring.len()]);
+                let r = [b[0] - a[0], b[1] - a[1]];
+                let q = [d[0] - c[0], d[1] - c[1]];
+                let den = r[0] * q[1] - r[1] * q[0];
+                if den.abs() <= f64::EPSILON * (r[0].hypot(r[1]) * q[0].hypot(q[1])) {
+                    continue;
+                }
+                let w = [c[0] - a[0], c[1] - a[1]];
+                let t = (w[0] * q[1] - w[1] * q[0]) / den;
+                let u = (w[0] * r[1] - w[1] * r[0]) / den;
+                if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+                    push([a[0] + t * r[0], a[1] + t * r[1]], &mut out);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn point_in_ring(p: [f64; 2], ring: &[[f64; 2]]) -> bool {
+    let mut inside = false;
+    for k in 0..ring.len() {
+        let (a, b) = (ring[k], ring[(k + 1) % ring.len()]);
+        if (a[1] > p[1]) != (b[1] > p[1])
+            && p[0] < a[0] + (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1])
+        {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn scale(a: [f64; 3], k: f64) -> [f64; 3] {
+    [a[0] * k, a[1] * k, a[2] * k]
+}
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn unit(a: [f64; 3]) -> [f64; 3] {
+    scale(a, 1.0 / dot(a, a).sqrt())
 }
 
 // ------------------------------------------------------------ mesh study

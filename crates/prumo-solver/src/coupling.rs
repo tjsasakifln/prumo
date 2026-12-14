@@ -73,8 +73,9 @@ pub enum DiaphragmKind {
     Rigid,
     /// No constraint: the in-plane stiffness comes only from the elements.
     Flexible,
-    /// In-plane stiffness from membrane (shell) elements of the slab.
-    /// Requires the surface elements of PRU-023; refused until then.
+    /// No constraint: the in-plane stiffness comes from the membrane of the
+    /// slab shells (PRU-023). Every node must belong to a shell element; the
+    /// distortion relative to the best rigid motion is reported per case.
     SemiRigid,
 }
 
@@ -158,6 +159,27 @@ pub struct DiaphragmReport {
     pub eccentricity_m: Option<[f64; 2]>,
     pub in_plane_check: Option<InPlaneCheck>,
     pub hypothesis: String,
+    /// Flexible and semi-rigid kinds: departure of the in-plane displacements
+    /// from the best-fitting rigid motion, per load case.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub in_plane_distortion: Vec<InPlaneDistortion>,
+}
+
+/// In-plane displacements (ux, uy) of the diaphragm nodes compared with the
+/// rigid motion u = a + θ·ẑ×(p − c) fitted by least squares.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InPlaneDistortion {
+    pub case: String,
+    /// Largest in-plane displacement of a diaphragm node (m).
+    pub max_in_plane_displacement_m: f64,
+    /// Largest distance between a node and the fitted rigid motion (m).
+    pub max_deviation_from_rigid_m: f64,
+    /// deviation / displacement: what a rigid diaphragm would suppress.
+    pub ratio: f64,
+    /// Fitted rigid translation (X, Y) (m) and rotation about Z (rad).
+    pub rigid_translation_m: [f64; 2],
+    pub rigid_rotation_rad: f64,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

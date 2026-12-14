@@ -206,7 +206,7 @@ pub fn translate(
         &mut issues,
     )?;
     let state = mechanics::state(project).map_err(invalid_input)?;
-    let coupling = translate_coupling(project, &state, options, &mut sources, &mut issues)?;
+    let mut coupling = translate_coupling(project, &state, options, &mut sources, &mut issues)?;
     let report = mechanics::analyse(project).map_err(invalid_input)?;
     for diagnostic in report
         .diagnostics
@@ -496,6 +496,7 @@ pub fn translate(
         });
     }
     nodes.extend(surface_translation.nodes);
+    coupling.rigid_links.extend(surface_translation.links);
     let settings = solver::SolverSettings {
         shell_drilling_factor: options.surfaces.drilling_factor,
         shell_singular_radius_m: surface_translation.singular_radius_m,

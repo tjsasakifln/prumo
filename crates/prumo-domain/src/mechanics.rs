@@ -773,10 +773,6 @@ fn validate_coupling(project: &Project, state: &MechanicsState) -> Result<(), Do
             {
                 return Err(invalid(format!("{context}: material da laje inexistente.")));
             }
-        } else if d.kind == DiaphragmKind::SemiRigid {
-            return Err(invalid(format!(
-                "{context}: o diafragma semirrígido exige os dados da laje no plano."
-            )));
         }
         if let Some(centre) = d.mass_centre {
             centre.to_si()?;

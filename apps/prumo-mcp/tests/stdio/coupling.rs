@@ -137,11 +137,32 @@ async fn mcp_solves_rigid_link_like_the_ui_service_and_locates_conflicts() {
         .unwrap();
     let energy = result["cases"][0]["strain_energy_j"].as_f64().unwrap();
     assert!((work - energy).abs() <= 1.0e-9 * energy, "{work} {energy}");
-    // A second master for ux of C: refused before solving, located.
+    // A second link on C: the model refuses it at the edit, nothing written.
+    let before = host.read().unwrap().revision;
+    let refused_edit = client
+        .call_tool(
+            rmcp::model::CallToolRequestParams::new("prumo.model.edit".to_owned()).with_arguments(
+                json!({"expected_revision":before,
+                    "edit":link(start, c, [true, false, false, false, false, false])})
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused_edit.is_error, Some(true));
+    assert!(format!("{refused_edit:?}").contains("dependência redundante"));
+    assert_eq!(host.read().unwrap().revision, before);
+    // A rigid diaphragm that also governs ux of C passes the model (different
+    // kinds of constraint) and is refused by the engine before solving,
+    // located by node, degree and constraint.
     let revision = model_edit(
         &client,
-        host.read().unwrap().revision,
-        link(start, c, [true, false, false, false, false, false]),
+        before,
+        json!({"edit":"edit_mechanics","command":{"operation":"put_diaphragm","id":Uuid::new_v4(),
+        "diaphragm":{"name":"Piso","kind":"rigid","master_node_id":start,"node_ids":[c],
+        "slab":null,"mass_centre":null,"justification":"Ensaio de conflito."}}}),
     )
     .await;
     let refused = call(
@@ -162,5 +183,113 @@ async fn mcp_solves_rigid_link_like_the_ui_service_and_locates_conflicts() {
     assert_eq!(diagnostic["node"], c.to_string());
     assert_eq!(diagnostic["dof"], "ux");
     assert!(diagnostic["constraint"].is_string());
+    client.cancel().await.unwrap();
+}
+
+/// Laje em cascas ligada aos pilares pela seção (vínculos rígidos gerados na
+/// tradução), pelo processo MCP real e pelo serviço da interface.
+#[tokio::test]
+async fn mcp_ties_columns_to_shells_over_the_section_like_the_ui_service() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("laje-secao.prumo");
+    let (host, _) = super::analysis_tests::slab_on_columns(&path);
+    let revision = host.read().unwrap().revision;
+    let surfaces =
+        json!({"target_size_m":2.0,"local_refinement_factor":0.5,"support_connection":"section"});
+    let client = sdk_options(&path, &["--scopes", "read,model,calculation"], false).await;
+    let listed = client.list_all_tools().await.unwrap();
+    let run_tool = listed
+        .iter()
+        .find(|tool| tool.name == "prumo.analysis.run")
+        .unwrap();
+    assert!(
+        run_tool.input_schema["properties"]["surfaces"]["properties"]
+            .get("support_connection")
+            .is_some()
+    );
+    let report = call(
+        &client,
+        "prumo.analysis.run",
+        json!({"expected_revision":revision,"surfaces":surfaces}),
+    )
+    .await;
+    assert_eq!(report["status"], "solved", "{report}");
+    let links = report["surfaces"][0]["section_links"].as_array().unwrap();
+    assert_eq!(links.len(), 4);
+    let linked: u64 = links
+        .iter()
+        .map(|l| l["linked_nodes"].as_u64().unwrap())
+        .sum();
+    assert!(
+        links
+            .iter()
+            .all(|l| l["linked_nodes"].as_u64().unwrap() >= 3)
+    );
+    assert_eq!(
+        report["result"]["coupling"]["dependent_dofs"]
+            .as_u64()
+            .unwrap(),
+        6 * linked
+    );
+    let case = &report["result"]["cases"][0];
+    assert_eq!(case["equilibrium"]["passed"], true);
+    let vertical: f64 = case["reactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["force_n"][2].as_f64().unwrap())
+        .sum();
+    assert!((vertical - 10.0e3).abs() <= 1e-6 * 10.0e3);
+
+    // Mesmo serviço da interface: mesmas ligações e mesmos números.
+    let options: prumo_app::LinearAnalysisOptions =
+        serde_json::from_value(json!({"formulation":"euler_bernoulli","surfaces":surfaces}))
+            .unwrap();
+    let direct = ProjectService::open_scoped(
+        &path,
+        prumo_app::ProjectGrant {
+            project_id: None,
+            scopes: vec![
+                prumo_app::AccessScope::Read,
+                prumo_app::AccessScope::Calculation,
+            ],
+            disciplines: None,
+        },
+        "ui",
+    )
+    .unwrap()
+    .run_linear_analysis(
+        host.read().unwrap().revision,
+        options,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&direct.surfaces[0].section_links).unwrap(),
+        report["surfaces"][0]["section_links"]
+    );
+    let direct_cases = serde_json::to_value(&direct.result.as_ref().unwrap().cases).unwrap();
+    let (mut mcp, mut ui) = (Vec::new(), Vec::new());
+    super::analysis_tests::flatten("", &report["result"]["cases"], &mut mcp);
+    super::analysis_tests::flatten("", &direct_cases, &mut ui);
+    assert_eq!(mcp.len(), ui.len());
+    let mut scale = std::collections::BTreeMap::<String, f64>::new();
+    for (key, value) in &ui {
+        if let Ok(v) = value {
+            let entry = scale.entry(key.clone()).or_insert(0.0);
+            *entry = entry.max(v.abs());
+        }
+    }
+    for ((key_a, a), (key_b, b)) in mcp.iter().zip(&ui) {
+        assert_eq!(key_a, key_b);
+        match (a, b) {
+            (Ok(x), Ok(y)) => assert!(
+                (x - y).abs() <= 1e-9 * scale[key_a].max(f64::MIN_POSITIVE),
+                "{key_a}: {x} vs {y}"
+            ),
+            (Err(x), Err(y)) => assert_eq!(x, y, "{key_a}"),
+            _ => panic!("{key_a}"),
+        }
+    }
     client.cancel().await.unwrap();
 }

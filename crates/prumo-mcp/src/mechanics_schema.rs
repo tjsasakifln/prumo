@@ -101,7 +101,7 @@ pub(super) fn mechanics_edit() -> Value {
     let diaphragm = object(
         json!({"name":text(prumo_domain::MAX_NAME_CHARACTERS),
             "kind":{"type":"string","enum":["rigid","flexible","semi_rigid"],
-                "description":"rigid: ux, uy e rz dos nós seguem o mestre (eixos de engenharia, plano XY); flexible: sem vínculo; semi_rigid: exige cascas (PRU-023) e é recusado no cálculo."},
+                "description":"rigid: ux, uy e rz dos nós seguem o mestre (eixos de engenharia, plano XY); flexible: sem vínculo; semi_rigid: sem vínculo no plano; a rigidez vem da membrana das cascas da laje e todos os nós devem pertencer à malha (nós de apoio compartilhados), senão o cálculo é recusado com o nó."},
             "master_node_id":id(),
             "node_ids":{"type":"array","minItems":1,"maxItems":prumo_domain::mechanics::MAX_ITEMS,"items":id()},
             "slab":{"oneOf":[{"type":"null"},object(

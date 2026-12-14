@@ -837,6 +837,11 @@ impl Desktop {
             surfaces: prumo_app::SurfaceMeshOptions {
                 target_size_m: request.mesh_size_m,
                 refinement_level: request.refinement_level,
+                support_connection: if request.section_connection {
+                    prumo_app::SupportConnection::Section
+                } else {
+                    prumo_app::SupportConnection::Node
+                },
                 ..Default::default()
             },
             ..Default::default()

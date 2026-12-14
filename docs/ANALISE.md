@@ -1,4 +1,4 @@
-# Análise estática linear (PRU-021, PRU-022 e PRU-023)
+# Análise estática linear (PRU-021 a PRU-024)
 
 Este documento descreve o contrato do motor `prumo-solver`, a convenção de sinais e os limites do que está implementado. A análise está **em qualificação**: não dimensiona, não verifica normas, não libera emissão e todo resultado traz `engineering_release: false`.
 
@@ -41,7 +41,10 @@ Interface (painel "Análise linear", botões "Executar análise linear" e "Estud
 | Código | Motivo |
 |---|---|
 | `member_without_framing` | Barra sem material e seção do enquadramento; o motor não presume propriedades |
-| `rigid_link_requires_pru_024` | Vínculo rígido exige restrições multiponto |
+| `invalid_diaphragm_criterion` | Limites do critério de diafragma rígido fora do domínio (razão de deformação positiva; aberturas em [0, 1)) |
+| `section_link_axis_not_normal` | Ligação pela seção pedida para barra não perpendicular à superfície |
+| `section_link_shape_unsupported` | Ligação pela seção para forma diferente de retângulo ou círculo maciço |
+| `section_link_without_member`, `section_link_without_section` | Peça de apoio sem barra no nó ou sem seção |
 | `surface_kind_requires_equivalent_model` | Laje nervurada, treliçada ou com vazios: exige modelo equivalente declarado |
 | `surface_thickness_regions_pending` | Superfície com regiões de espessura própria (capitel, rebaixo) |
 | `surface_edge_support_requires_member_split` | Condição de borda sobre viga: exige dividir a viga nos nós da malha |
@@ -69,10 +72,21 @@ O motor recusa ainda barras só tração, só compressão e cabos (`nonlinear_me
 - Estudo de malha: três malhas aninhadas (níveis n, n+1, n+2), ordem observada, Richardson e GCI com Fs = 1,25. Critérios fixados antes: deslocamento, energia e reação 2 %, momento fora das zonas singulares 5 %, ordem mínima 0,5. Estados `converged`, `not_converged` e `singular`. O estudo inteiro é `converged` só se todas as grandezas regulares convergirem.
 - O cliente do processo isolado confere a lista de cascas e regiões, valores finitos, a presença do relatório de malha e recusa pico liberado para dimensionamento.
 
+## Vínculos, diafragmas e condensação (PRU-024)
+
+- Vínculo rígido (mestre, escravo, graus acoplados), offset por vínculo e equação linear Σ aₖ·uₖ = 0 (primeiro termo dependente) entram por eliminação exata: u = T·q, K* = Tᵀ·K·T, F* = Tᵀ·F. Não há penalidade nem rigidez artificial. Cadeias são achatadas; os graus dependentes são numerados depois dos independentes. Os vínculos são genéricos sobre os seis graus nodais e valem para nós de barras e de cascas.
+- Antes da solução, com nó, grau e vínculo: `redundant_constraint` (mesma relação duas vezes), `conflicting_constraints` (grau dependente de dois mestres), `constraint_cycle`, `constraint_conflicts_with_support` (grau dependente apoiado), `constraint_on_rotated_support`, além de `unknown_node`, `duplicate_constraint`, `link_to_itself`, `link_without_dof`, `invalid_equation`, `equation_is_restraint` (equação de um só grau, que é apoio), `empty_diaphragm`, `duplicate_diaphragm_node`, `empty_substructure` e `node_in_two_substructures`. Nada é descartado automaticamente.
+- Diafragma rígido (plano XY global): ux = ux_m − rz_m·Δy, uy = uy_m + rz_m·Δx, rz = rz_m. O relatório traz centro geométrico, centro de massa informado, centro de rigidez pela flexibilidade 3×3 do mestre (x = x_m − F₂₁/F₂₂, y = y_m + F₂₀/F₂₂) e excentricidade. Critério de uso: laje como viga-parede biapoiada δ = H·(5L³/(384EI) + L/(8G·As)), com espessura efetiva descontando aberturas, comparada com a flexibilidade lateral do mestre; limites padrão 0,1 e 0,3 (triagem do Prumo, não normativa). Avisos: `rigid_diaphragm_unverified`, `rigid_diaphragm_deformation_relevant`, `rigid_diaphragm_large_openings`.
+- Diafragma flexível: nenhum vínculo. Diafragma semirrígido: nenhum vínculo no plano; a rigidez vem da membrana das cascas, e todo nó do diafragma deve pertencer a uma casca (`semirigid_diaphragm_requires_shells`, com o nó). Para flexível e semirrígido o motor ajusta por mínimos quadrados o melhor movimento rígido no plano e informa, por caso, deslocamento máximo, afastamento máximo e razão (`in_plane_distortion`); acima do limite (o do critério ou 0,1) sai o aviso `rigid_hypothesis_would_hide_deformation`.
+- Condensação estática de subsistemas pelo complemento de Schur com a LDLᵀ própria; os internos são recuperados após a solução do contorno. O trabalho de Clapeyron do sistema condensado (`condensed_work_j`) é conferido contra a energia ½·uᵀ·K·u (`strain_energy_j`).
+- Cascas e barras só se ligam por declaração: nó compartilhado pelo apoio de superfície (PRU-023), vínculo rígido, equação ou a ligação pela seção (`surfaces.support_connection = "section"`), que acrescenta à malha o contorno da seção recortado pela superfície e vincula rigidamente ao nó da barra todos os nós da malha dentro da seção. Coincidência de posição não liga nada: sem vínculo, a laje solta é um mecanismo.
+- O cliente do processo isolado recalcula o equilíbrio (incluindo cascas e forças internas dos vínculos) e reconfere que os deslocamentos devolvidos satisfazem cada relação de vínculo (`recheck_kinematics`, tolerância relativa 1e-9).
+
 ## Limites conhecidos
 
 - Um único caso de carga ("acoes"): a soma das ações nodais. Combinações, cargas de vão vindas do modelo e ações térmicas do modelo ainda não são traduzidas, embora o motor as aceite pelo contrato.
 - Sem não linearidade geométrica ou material, sem dinâmica, sem empenamento.
-- Cascas: ligação pilar-laje por um único nó é singular (rotação sob momento concentrado); a ligação pela seção do pilar ainda não existe, e o estudo de malha mostra a não convergência dessas grandezas. Cargas de superfície do domínio, regiões de espessura, lajes nervuradas e bordas apoiadas em vigas ainda não são traduzidas. A recuperação SPR no contorno não foi implementada; o momento de borda engastada converge devagar (ver evidências).
+- Cascas: a ligação pilar-laje por um único nó continua o padrão e é singular (rotação sob momento concentrado). A ligação pela seção (PRU-024) é opcional e explícita; os cantos da região rígida continuam pontos singulares, e momentos junto à face do pilar não são valores de dimensionamento.
+- Diafragma rígido só no plano XY global; o centro de massa informado não acompanha transformações do modelo; padrões e cópias não copiam diafragmas e equações. Cargas de superfície do domínio, regiões de espessura, lajes nervuradas e bordas apoiadas em vigas ainda não são traduzidas. A recuperação SPR no contorno não foi implementada; o momento de borda engastada converge devagar (ver evidências).
 - O resultado completo não é persistido no projeto; apenas o resumo com hash.
 - Contraprovas automatizadas não substituem revisão por profissional habilitado.

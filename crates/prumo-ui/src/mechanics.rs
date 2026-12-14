@@ -338,7 +338,7 @@ impl MechanicsPanel {
             ui.horizontal(|ui| {
                 ui.radio_value(&mut self.diaphragm_kind, DiaphragmKind::Rigid, "Rígido");
                 ui.radio_value(&mut self.diaphragm_kind, DiaphragmKind::Flexible, "Flexível");
-                ui.radio_value(&mut self.diaphragm_kind, DiaphragmKind::SemiRigid, "Semirrígido (exige cascas)");
+                ui.radio_value(&mut self.diaphragm_kind, DiaphragmKind::SemiRigid, "Semirrígido (membrana das cascas)");
             });
             text_field(ui, "Nome do diafragma", &mut self.diaphragm_name);
             choose(ui, "Nó mestre do diafragma", &mut self.diaphragm_master, &nodes, "Selecione");

@@ -381,7 +381,7 @@ fn rigid_diaphragm_criterion_warns_when_in_plane_deformation_or_openings_are_rel
 }
 
 #[test]
-fn semirigid_is_refused_and_flexible_adds_no_constraint() {
+fn semirigid_without_shells_is_refused_and_flexible_adds_no_constraint() {
     let mut model = floor("M", Some(slab(0.12, 0.0)));
     model.coupling.diaphragms[0].kind = DiaphragmKind::SemiRigid;
     let result = analyse(&model);
@@ -409,6 +409,13 @@ fn semirigid_is_refused_and_flexible_adds_no_constraint() {
     assert!(
         codes(&result, Severity::Information)
             .contains(&"flexible_diaphragm_hypothesis".to_string())
+    );
+    // One column top moves alone: far from a rigid motion, and reported.
+    let distortion = &result.coupling.as_ref().unwrap().diaphragms[0].in_plane_distortion[0];
+    assert!(distortion.ratio > 0.1, "{distortion:?}");
+    assert!(
+        codes(&result, Severity::Warning)
+            .contains(&"rigid_hypothesis_would_hide_deformation".to_string())
     );
 }
 

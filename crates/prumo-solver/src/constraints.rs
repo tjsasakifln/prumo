@@ -23,6 +23,11 @@ pub const SAME_RELATION_TOLERANCE: f64 = 1.0e-12;
 pub const KINEMATIC_TOLERANCE: f64 = 1.0e-9;
 pub const RIGID_DIAPHRAGM_HYPOTHESIS: &str = "Diafragma rígido no plano horizontal XY: ux, uy e rz de cada nó seguem o mestre (ux = ux_m − rz_m·Δy, uy = uy_m + rz_m·Δx, rz = rz_m); a deformação da laje no próprio plano é desprezada; uz, rx e ry permanecem independentes.";
 pub const FLEXIBLE_DIAPHRAGM_HYPOTHESIS: &str = "Diafragma flexível: nenhum vínculo no plano; a rigidez no plano vem apenas dos elementos do modelo.";
+pub const SEMIRIGID_DIAPHRAGM_HYPOTHESIS: &str = "Diafragma semirrígido: nenhum vínculo no plano; a rigidez no plano vem da membrana das cascas da laje (MITC4, PRU-023). A distorção em relação ao melhor movimento rígido é informada por caso.";
+/// Above this distortion ratio a flexible or semi-rigid diaphragm reports that
+/// a rigid hypothesis would hide relevant deformation, unless the caller gave
+/// its own limit in `InPlaneProperties::max_deformation_ratio`.
+pub const DEFAULT_DISTORTION_LIMIT: f64 = 0.1;
 pub const DEEP_BEAM_MODEL: &str = "Laje estimada como viga-parede biapoiada sob carga uniforme no próprio plano: δ = H·(5L³/(384·E·I) + L/(8·G·As)), I = t_ef·B³/12, As = 5/6·t_ef·B, t_ef = t·(1 − aberturas); comparada com a flexibilidade lateral do mestre para a mesma força H.";
 
 fn diagnostic(severity: Severity, code: &str, message: String) -> Diagnostic {
@@ -78,6 +83,11 @@ fn positive(value: f64) -> bool {
 pub fn validate(input: &AnalysisInput, out: &mut Vec<Diagnostic>) {
     let coupling = &input.coupling;
     let nodes: BTreeSet<&str> = input.nodes.iter().map(|n| n.id.as_str()).collect();
+    let shell_nodes: BTreeSet<&str> = input
+        .shells
+        .iter()
+        .flat_map(|s| s.nodes.iter().map(String::as_str))
+        .collect();
     let mut ids = BTreeSet::new();
     let mut identity = |id: &str, kind: &str, out: &mut Vec<Diagnostic>| {
         if bad_id(id) {
@@ -211,17 +221,10 @@ pub fn validate(input: &AnalysisInput, out: &mut Vec<Diagnostic>) {
             out.push(error("invalid_diaphragm", id, None, None, format!("Diafragma '{id}': espessura (m), E e G (Pa) positivos; aberturas e limite de aberturas em [0, 1); limite da razão de deformação positivo.")));
         }
         if diaphragm.kind == DiaphragmKind::SemiRigid {
-            out.push(error("semirigid_diaphragm_requires_shells", id, Some(&diaphragm.master_node), None, format!("Diafragma semirrígido '{id}': a rigidez no plano exige elementos de membrana (casca) da laje, previstos na PRU-023 e ainda indisponíveis neste motor. O diafragma não é convertido em rígido nem em flexível.")));
-            if diaphragm.in_plane.is_none() {
-                out.push(error(
-                    "invalid_diaphragm",
-                    id,
-                    None,
-                    None,
-                    format!(
-                        "Diafragma semirrígido '{id}': informe as propriedades da laje no plano."
-                    ),
-                ));
+            for node in std::iter::once(&diaphragm.master_node).chain(&diaphragm.nodes) {
+                if nodes.contains(node.as_str()) && !shell_nodes.contains(node.as_str()) {
+                    out.push(error("semirigid_diaphragm_requires_shells", id, Some(node), None, format!("Diafragma semirrígido '{id}': o nó '{node}' não pertence a nenhum elemento de casca. A rigidez no plano vem só da membrana das cascas da laje; o diafragma não é convertido em rígido nem em flexível.")));
+                }
             }
         }
     }
@@ -391,6 +394,8 @@ pub struct DiaphragmPlan {
     pub extent: [f64; 2],
     pub mass_centre: Option<[f64; 3]>,
     pub in_plane: Option<InPlaneProperties>,
+    /// Master first, then the other nodes (node indices).
+    pub node_indices: Vec<usize>,
 }
 
 fn merged(terms: &[(Key, f64)]) -> BTreeMap<Key, f64> {
@@ -584,6 +589,9 @@ pub fn plan(
                 extent: [hi.x - lo.x, hi.y - lo.y],
                 mass_centre: d.mass_centre_m,
                 in_plane: d.in_plane.clone(),
+                node_indices: std::iter::once(master)
+                    .chain(members.iter().copied())
+                    .collect(),
             }
         })
         .collect();
@@ -612,12 +620,16 @@ pub fn report_diaphragm(
 ) -> DiaphragmReport {
     let id = d.id.as_str();
     let master = d.master_label.as_str();
-    let rigidity_centre = flexibility.filter(|f| f[2][2] > 0.0).map(|f| {
-        [
-            master_position.x - f[2][1] / f[2][2],
-            master_position.y + f[2][0] / f[2][2],
-        ]
-    });
+    // Only a rigid floor has a single rotation: the centre of rigidity of a
+    // flexible or semi-rigid floor is not defined by the master alone.
+    let rigidity_centre = flexibility
+        .filter(|f| d.kind == DiaphragmKind::Rigid && f[2][2] > 0.0)
+        .map(|f| {
+            [
+                master_position.x - f[2][1] / f[2][2],
+                master_position.y + f[2][0] / f[2][2],
+            ]
+        });
     let eccentricity = match (d.mass_centre, rigidity_centre) {
         (Some(m), Some(r)) => Some([m[0] - r[0], m[1] - r[1]]),
         _ => None,
@@ -670,8 +682,25 @@ pub fn report_diaphragm(
                 }
             }
         }
-        DiaphragmKind::Flexible => out.push(located(Severity::Information, "flexible_diaphragm_hypothesis", id, Some(master), None, format!("Diafragma '{id}': {FLEXIBLE_DIAPHRAGM_HYPOTHESIS} Lajes como cascas dependem da PRU-023."))),
-        DiaphragmKind::SemiRigid => {}
+        DiaphragmKind::Flexible => out.push(located(
+            Severity::Information,
+            "flexible_diaphragm_hypothesis",
+            id,
+            Some(master),
+            None,
+            format!("Diafragma '{id}': {FLEXIBLE_DIAPHRAGM_HYPOTHESIS}"),
+        )),
+        DiaphragmKind::SemiRigid => out.push(located(
+            Severity::Information,
+            "semirigid_diaphragm_hypothesis",
+            id,
+            Some(master),
+            None,
+            format!(
+                "Diafragma '{id}' ({} nós): {SEMIRIGID_DIAPHRAGM_HYPOTHESIS}",
+                d.nodes + 1
+            ),
+        )),
     }
     DiaphragmReport {
         id: d.id.clone(),
@@ -687,10 +716,49 @@ pub fn report_diaphragm(
         hypothesis: match d.kind {
             DiaphragmKind::Rigid => RIGID_DIAPHRAGM_HYPOTHESIS.into(),
             DiaphragmKind::Flexible => FLEXIBLE_DIAPHRAGM_HYPOTHESIS.into(),
-            DiaphragmKind::SemiRigid => {
-                "Semirrígido: indisponível sem elementos de casca (PRU-023).".into()
-            }
+            DiaphragmKind::SemiRigid => SEMIRIGID_DIAPHRAGM_HYPOTHESIS.into(),
         },
+        in_plane_distortion: Vec::new(),
+    }
+}
+
+/// Least-squares rigid motion of the diaphragm nodes in its plane (XY) and the
+/// largest departure from it. `points` and `displacements` are global (m).
+pub fn in_plane_distortion(
+    case: &str,
+    points: &[Vector3<f64>],
+    displacements: &[[f64; 2]],
+) -> InPlaneDistortion {
+    let n = points.len().max(1) as f64;
+    let c = points.iter().sum::<Vector3<f64>>() / n;
+    let mean = displacements
+        .iter()
+        .fold([0.0, 0.0], |a, u| [a[0] + u[0] / n, a[1] + u[1] / n]);
+    let (mut num, mut den) = (0.0, 0.0);
+    for (p, u) in points.iter().zip(displacements) {
+        let (dx, dy) = (p.x - c.x, p.y - c.y);
+        num += dx * (u[1] - mean[1]) - dy * (u[0] - mean[0]);
+        den += dx * dx + dy * dy;
+    }
+    let theta = if den > 0.0 { num / den } else { 0.0 };
+    let (mut deviation, mut largest) = (0.0_f64, 0.0_f64);
+    for (p, u) in points.iter().zip(displacements) {
+        let (dx, dy) = (p.x - c.x, p.y - c.y);
+        let rigid = [mean[0] - theta * dy, mean[1] + theta * dx];
+        deviation = deviation.max((u[0] - rigid[0]).hypot(u[1] - rigid[1]));
+        largest = largest.max(u[0].hypot(u[1]));
+    }
+    InPlaneDistortion {
+        case: case.into(),
+        max_in_plane_displacement_m: largest,
+        max_deviation_from_rigid_m: deviation,
+        ratio: if largest > 0.0 {
+            deviation / largest
+        } else {
+            0.0
+        },
+        rigid_translation_m: mean,
+        rigid_rotation_rad: theta,
     }
 }
 

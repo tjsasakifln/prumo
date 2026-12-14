@@ -21,6 +21,8 @@ pub struct AnalysisRequest {
     pub refinement_level: u32,
     /// Verdadeiro: estudo de convergência com três malhas aninhadas.
     pub mesh_study: bool,
+    /// Verdadeiro: barras de apoio ligadas à malha pela seção (PRU-024).
+    pub section_connection: bool,
 }
 
 #[derive(Default)]
@@ -38,6 +40,7 @@ pub struct AnalysisPanel {
     /// Texto do tamanho de malha (m); vazio = automático.
     pub mesh_size: String,
     pub refinement_level: u32,
+    pub section_connection: bool,
     /// Último estudo de malha (`MeshStudyReport`) em JSON.
     pub study: Option<Value>,
     pub study_current: bool,
@@ -77,6 +80,10 @@ impl AnalysisPanel {
                     ui.radio_value(&mut self.refinement_level, level, format!("nível {level}"));
                 }
             });
+            ui.checkbox(
+                &mut self.section_connection,
+                "Ligar barras de apoio às cascas pela seção (vínculos rígidos)",
+            );
             let size = self.mesh_size.trim().replace(',', ".");
             let mesh_size_m = if size.is_empty() {
                 Ok(None)
@@ -113,6 +120,7 @@ impl AnalysisPanel {
                     refinement_level: self.refinement_level,
                     mesh_study,
                     condensed_nodes,
+                    section_connection: self.section_connection,
                 };
                 let condensed = condensed_nodes(project, &self.condensed);
                 let mut clicked = None;
@@ -223,6 +231,16 @@ impl AnalysisPanel {
                             "não conferido".into()
                         }
                     ));
+                    for distortion in diaphragm["in_plane_distortion"].as_array().into_iter().flatten() {
+                        ui.label(format!(
+                            "Diafragma {}, caso {}: distorção no plano {:.3} (afastamento {:.3e} m do melhor movimento rígido, deslocamento máx. {:.3e} m).",
+                            diaphragm["id"].as_str().unwrap_or(""),
+                            distortion["case"].as_str().unwrap_or(""),
+                            number(&distortion["ratio"]).unwrap_or(f64::NAN),
+                            number(&distortion["max_deviation_from_rigid_m"]).unwrap_or(f64::NAN),
+                            number(&distortion["max_in_plane_displacement_m"]).unwrap_or(f64::NAN),
+                        ));
+                    }
                 }
                 for sub in coupling["substructures"].as_array().into_iter().flatten() {
                     ui.label(format!(
@@ -327,6 +345,13 @@ fn show_shells(ui: &mut egui::Ui, report: &Value, result: &Value) {
             number(&surface["area_error"]).unwrap_or(f64::NAN),
             surface["shared_nodes"].as_array().map_or(0, Vec::len),
         ));
+        for link in surface["section_links"].as_array().into_iter().flatten() {
+            ui.label(format!(
+                "Ligação pela seção ({}): {} nós da malha seguem o nó da barra por vínculos rígidos.",
+                link["shape"].as_str().unwrap_or(""),
+                link["linked_nodes"],
+            ));
+        }
         draw_mesh(ui, surface);
     }
     let mesh = &result["shell_mesh"];
