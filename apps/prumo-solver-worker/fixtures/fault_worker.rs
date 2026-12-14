@@ -15,6 +15,35 @@ fn main() {
         print!("{{\"unexpected\":true}}");
         return;
     }
+    if name.starts_with("tamper") {
+        // Runs the real worker, then alters its valid answer: another engine
+        // version, or an extra reaction that breaks global equilibrium while
+        // the declared `passed` flag stays true.
+        // The test writes the real worker path next to this fixture.
+        let real = std::fs::read_to_string(path.with_file_name("real_worker_path")).unwrap();
+        let mut child = std::process::Command::new(real)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&input).unwrap();
+        let mut out = String::new();
+        child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+        child.wait().unwrap();
+        if name.starts_with("tamper_version") {
+            let engine = out.find("\"engine\":{").unwrap();
+            let at = engine + out[engine..].find("\"version\":\"").unwrap() + 11;
+            out.insert(at, '9');
+        } else {
+            out = out.replacen(
+                "\"reactions\":[{",
+                "\"reactions\":[{\"node\":\"A\",\"force_n\":[0.0,0.0,0.0],\"moment_nm\":[0.0,0.0,50.0]},{",
+                1,
+            );
+        }
+        print!("{out}");
+        return;
+    }
     if name.starts_with("oversized") {
         let _ = std::io::stdout().write_all(&vec![b'x'; 4 * 1024 * 1024]);
     }

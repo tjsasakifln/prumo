@@ -602,7 +602,8 @@ fn settlement_of_a_support_produces_self_equilibrated_reactions() {
         )],
     );
     let result = solved(&model);
-    // R_B = 3 E I δ / L³ (upward when δ is downward: reaction opposes settlement sign).
+    // R_B = 3 E I δ / L³, with the sign of δ: a downward settlement needs a
+    // downward reaction to pull the propped end down to it.
     let rb = reaction(&result, 0, "B");
     close(rb[1], 3.0 * E * iz * delta / l.powi(3), REL, 1e-9);
     close(reaction(&result, 0, "A")[1], -rb[1], REL, 1e-9);

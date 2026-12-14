@@ -21,7 +21,10 @@ Interface (painel "Análise linear"), CLI do serviço e MCP (`prumo.analysis.run
 - Ordenação Cuthill-McKee reverso (vértice pseudoperiférico), fatoração LDLᵀ em perfil (skyline) sem pivotamento.
 - Pivô d ≤ 1e-13·K_jj declara singularidade; o modo de mecanismo x = L⁻ᵀeⱼ é devolvido por nó e grau (até 12 modos).
 - Condicionamento: estimativa de Hager-Higham da norma da inversa da matriz escalada pela diagonal (invariante à unidade); acima de 1e11 o estado é `ill_conditioned`.
-- Resíduo relativo ‖Ku − f‖/‖f‖ ≤ 1e-10 e equilíbrio global (forças e momentos em relação à origem, a partir das cargas de entrada) ≤ 1e-8. Falha em qualquer conferência impede `solved`.
+- Resíduo relativo em norma do máximo, na forma de erro regressivo ‖Ku − f‖∞/(‖K‖∞·‖u‖∞ + ‖f‖∞) ≤ 1e-10. Essa medida é mais tolerante que ‖Ku − f‖/‖f‖ quando ‖K‖·‖u‖ ≫ ‖f‖; o equilíbrio global abaixo é a conferência independente.
+- Equilíbrio global a partir das cargas de entrada (não das cargas nodais equivalentes) ≤ 1e-8, com momentos em relação ao centro da caixa que envolve os nós (`moment_reference_m`) e braço de referência igual à meia diagonal dessa caixa; assim a conferência não perde sensibilidade em coordenadas projetadas, longe da origem. Falha em qualquer conferência impede `solved`.
+- O cliente não aceita a resposta do processo isolado só pelo `passed` declarado: confere versão do motor, nós, barras e reações do resultado e recalcula o equilíbrio global a partir das cargas de entrada e das reações devolvidas (piso absoluto de 1 N e 1 N·m nas escalas, para casos autoequilibrados).
+- Subdivisões de seção variável são contadas antes de discretizar: nós internos acima do limite de graus de liberdade são recusados sem alocar a malha, e o cliente soma esses nós ao limite de entidades antes de iniciar o processo.
 
 ## Convenção de sinais
 

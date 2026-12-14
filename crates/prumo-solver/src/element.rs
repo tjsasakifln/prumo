@@ -283,7 +283,22 @@ pub fn fixed_end_forces(p: &Props, length: f64, kind: Kind, loads: &[SpanLoad]) 
     } else {
         -kee * delta
     };
-    let (total_force, total_moment_at_end) = loads_beyond(loads, length, 0.0);
+    // Resultant of every load on the segment about its start, including point
+    // loads applied exactly at the start (at = 0), which `loads_beyond` leaves
+    // out because they produce no deformation of the segment.
+    let (mut total_force, mut total_moment_at_end) = loads_beyond(loads, length, 0.0);
+    for load in loads {
+        if let SpanLoad::Point {
+            at,
+            force: f,
+            moment: m,
+        } = *load
+            && at <= 0.0
+        {
+            total_force += f;
+            total_moment_at_end += (Vector3::x() * at).cross(&f) + m;
+        }
+    }
     // Equilibrium of the whole segment, moments about the start.
     let fe = Vector3::new(r_end[0], r_end[1], r_end[2]);
     let me = Vector3::new(r_end[3], r_end[4], r_end[5]);

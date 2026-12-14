@@ -397,10 +397,11 @@ pub fn build(
         .collect()
 }
 
-/// Resultant force and moment about the origin of the shell tractions of a case.
+/// Resultant force and moment about `reference` of the shell tractions of a case.
 pub fn traction_resultant(
     elements: &[ShellElement],
     case: usize,
+    reference: &Vector3<f64>,
 ) -> (Vector3<f64>, Vector3<f64>, f64, f64) {
     let mut force = Vector3::zeros();
     let mut moment = Vector3::zeros();
@@ -416,7 +417,7 @@ pub fn traction_resultant(
         }
         for (p, w) in e.integration_points() {
             let f = t * w;
-            let m = p.cross(&f);
+            let m = (p - reference).cross(&f);
             force += f;
             moment += m;
             fs += f.abs().sum();

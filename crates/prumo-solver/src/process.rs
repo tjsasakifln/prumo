@@ -138,10 +138,13 @@ pub fn run_worker(
     if cancel.load(Ordering::Acquire) {
         return Err(WorkerError::Cancelled);
     }
-    let entities = input.nodes.len() + input.members.len() + input.shells.len();
+    let entities = input.nodes.len()
+        + input.members.len()
+        + input.shells.len()
+        + crate::analysis::interior_nodes(input);
     if entities > limits.max_entities {
         return Err(WorkerError::LimitExceeded(format!(
-            "{entities} nós, barras e cascas, acima de {}.",
+            "{entities} nós, barras, cascas e nós internos de seção variável, acima de {}.",
             limits.max_entities
         )));
     }
@@ -274,6 +277,69 @@ fn verify(
     };
     if !consistent {
         return mismatch("Conteúdo do resultado e estado declarado");
+    }
+    if result.engine.version != crate::analysis::ENGINE_VERSION {
+        return mismatch("Versão do motor do processo isolado");
+    }
+    if result.status == AnalysisStatus::Solved {
+        // Every node and member of the input appears exactly once, and
+        // reactions only name input nodes.
+        let nodes: std::collections::BTreeSet<&str> =
+            input.nodes.iter().map(|n| n.id.as_str()).collect();
+        let members: Vec<&str> = input.members.iter().map(|m| m.id.as_str()).collect();
+        for case in &result.cases {
+            let displaced: Vec<&str> = case.displacements.iter().map(|d| d.node.as_str()).collect();
+            let unique: std::collections::BTreeSet<&str> = displaced.iter().copied().collect();
+            let returned: Vec<&str> = case.members.iter().map(|m| m.member.as_str()).collect();
+            let finite = case
+                .reactions
+                .iter()
+                .all(|r| r.force_n.iter().chain(&r.moment_nm).all(|v| v.is_finite()));
+            if displaced.len() != nodes.len()
+                || unique != nodes
+                || returned != members
+                || !finite
+                || case
+                    .reactions
+                    .iter()
+                    .any(|r| !nodes.contains(r.node.as_str()))
+            {
+                return mismatch("Nós, barras ou reações do resultado");
+            }
+            // Shells: every input shell once, in input order, with finite
+            // resultants; regions never release peaks for design.
+            let shells: Vec<&str> = input.shells.iter().map(|s| s.id.as_str()).collect();
+            let returned: Vec<&str> = case.shells.iter().map(|s| s.shell.as_str()).collect();
+            let regions: std::collections::BTreeSet<&str> =
+                input.shells.iter().map(|s| s.region.as_str()).collect();
+            let returned_regions: std::collections::BTreeSet<&str> = case
+                .shell_regions
+                .iter()
+                .map(|r| r.region.as_str())
+                .collect();
+            let finite = case.shells.iter().all(|s| {
+                s.membrane_n_per_m
+                    .iter()
+                    .chain(&s.moment_nm_per_m)
+                    .chain(&s.shear_n_per_m)
+                    .all(|v| v.is_finite())
+            });
+            if returned != shells
+                || returned_regions != regions
+                || case.shell_regions.len() != regions.len()
+                || case.shell_regions.iter().any(|r| r.peaks_usable_for_design)
+                || !finite
+            {
+                return mismatch("Cascas ou regiões do resultado");
+            }
+        }
+        if input.shells.is_empty() != result.shell_mesh.is_none() {
+            return mismatch("Relatório de malha de cascas");
+        }
+        // The declared equilibrium is not trusted: recompute it here.
+        crate::analysis::recheck_equilibrium(input, result).map_err(|e| {
+            WorkerError::Protocol(format!("Equilíbrio do resultado não confere: {e}."))
+        })?;
     }
     Ok(())
 }

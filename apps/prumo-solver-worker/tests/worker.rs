@@ -322,6 +322,37 @@ fn dead_silent_malformed_or_oversized_worker_fails_closed() {
 }
 
 #[test]
+fn tampered_worker_answers_are_refused_by_the_client() {
+    // The client does not trust the declared `passed`: it checks the engine
+    // version and recomputes global equilibrium from the input loads.
+    let real = worker();
+    for (mode, expected) in [
+        ("tamper_version", "Versão do motor"),
+        ("tamper_reaction", "Equilíbrio"),
+    ] {
+        let (directory, path) = fault_binary(mode);
+        std::fs::write(
+            directory.path().join("real_worker_path"),
+            real.to_str().unwrap(),
+        )
+        .unwrap();
+        let result = process::run_worker(
+            &path,
+            &model(),
+            &AtomicBool::new(false),
+            WorkerLimits::default(),
+        );
+        match result {
+            Err(WorkerError::Protocol(message)) => {
+                assert!(message.contains(expected), "{mode}: {message}");
+            }
+            other => panic!("{mode}: {other:?}"),
+        }
+        directory.close().unwrap();
+    }
+}
+
+#[test]
 fn worker_rejects_wrong_protocol_and_unknown_fields() {
     for body in [
         r#"{"protocol_version":2,"request_id":"x","input":{}}"#.to_string(),
