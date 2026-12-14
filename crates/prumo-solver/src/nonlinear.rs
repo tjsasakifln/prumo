@@ -2456,6 +2456,118 @@ pub fn recheck(input: &AnalysisInput, result: &AnalysisResult) -> Result<(), Str
         if !check.passed {
             return Err(format!("caso '{}': desequilíbrio recalculado de força {:.3e} e de momento {:.3e}", case.id, check.relative_force_error, check.relative_moment_error));
         }
+        recheck_declared(input, case, nl, second, tolerance)?;
+    }
+    Ok(())
+}
+
+/// Derived quantities of a converged case, recomputed from the discrete state
+/// instead of being taken from the worker: P-Δ moment, largest translation
+/// and amplification, the active set against the member and support rules,
+/// the full load reached, and the buckling report's fixed declarations,
+/// order and multiplicities.
+fn recheck_declared(
+    input: &AnalysisInput,
+    case: &LoadCase,
+    nl: &NonlinearCaseReport,
+    second: [f64; 3],
+    tolerance: f64,
+) -> Result<(), String> {
+    let fail = |what: &str| Err(format!("caso '{}': {what} não confere com o estado discreto", case.id));
+    let close = |a: f64, b: f64| (a - b).abs() <= 1.0e-9 * a.abs().max(b.abs()).max(1.0e-300);
+    if !(0..3).all(|k| (nl.second_order_moment_nm[k] - second[k]).abs() <= 1.0e-9 * (1.0 + Vector3::from(second).amax())) {
+        return fail("momento de segunda ordem declarado");
+    }
+    let user: BTreeSet<&str> = input.nodes.iter().map(|n| n.id.as_str()).collect();
+    let largest = nl
+        .nodes
+        .iter()
+        .filter(|s| user.contains(s.node.as_str()))
+        .map(|s| Vector3::from(s.translation_m).norm())
+        .fold(0.0_f64, f64::max);
+    if !nl.max_translation_m.is_some_and(|m| close(m, largest)) {
+        return fail("maior translação declarada");
+    }
+    let amplification = match nl.first_order_max_translation_m {
+        Some(first) if first > 0.0 => Some(largest / first),
+        _ => None,
+    };
+    match (nl.amplification, amplification) {
+        (None, None) => {}
+        (Some(a), Some(b)) if close(a, b) => {}
+        _ => return fail("fator de amplificação declarado"),
+    }
+    if (nl.load_factor_reached - 1.0).abs() > 1.0e-12 || !nl.steps.last().is_some_and(|s| s.converged && (s.load_factor - 1.0).abs() <= 1.0e-12) {
+        return fail("fator de carga final");
+    }
+    // Active set: every state-dependent member once, with its rule kept.
+    let state_members: Vec<&Member> = input
+        .members
+        .iter()
+        .filter(|m| !matches!(m.behavior, MemberBehavior::Frame | MemberBehavior::Truss))
+        .collect();
+    if state_members.len() != nl.members.len() {
+        return fail("lista de barras de comportamento dependente do estado");
+    }
+    let force_scale = nl.segments.iter().fold(1.0_f64, |m, s| m.max(s.axial_force_n.abs()));
+    let slack = tolerance.max(1.0e-9) * force_scale;
+    for (member, activity) in state_members.iter().zip(&nl.members) {
+        let segments: Vec<f64> = nl.segments.iter().filter(|s| s.member == member.id).map(|s| s.axial_force_n).collect();
+        let rule_kept = match member.behavior {
+            MemberBehavior::CompressionOnly => activity.axial_force_n <= slack,
+            _ => activity.axial_force_n >= -slack,
+        };
+        let consistent = if activity.active {
+            segments.iter().all(|n| close(*n, activity.axial_force_n) || (n - activity.axial_force_n).abs() <= slack)
+        } else {
+            activity.axial_force_n == 0.0 && segments.iter().all(|n| *n == 0.0)
+        };
+        if activity.member != member.id || !rule_kept || !consistent {
+            return fail(&format!("estado da barra '{}'", member.id));
+        }
+    }
+    // Unilateral supports: engaged ones push only in the allowed sense and
+    // released ones move away from the contact with no reaction.
+    let mut expected = BTreeMap::new();
+    for support in &input.supports {
+        for (dof, condition) in support.conditions.iter().enumerate() {
+            if let SupportCondition::Unilateral { prevents_positive } = condition {
+                expected.insert((support.node.as_str(), DOF_LABELS[dof]), if *prevents_positive { 1.0 } else { -1.0 });
+            }
+        }
+    }
+    let listed: BTreeSet<(&str, &str)> = nl.supports.iter().map(|s| (s.node.as_str(), s.dof.as_str())).collect();
+    if expected.len() != nl.supports.len() || listed.len() != nl.supports.len() {
+        return fail("lista de apoios unilaterais");
+    }
+    let reaction_scale = 1.0 + nl.supports.iter().fold(0.0_f64, |m, s| m.max(s.reaction.abs()));
+    for state in &nl.supports {
+        let Some(sense) = expected.get(&(state.node.as_str(), state.dof.as_str())) else {
+            return fail("lista de apoios unilaterais");
+        };
+        let ok = if state.engaged {
+            state.displacement == 0.0 && state.reaction * sense <= 1.0e-9 * reaction_scale
+        } else {
+            state.reaction == 0.0 && state.displacement * sense <= 1.0e-12
+        };
+        if !ok {
+            return fail(&format!("estado do apoio unilateral '{}' {}", state.node, state.dof));
+        }
+    }
+    if let Some(b) = &nl.buckling {
+        let factors: Vec<f64> = b.modes.iter().map(|m| m.load_factor).collect();
+        let ascending = factors.windows(2).all(|w| w[0] <= w[1]) && factors.iter().all(|f| *f > 0.0);
+        let multiplicities = stability::multiplicities(&factors);
+        let ok = !b.usable_as_resistance
+            && !b.lateral_torsional_covered
+            && ascending
+            && b.modes.iter().zip(&multiplicities).all(|(m, k)| m.multiplicity == *k)
+            && (b.state != BucklingState::Converged || b.sturm_check_passed)
+            // A converged case never sits at or above its elastic critical load.
+            && (b.state != BucklingState::Converged || factors.first().is_some_and(|f| *f > 1.0));
+        if !ok {
+            return fail("relatório de flambagem");
+        }
     }
     Ok(())
 }

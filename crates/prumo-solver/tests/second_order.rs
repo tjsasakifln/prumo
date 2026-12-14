@@ -803,3 +803,38 @@ fn client_recheck_detects_altered_reactions_and_displacements() {
     altered.cases[0].displacements[1].translation_m.as_mut().unwrap()[0] *= 0.5;
     assert!(nonlinear::recheck(&model, &altered).is_err());
 }
+
+#[test]
+fn client_recheck_recomputes_declared_derived_quantities() {
+    let pcr = euler(2.0);
+    let mut s = settings(GeometricFormulation::PDelta, 8);
+    s.buckling = Some(BucklingSettings::default());
+    let model = with(column([F; 6], None, vec![nodal("B", [1000.0, 0.0, -0.5 * pcr], [0.0; 3])]), s);
+    let result = solved_nl(&model);
+    let tamper = |change: &dyn Fn(&mut NonlinearCaseReport)| {
+        let mut altered = result.clone();
+        change(&mut altered.nonlinear.as_mut().unwrap().cases[0]);
+        nonlinear::recheck(&model, &altered).is_err()
+    };
+    assert!(tamper(&|r| r.amplification = Some(r.amplification.unwrap() * 0.9)));
+    assert!(tamper(&|r| r.max_translation_m = Some(r.max_translation_m.unwrap() * 0.9)));
+    assert!(tamper(&|r| r.second_order_moment_nm[1] *= 0.5));
+    assert!(tamper(&|r| r.buckling.as_mut().unwrap().usable_as_resistance = true));
+    assert!(tamper(&|r| r.buckling.as_mut().unwrap().modes[0].multiplicity = 1));
+    assert!(tamper(&|r| r.buckling.as_mut().unwrap().modes[0].load_factor = 0.9));
+    assert!(tamper(&|r| r.load_factor_reached = 0.5));
+    // Active set of the braced panel and state of a unilateral contact.
+    let h = 20_000.0;
+    let panel = with(braced_panel(h, &["AC", "BD"], MemberBehavior::TensionOnly), settings(GeometricFormulation::FirstOrder, 1));
+    let solved_panel = solved_nl(&panel);
+    let mut altered = solved_panel.clone();
+    // The slack diagonal declared active with a compressive force.
+    let members = &mut altered.nonlinear.as_mut().unwrap().cases[0].members;
+    let slack = members.iter_mut().find(|m| !m.active).unwrap();
+    slack.active = true;
+    slack.axial_force_n = -1000.0;
+    assert!(nonlinear::recheck(&panel, &altered).is_err());
+    let mut altered = solved_panel;
+    altered.nonlinear.as_mut().unwrap().cases[0].members.pop();
+    assert!(nonlinear::recheck(&panel, &altered).is_err());
+}
