@@ -1,5 +1,6 @@
-//! Painel "Análise linear" (PRU-021/022). Executa pelo serviço do hospedeiro em
-//! segundo plano; mostra estado, equilíbrio, condicionamento e diagnósticos.
+//! Painel "Análise linear" (PRU-021/022/024). Executa pelo serviço do
+//! hospedeiro em segundo plano; mostra estado, equilíbrio, condicionamento,
+//! vínculos, diafragmas, condensação e diagnósticos.
 use crate::UiAction;
 use egui::{Color32, RichText};
 use prumo_domain::Project;
@@ -11,6 +12,8 @@ pub struct AnalysisRequest {
     pub expected_revision: u64,
     pub timoshenko: bool,
     pub justification: Option<String>,
+    /// Nós internos de um subsistema a condensar (vazio: sem condensação).
+    pub condensed_nodes: Vec<uuid::Uuid>,
 }
 
 #[derive(Default)]
@@ -22,6 +25,9 @@ pub struct AnalysisPanel {
     pub current: bool,
     pub timoshenko: bool,
     pub justification: String,
+    /// Nomes dos nós a condensar, separados por vírgula.
+    pub condensed: String,
+    pub message: String,
 }
 
 fn number(value: &Value) -> Option<f64> {
@@ -42,6 +48,14 @@ impl AnalysisPanel {
                 ui.text_edit_singleline(&mut self.justification)
                     .labelled_by(label.id);
             });
+            ui.horizontal(|ui| {
+                let label = ui.label("Nós a condensar (nomes separados por vírgula, opcional)");
+                ui.text_edit_singleline(&mut self.condensed)
+                    .labelled_by(label.id);
+            });
+            if !self.message.is_empty() {
+                ui.colored_label(Color32::LIGHT_RED, &self.message);
+            }
             if self.running {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -52,11 +66,18 @@ impl AnalysisPanel {
                 });
             } else if ui.button("Executar análise linear").clicked() {
                 let justification = self.justification.trim();
-                actions.push(UiAction::RunAnalysis(AnalysisRequest {
-                    expected_revision: project.revision,
-                    timoshenko: self.timoshenko,
-                    justification: (!justification.is_empty()).then(|| justification.to_owned()),
-                }));
+                match condensed_nodes(project, &self.condensed) {
+                    Ok(condensed_nodes) => {
+                        self.message.clear();
+                        actions.push(UiAction::RunAnalysis(AnalysisRequest {
+                            expected_revision: project.revision,
+                            timoshenko: self.timoshenko,
+                            justification: (!justification.is_empty()).then(|| justification.to_owned()),
+                            condensed_nodes,
+                        }));
+                    }
+                    Err(message) => self.message = message,
+                }
             }
             let Some(report) = &self.report else {
                 return;
@@ -112,7 +133,56 @@ impl AnalysisPanel {
                 number(&result["condition_estimate"])
                     .map_or_else(|| "não calculado".into(), |value| format!("{value:.3e}"))
             ));
+            let coupling = &result["coupling"];
+            if coupling.is_object() {
+                ui.label(format!(
+                    "Vínculos: {} graus dependentes eliminados por transformação exata (sem penalidade).",
+                    coupling["dependent_dofs"]
+                ));
+                for diaphragm in coupling["diaphragms"].as_array().into_iter().flatten() {
+                    let point = |v: &Value| match (number(&v[0]), number(&v[1])) {
+                        (Some(x), Some(y)) => format!("({x:.3}; {y:.3}) m"),
+                        _ => "não disponível".into(),
+                    };
+                    let check = &diaphragm["in_plane_check"];
+                    ui.label(format!(
+                        "Diafragma {} ({}): centro geométrico {}, centro de massa {}, centro de rigidez {}, excentricidade {}. Critério de uso: {}",
+                        diaphragm["id"].as_str().unwrap_or(""),
+                        diaphragm["kind"].as_str().unwrap_or(""),
+                        point(&diaphragm["geometric_centre_m"]),
+                        point(&diaphragm["mass_centre_m"]),
+                        point(&diaphragm["rigidity_centre_m"]),
+                        point(&diaphragm["eccentricity_m"]),
+                        if check.is_object() {
+                            format!(
+                                "razão de deformação no plano {:.3e} (X) e {:.3e} (Y), limite {}; {}",
+                                number(&check["deformation_ratio_x"]).unwrap_or(f64::NAN),
+                                number(&check["deformation_ratio_y"]).unwrap_or(f64::NAN),
+                                check["max_deformation_ratio"],
+                                if check["passed"] == true { "atendido" } else { "não atendido, veja os avisos" }
+                            )
+                        } else {
+                            "não conferido".into()
+                        }
+                    ));
+                }
+                for sub in coupling["substructures"].as_array().into_iter().flatten() {
+                    ui.label(format!(
+                        "Subsistema {} condensado: {} equações internas, {} de contorno; internos recuperados.",
+                        sub["id"].as_str().unwrap_or(""),
+                        sub["internal_equations"],
+                        sub["boundary"].as_array().map_or(0, Vec::len)
+                    ));
+                }
+            }
             for case in result["cases"].as_array().into_iter().flatten() {
+                if let Some(energy) = number(&case["strain_energy_j"]) {
+                    ui.label(format!(
+                        "Caso {}: energia de deformação {energy:.6e} J{}",
+                        case["id"].as_str().unwrap_or(""),
+                        number(&case["condensed_work_j"]).map_or_else(String::new, |w| format!(", trabalho no sistema condensado {w:.6e} J"))
+                    ));
+                }
                 let equilibrium = &case["equilibrium"];
                 ui.label(format!(
                     "Caso {}: erro relativo de forças {:.2e}, de momentos {:.2e} ({})",
@@ -160,6 +230,21 @@ impl AnalysisPanel {
             });
         });
     }
+}
+
+/// Resolve os nomes digitados para identidades de nós analíticos.
+fn condensed_nodes(project: &Project, text: &str) -> Result<Vec<uuid::Uuid>, String> {
+    let mut ids = Vec::new();
+    for name in text.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        let node = project
+            .model
+            .analytical_nodes
+            .iter()
+            .find(|node| node.name == name)
+            .ok_or_else(|| format!("Nó '{name}' não encontrado para condensação."))?;
+        ids.push(node.id);
+    }
+    Ok(ids)
 }
 
 fn node_name(project: &Project, id: &str) -> String {

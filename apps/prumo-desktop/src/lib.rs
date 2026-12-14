@@ -821,6 +821,14 @@ impl Desktop {
                 prumo_solver::Formulation::EulerBernoulli
             },
             formulation_justification: request.justification,
+            substructures: if request.condensed_nodes.is_empty() {
+                Vec::new()
+            } else {
+                vec![prumo_app::SubstructureRequest {
+                    name: "Subsistema condensado".into(),
+                    node_ids: request.condensed_nodes,
+                }]
+            },
             ..Default::default()
         };
         let cancel = Arc::new(AtomicBool::new(false));

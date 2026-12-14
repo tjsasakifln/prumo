@@ -97,7 +97,42 @@ pub(super) fn mechanics_edit() -> Value {
         json!({"member_id":id(),"start":point(),"end":point(),"justification":justification}),
         &["member_id", "start", "end", "justification"],
     );
+    let dof = json!({"type":"string","enum":["ux","uy","uz","rx","ry","rz"]});
+    let diaphragm = object(
+        json!({"name":text(prumo_domain::MAX_NAME_CHARACTERS),
+            "kind":{"type":"string","enum":["rigid","flexible","semi_rigid"],
+                "description":"rigid: ux, uy e rz dos nós seguem o mestre (eixos de engenharia, plano XY); flexible: sem vínculo; semi_rigid: exige cascas (PRU-023) e é recusado no cálculo."},
+            "master_node_id":id(),
+            "node_ids":{"type":"array","minItems":1,"maxItems":prumo_domain::mechanics::MAX_ITEMS,"items":id()},
+            "slab":{"oneOf":[{"type":"null"},object(
+                json!({"thickness_m":{"type":"number","exclusiveMinimum":0,"maximum":10},
+                    "material_id":id(),
+                    "opening_ratio":{"type":"number","minimum":0,"exclusiveMaximum":1}}),
+                &["thickness_m","material_id","opening_ratio"])]},
+            "mass_centre":{"oneOf":[{"type":"null"},point()]},
+            "justification":justification}),
+        &[
+            "name",
+            "kind",
+            "master_node_id",
+            "node_ids",
+            "slab",
+            "mass_centre",
+            "justification",
+        ],
+    );
+    let equation = object(
+        json!({"name":text(prumo_domain::MAX_NAME_CHARACTERS),
+            "terms":{"type":"array","minItems":2,"maxItems":64,"items":object(
+                json!({"node_id":id(),"dof":dof,"coefficient":{"type":"number"}}),
+                &["node_id","dof","coefficient"]),
+                "description":"Σ coeficiente·grau = 0 em eixos de engenharia, SI; o primeiro termo é o grau dependente."},
+            "justification":justification}),
+        &["name", "terms", "justification"],
+    );
     json!({"oneOf":[
+        tagged("operation","put_diaphragm",json!({"id":id(),"diaphragm":diaphragm}),&["id","diaphragm"]),
+        tagged("operation","put_constraint_equation",json!({"id":id(),"equation":equation}),&["id","equation"]),
         tagged("operation","put_support",json!({"id":id(),"support":support}),&["id","support"]),
         tagged("operation","put_release",json!({"id":id(),"release":release}),&["id","release"]),
         tagged("operation","put_rigid_link",json!({"id":id(),"link":link}),&["id","link"]),

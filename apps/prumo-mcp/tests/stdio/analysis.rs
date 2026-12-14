@@ -15,7 +15,7 @@ fn material(modulus_gpa: f64) -> Value {
 }
 
 /// Balanço de 4 m, seção 0,2 x 0,4 m, carga de 10 kN na ponta.
-fn cantilever(path: &Path) -> (ProjectService, Uuid, Uuid) {
+pub(crate) fn cantilever(path: &Path) -> (ProjectService, Uuid, Uuid) {
     let host = ProjectService::open(path, AccessMode::ReadWrite, "ui").unwrap();
     let project = host.create("Balanço MCP", LengthUnit::Metre).unwrap();
     let project = edit(

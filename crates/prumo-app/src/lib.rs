@@ -12,7 +12,8 @@ mod storage;
 mod transactions;
 pub use access::{AccessScope, ProjectGrant, ScopedModelView};
 pub use analysis::{
-    LastLinearAnalysis, LinearAnalysisOptions, LinearAnalysisReport, Translation, TranslationIssue,
+    LastLinearAnalysis, LinearAnalysisOptions, LinearAnalysisReport, SubstructureRequest,
+    Translation, TranslationIssue,
 };
 #[cfg(test)]
 mod storage_fault_tests;

@@ -139,6 +139,12 @@ struct AnalysisArgs {
     formulation_justification: Option<String>,
     #[serde(default)]
     variable_section_subdivisions: Option<u32>,
+    #[serde(default)]
+    diaphragm_max_deformation_ratio: Option<f64>,
+    #[serde(default)]
+    diaphragm_max_opening_ratio: Option<f64>,
+    #[serde(default)]
+    substructures: Vec<prumo_app::SubstructureRequest>,
 }
 
 pub(super) enum Operation {
@@ -245,6 +251,13 @@ impl Operation {
                         variable_section_subdivisions: a
                             .variable_section_subdivisions
                             .unwrap_or(defaults.variable_section_subdivisions),
+                        diaphragm_max_deformation_ratio: a
+                            .diaphragm_max_deformation_ratio
+                            .unwrap_or(defaults.diaphragm_max_deformation_ratio),
+                        diaphragm_max_opening_ratio: a
+                            .diaphragm_max_opening_ratio
+                            .unwrap_or(defaults.diaphragm_max_opening_ratio),
+                        substructures: a.substructures,
                     },
                 )
             }),
@@ -529,12 +542,21 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
     if grant.allows(AccessScope::Calculation) {
         result.push(definition(
             "prumo.analysis.run",
-            "Executa a análise estática linear de pórticos e treliças da revisão informada num processo isolado, com o caso único 'acoes' (soma das ações nodais). Recusa vínculos rígidos, superfícies, apoios unilaterais, seções excêntricas ou não principais e barras sem enquadramento, com diagnóstico localizado. Retorna estado, deslocamentos, reações, esforços, equilíbrio, condicionamento e hash. Com escopo de modelo registra o resumo no grafo de dependências; não altera o modelo e não libera dimensionamento.",
+            "Executa a análise estática linear de pórticos e treliças da revisão informada num processo isolado, com o caso único 'acoes' (soma das ações nodais). Vínculos rígidos, equações de vínculo e diafragmas rígidos do modelo entram como restrições exatas (eliminação mestre–escravo, sem penalidade); restrições redundantes, conflitantes ou circulares são recusadas antes do cálculo com nó, grau e vínculo. Diafragma rígido informa centro de rigidez, excentricidade e critério de uso; semirrígido é recusado até as cascas. Subsistemas podem ser condensados com recuperação dos internos. Recusa superfícies, apoios unilaterais, seções excêntricas ou não principais e barras sem enquadramento. Retorna estado, deslocamentos, reações, esforços, forças nos vínculos, energia, equilíbrio, condicionamento e hash. Com escopo de modelo registra o resumo no grafo de dependências; não altera o modelo e não libera dimensionamento.",
             json!({
                 "expected_revision":{"type":"integer","minimum":1},
                 "formulation":{"type":"string","enum":["euler_bernoulli","timoshenko"]},
                 "formulation_justification":{"oneOf":[{"type":"null"},{"type":"string","maxLength":2000}]},
-                "variable_section_subdivisions":{"type":"integer","minimum":1,"maximum":1000}
+                "variable_section_subdivisions":{"type":"integer","minimum":1,"maximum":1000},
+                "diaphragm_max_deformation_ratio":{"type":"number","exclusiveMinimum":0,
+                    "description":"Critério de uso do diafragma rígido: razão máxima entre a deformação estimada da laje no plano e o deslocamento lateral. Padrão 0,1 (triagem do Prumo, não normativa)."},
+                "diaphragm_max_opening_ratio":{"type":"number","minimum":0,"exclusiveMaximum":1,
+                    "description":"Fração máxima de aberturas da laje para o diafragma rígido sem aviso. Padrão 0,3."},
+                "substructures":{"type":"array","maxItems":64,"items":{"type":"object","additionalProperties":false,
+                    "properties":{"name":{"type":"string","minLength":1,"maxLength":128},
+                        "node_ids":{"type":"array","minItems":1,"maxItems":50000,"items":{"type":"string","format":"uuid"}}},
+                    "required":["name","node_ids"]},
+                    "description":"Subsistemas condensados na solução (superelementos); os nós internos são recuperados após a solução do contorno."}
             }),
             &["expected_revision"],
             false,
