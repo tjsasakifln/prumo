@@ -20,6 +20,12 @@ pub const LOCKING_SLENDERNESS: f64 = 20.0;
 pub const LOCKING_SHEAR_FRACTION: f64 = 0.25;
 /// Singular radius factor applied to the largest adjacent edge when no radius is given.
 pub const SINGULAR_RADIUS_FACTOR: f64 = 1.5;
+/// Largest angle between the declared normal and the normal of the element
+/// geometry (degrees). Above it the declared orientation is refused.
+pub const MAX_NORMAL_DEVIATION_DEG: f64 = 30.0;
+/// Drilling (in-plane rotation penalty) energy above this fraction of the
+/// region strain energy: the result depends on the declared penalty.
+pub const DRILLING_ENERGY_FRACTION: f64 = 0.01;
 const REENTRANT_TOLERANCE_DEG: f64 = 1.0;
 
 fn diag(severity: Severity, code: &str, message: String) -> Diagnostic {
@@ -208,6 +214,16 @@ pub fn validate_shells(
                 continue;
             }
         };
+        let actual = geometry.rotation.row(2).transpose();
+        let deviation = actual
+            .dot(&Vector3::from(shell.normal))
+            .clamp(-1.0, 1.0)
+            .acos()
+            .to_degrees();
+        if deviation > MAX_NORMAL_DEVIATION_DEG {
+            out.push(shell_diag(Severity::Error, "shell_normal_mismatch", id, format!("Casca '{id}': a normal declarada difere {deviation:.1}° da normal da geometria (limite {MAX_NORMAL_DEVIATION_DEG}°). Declare a normal coerente com os nós; nada foi corrigido automaticamente.")));
+            continue;
+        }
         let q = shell::quality(&geometry);
         report.min_jacobian_ratio = report.min_jacobian_ratio.min(q.jacobian_ratio);
         report.max_aspect_ratio = report.max_aspect_ratio.max(q.aspect_ratio);
@@ -316,6 +332,7 @@ pub fn validate_shells(
             "Integração completa do cisalhamento transversal (estudo de travamento)".into();
         out.push(diag(Severity::Warning, "full_integration_locking_study", format!("{} elemento(s) com integração completa do cisalhamento: formulação sujeita a travamento em placas finas, aceita apenas para estudo comparativo.", full_integration.len())));
     }
+    drilling_connections(input, nodes, out);
     if report.min_thickness_m == f64::MAX {
         report.min_thickness_m = 0.0;
     }
@@ -326,6 +343,55 @@ pub fn validate_shells(
         report.min_angle_deg = 0.0;
     }
     Some(report)
+}
+
+/// Bars ending at a shell node and nodal moments about a shell normal are
+/// carried by the in-plane rotation penalty (drilling), whose value is a
+/// declared hypothesis, not a physical stiffness. Reported, never hidden.
+fn drilling_connections(
+    input: &AnalysisInput,
+    nodes: &BTreeMap<&str, [f64; 3]>,
+    out: &mut Vec<Diagnostic>,
+) {
+    let mut normals: BTreeMap<&str, Vec<Vector3<f64>>> = BTreeMap::new();
+    for shell in &input.shells {
+        if let Some(Ok(g)) = shell_geometry(shell, nodes) {
+            for n in &shell.nodes {
+                normals
+                    .entry(n.as_str())
+                    .or_default()
+                    .push(g.rotation.row(2).transpose());
+            }
+        }
+    }
+    for member in &input.members {
+        for end in [&member.start_node, &member.end_node] {
+            if normals.contains_key(end.as_str()) {
+                out.push(Diagnostic {
+                    member: Some(member.id.clone()),
+                    node: Some(end.clone()),
+                    ..diag(Severity::Warning, "drilling_dependent_connection", format!("Barra '{}' ligada à casca só pelo nó '{end}': a rotação em torno da normal da casca (torção do pilar, flexão no plano da laje) é transmitida pela penalidade de giro no plano, hipótese declarada. Confira a sensibilidade a `shell_drilling_factor` antes de usar esses esforços.", member.id))
+                });
+            }
+        }
+    }
+    for case in &input.load_cases {
+        for load in &case.loads {
+            if let Load::Nodal {
+                node, moment_nm, ..
+            } = load
+                && let Some(list) = normals.get(node.as_str())
+            {
+                let m = Vector3::from(*moment_nm);
+                if m.norm() > 0.0 && list.iter().any(|n| n.dot(&m).abs() > 1.0e-6 * m.norm()) {
+                    out.push(Diagnostic {
+                        node: Some(node.clone()),
+                        ..diag(Severity::Warning, "drilling_moment_load", format!("Caso '{}': momento no nó de casca '{node}' com componente em torno da normal; é resistido pela penalidade de giro no plano e o resultado local depende de `shell_drilling_factor`.", case.id))
+                    });
+                }
+            }
+        }
+    }
 }
 
 pub fn validate_traction(
@@ -434,8 +500,9 @@ pub struct Context<'a> {
     pub input: &'a AnalysisInput,
     pub labels: &'a [String],
     pub positions: &'a [Vector3<f64>],
-    /// Translations restrained (fixed or spring) at a node.
-    pub restrained: &'a [bool],
+    /// Restrained translation directions (fixed or spring), global unit
+    /// vectors, per node.
+    pub restrained: &'a [Vec<Vector3<f64>>],
     /// Bars (members) attached to each node, by the other end node.
     pub bar_neighbours: &'a [Vec<usize>],
 }
@@ -582,8 +649,29 @@ pub fn recover(
                     singular.push((node, SingularityKind::ReentrantCorner));
                 }
             }
-            if ctx.restrained[node] && !neighbours[&node].iter().any(|n| ctx.restrained[*n]) {
-                singular.push((node, SingularityKind::PointSupport));
+            // Restraint across the surface: a restrained direction with a
+            // component along the normal of an element at the node.
+            let normal = |n: usize| -> Vector3<f64> {
+                node_elements[&n]
+                    .iter()
+                    .map(|(i, _)| elements[*i].geometry.rotation.row(2).transpose())
+                    .fold(Vector3::zeros(), |a, v| a + v)
+                    .normalize()
+            };
+            let transverse = |n: usize| -> bool {
+                let z = normal(n);
+                ctx.restrained[n].iter().any(|d| d.dot(&z).abs() > 0.5)
+            };
+            if transverse(node) {
+                let restrained_neighbours = neighbours[&node]
+                    .iter()
+                    .filter(|n| node_elements.contains_key(n) && transverse(**n))
+                    .count();
+                match restrained_neighbours {
+                    0 => singular.push((node, SingularityKind::PointSupport)),
+                    1 => singular.push((node, SingularityKind::LineSupportEnd)),
+                    _ => {}
+                }
             }
             if ctx.bar_neighbours[node]
                 .iter()

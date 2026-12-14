@@ -80,7 +80,9 @@ fn observed_order(e21: f64, e32: f64, r21: f64, r32: f64) -> f64 {
     }
     for _ in 0..100 {
         let q = ((r21.powf(p) - s) / (r32.powf(p) - s)).ln();
-        let next = (ratio + q).abs() / r21.ln();
+        // No absolute value: a negative order means divergence and must stay
+        // negative (it used to be folded into a positive order).
+        let next = (ratio + q) / r21.ln();
         if !next.is_finite() {
             break;
         }
@@ -136,11 +138,28 @@ pub fn assess(
         out.reason = "Sem variação entre as três malhas.".into();
         return out;
     }
+    let not_converged = if singular_region {
+        ConvergenceStatus::Singular
+    } else {
+        ConvergenceStatus::NotConverged
+    };
     if e21.abs() <= negligible {
-        out.status = ConvergenceStatus::Converged;
-        out.gci_fine = Some(0.0);
-        out.extrapolated = Some(f1);
-        out.reason = "Variação desprezível entre as duas malhas mais finas.".into();
+        // A large coarse change followed by a negligible fine change does not
+        // demonstrate convergence (it can be a coincidence or a plateau).
+        out.status = not_converged;
+        out.reason = format!(
+            "Variação desprezível só entre as duas malhas mais finas, depois de variação de {:.3} % entre as mais grossas: não demonstra convergência; use uma quarta malha.",
+            100.0 * (e32 / scale).abs()
+        );
+        return out;
+    }
+    if e32 / e21 > 0.0 && e21.abs() >= e32.abs() {
+        // Monotonic and the change does not shrink with refinement: divergent.
+        out.status = not_converged;
+        out.reason = format!(
+            "Sequência divergente: a variação entre as malhas finas ({:.3e}) não é menor que entre as grossas ({:.3e}).",
+            e21, e32
+        );
         return out;
     }
     if e32 / e21 < 0.0 {

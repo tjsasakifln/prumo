@@ -413,14 +413,26 @@ impl ShellElement {
         (k + k.transpose()) * 0.5
     }
 
-    /// Transformation from global to local dofs (24 × 24).
+    /// Transformation from global node dofs to the local dofs of the flat
+    /// (projected) element, 24 × 24: rotation to local axes followed by rigid
+    /// links from each node to its projection on the mean plane. A warped node
+    /// lies at h·z above its projection, so u_p = u − h·θy and v_p = v + h·θx
+    /// (local axes). With the links a rigid motion of the warped element is a
+    /// rigid motion of the flat element and stores no energy (Rankin e
+    /// Nour-Omid, 1988, projeção de corpo rígido por elos).
     pub fn transformation(&self) -> Matrix24 {
         let mut t = Matrix24::zeros();
         for block in 0..8 {
             t.fixed_view_mut::<3, 3>(3 * block, 3 * block)
                 .copy_from(&self.geometry.rotation);
         }
-        t
+        let mut links = Matrix24::identity();
+        for (k, h) in self.geometry.warp.iter().enumerate() {
+            let b = 6 * k;
+            links[(b + U, b + RY)] = -h;
+            links[(b + V, b + RX)] = *h;
+        }
+        links * t
     }
 
     pub fn local_displacements(&self, global: &Vector24) -> Vector24 {
@@ -509,11 +521,17 @@ impl Element for ShellElement {
         if let Some(traction) = self.tractions.get(case)
             && traction.norm() > 0.0
         {
+            // Consistent forces at the projected nodes, local axes, carried to
+            // the nodes through the rigid links: f_node = (W·T)ᵀ f_projected.
+            let mut local = Vector24::zeros();
             for (k, f) in self.traction_forces(traction).iter().enumerate() {
+                let fl = self.geometry.rotation * f;
                 for d in 0..3 {
-                    out[6 * k + d] = -f[d];
+                    local[6 * k + d] = -fl[d];
                 }
             }
+            let global = self.transformation().transpose() * local;
+            out.copy_from_slice(global.as_slice());
         }
         out
     }

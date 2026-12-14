@@ -340,6 +340,13 @@ fn verify(
         crate::analysis::recheck_equilibrium(input, result).map_err(|e| {
             WorkerError::Protocol(format!("Equilíbrio do resultado não confere: {e}."))
         })?;
+        // Shell resultants, singular zones and peaks are recomputed here from
+        // the returned displacements; the worker is not trusted for them.
+        crate::analysis::recheck_shells(input, result).map_err(|e| {
+            WorkerError::Protocol(format!(
+                "Recuperação de esforços das cascas não confere: {e}."
+            ))
+        })?;
     }
     Ok(())
 }

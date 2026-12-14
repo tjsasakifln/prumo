@@ -24,6 +24,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_TRIANGLES: usize = 60_000;
 pub const MAX_QUADS: usize = 400_000;
+/// Boundary nodes (ear clipping is quadratic or worse in this number).
+pub const MAX_BOUNDARY_POINTS: usize = 4_000;
+/// Smallest accepted target size (m), local refinement factor and grading.
+pub const MIN_TARGET_SIZE_M: f64 = 0.01;
+pub const MIN_REFINEMENT_FACTOR: f64 = 0.05;
+pub const MIN_GRADING: f64 = 0.05;
+pub const MAX_GRADING: f64 = 10.0;
+pub const MAX_HARD_POINTS: usize = 1_000;
+/// Equilateral triangle area per h²: √3/4.
+const TRIANGLE_AREA_PER_H2: f64 = 0.433_012_701_892_219_3;
 const SMOOTHING_PASSES: usize = 8;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -121,6 +131,8 @@ pub enum MeshError {
     TooManyElements(usize),
     #[error("Falha geométrica na triangulação: {0}")]
     Triangulation(String),
+    #[error("Geração de malha cancelada.")]
+    Cancelled,
 }
 
 fn sub(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
@@ -479,7 +491,12 @@ fn ear_clip(points: &[[f64; 2]], polygon: Vec<usize>) -> Result<Vec<[usize; 3]>,
 }
 
 /// Samples a segment so that ∫ds/h is equidistributed.
-fn sample_segment(a: [f64; 2], b: [f64; 2], size: &SizeField) -> Vec<[f64; 2]> {
+fn sample_segment(
+    a: [f64; 2],
+    b: [f64; 2],
+    size: &SizeField,
+    budget: usize,
+) -> Result<Vec<[f64; 2]>, MeshError> {
     const SAMPLES: usize = 256;
     let length = dist(a, b);
     let mut cumulative = vec![0.0];
@@ -492,6 +509,10 @@ fn sample_segment(a: [f64; 2], b: [f64; 2], size: &SizeField) -> Vec<[f64; 2]> {
         cumulative.push(cumulative[k - 1] + w);
     }
     let total = cumulative[SAMPLES];
+    // Checked before allocating: the count follows from ∫ds/h.
+    if !(total.is_finite() && total.round() <= budget as f64) {
+        return Err(MeshError::TooManyElements(MAX_QUADS));
+    }
     let n = total.round().max(1.0) as usize;
     let mut out = vec![a];
     for k in 1..n {
@@ -507,17 +528,66 @@ fn sample_segment(a: [f64; 2], b: [f64; 2], size: &SizeField) -> Vec<[f64; 2]> {
             / SAMPLES as f64;
         out.push([a[0] + (b[0] - a[0]) * s, a[1] + (b[1] - a[1]) * s]);
     }
-    out
+    Ok(out)
+}
+
+/// Estimated triangle count ∫ dA / (√3/4·h(p)²), sampled on a 128 × 128 grid
+/// over the bounding box, counting only points of the material.
+fn estimated_triangles(outer: &[[f64; 2]], holes: &[Vec<[f64; 2]>], size: &SizeField) -> f64 {
+    const GRID: usize = 128;
+    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+    for p in outer {
+        for k in 0..2 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    let (dx, dy) = ((hi[0] - lo[0]) / GRID as f64, (hi[1] - lo[1]) / GRID as f64);
+    let mut total = 0.0;
+    for i in 0..GRID {
+        for j in 0..GRID {
+            let p = [lo[0] + (i as f64 + 0.5) * dx, lo[1] + (j as f64 + 0.5) * dy];
+            if point_in_ring(p, outer) && !holes.iter().any(|h| point_in_ring(p, h)) {
+                let h = size.at(p);
+                total += dx * dy / (TRIANGLE_AREA_PER_H2 * h * h);
+            }
+        }
+    }
+    total
+}
+
+fn check(cancel: &std::sync::atomic::AtomicBool) -> Result<(), MeshError> {
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        Err(MeshError::Cancelled)
+    } else {
+        Ok(())
+    }
 }
 
 pub fn generate(input: &MeshInput) -> Result<Mesh2d, MeshError> {
+    generate_with_cancel(input, &std::sync::atomic::AtomicBool::new(false))
+}
+
+/// As [`generate`], polling `cancel` between stages and inside the loops. The
+/// parameters have absolute lower bounds and the element count is estimated
+/// from the size field before any large allocation.
+pub fn generate_with_cancel(
+    input: &MeshInput,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Mesh2d, MeshError> {
     let h = input.target_size_m;
     let r = input.refinement;
-    if !(h.is_finite() && h > 0.0)
-        || !(r.factor.is_finite() && r.factor > 0.0 && r.factor <= 1.0)
-        || !(r.grading.is_finite() && r.grading > 0.0)
+    if !(h.is_finite() && h >= MIN_TARGET_SIZE_M)
+        || !(r.factor.is_finite() && r.factor >= MIN_REFINEMENT_FACTOR && r.factor <= 1.0)
+        || !(r.grading.is_finite() && (MIN_GRADING..=MAX_GRADING).contains(&r.grading))
     {
         return Err(MeshError::InvalidSize);
+    }
+    if input.hard_points.len() > MAX_HARD_POINTS
+        || input.outline.len() > MAX_BOUNDARY_POINTS
+        || input.holes.iter().map(Vec::len).sum::<usize>() > MAX_BOUNDARY_POINTS
+    {
+        return Err(MeshError::TooManyElements(MAX_QUADS));
     }
     let extent = input
         .outline
@@ -641,6 +711,11 @@ pub fn generate(input: &MeshInput) -> Result<Mesh2d, MeshError> {
         near: h * r.factor,
         grading: r.grading,
     };
+    let estimate = estimated_triangles(&outer, &holes, &size);
+    if !(estimate.is_finite() && estimate <= MAX_TRIANGLES as f64) {
+        return Err(MeshError::TooManyElements(MAX_QUADS));
+    }
+    check(cancel)?;
     // Boundary sampling.
     let mut points: Vec<[f64; 2]> = Vec::new();
     let mut hard_nodes: Vec<(String, usize)> = Vec::new();
@@ -659,7 +734,8 @@ pub fn generate(input: &MeshInput) -> Result<Mesh2d, MeshError> {
                 } else {
                     end
                 };
-                let samples = sample_segment(*p, q, &size);
+                let budget = MAX_BOUNDARY_POINTS.saturating_sub(points.len());
+                let samples = sample_segment(*p, q, &size, budget)?;
                 for (j, sp) in samples.into_iter().enumerate() {
                     if j == 0
                         && let Some(id) = id
@@ -674,9 +750,10 @@ pub fn generate(input: &MeshInput) -> Result<Mesh2d, MeshError> {
         ring_indices.push(indices);
     }
     let boundary_count = points.len();
-    if boundary_count > MAX_TRIANGLES {
+    if boundary_count > MAX_BOUNDARY_POINTS {
         return Err(MeshError::TooManyElements(MAX_QUADS));
     }
+    check(cancel)?;
     // Bridge holes into the outer ring (rightmost hole first).
     let mut polygon = ring_indices[0].clone();
     let mut order: Vec<usize> = (1..ring_indices.len()).collect();
@@ -800,6 +877,7 @@ pub fn generate(input: &MeshInput) -> Result<Mesh2d, MeshError> {
     }
     // Refinement by longest-edge bisection.
     for _ in 0..200 {
+        check(cancel)?;
         let mut refined = 0;
         for t in tri.alive() {
             let Some(tr) = tri.tris[t] else { continue };
@@ -836,6 +914,7 @@ pub fn generate(input: &MeshInput) -> Result<Mesh2d, MeshError> {
         }
     }
     for _ in 0..SMOOTHING_PASSES {
+        check(cancel)?;
         for (&v, ts) in &incident {
             if fixed.contains(&v) {
                 continue;

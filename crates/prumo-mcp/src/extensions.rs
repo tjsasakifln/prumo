@@ -564,11 +564,11 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
             "formulation_justification":{"oneOf":[{"type":"null"},{"type":"string","maxLength":2000}]},
             "variable_section_subdivisions":{"type":"integer","minimum":1,"maximum":1000},
             "surfaces":{"type":"object","additionalProperties":false,"properties":{
-                "target_size_m":{"oneOf":[{"type":"null"},{"type":"number","exclusiveMinimum":0}]},
+                "target_size_m":{"oneOf":[{"type":"null"},{"type":"number","minimum":prumo_solver::mesh::MIN_TARGET_SIZE_M}]},
                 "refinement_level":{"type":"integer","minimum":0,"maximum":3},
-                "local_refinement_factor":{"type":"number","exclusiveMinimum":0,"maximum":1},
-                "grading":{"type":"number","exclusiveMinimum":0},
-                "formulation":{"type":"string","enum":["mitc4","full_integration_locking_study"]},
+                "local_refinement_factor":{"type":"number","minimum":prumo_solver::mesh::MIN_REFINEMENT_FACTOR,"maximum":1},
+                "grading":{"type":"number","minimum":prumo_solver::mesh::MIN_GRADING,"maximum":prumo_solver::mesh::MAX_GRADING},
+                "formulation":{"type":"string","enum":["mitc4"]},
                 "drilling_factor":{"type":"number","minimum":1e-8,"maximum":1}
             }}
         });

@@ -317,3 +317,58 @@ fn unstructured_plate_converges_to_the_navier_series() {
     let study = convergence::assess(&values, &sizes, convergence::DISPLACEMENT, false);
     assert_eq!(study.status, ConvergenceStatus::Converged, "{study:?}");
 }
+
+#[test]
+fn excessive_or_tiny_sizes_are_refused_before_allocating() {
+    // Achado A2 da revisão: h = 1e-6 numa laje 6 × 4 alocava 2e7 pontos de
+    // contorno. Limites absolutos e estimativa a priori, conferidos em tempo.
+    let started = std::time::Instant::now();
+    for (h, factor, grading) in [
+        (1.0e-6, 0.35, 0.4),
+        (0.005, 0.35, 0.4),
+        (0.6, 1.0e-6, 0.4),
+        (0.6, 0.35, 1.0e-9),
+        (0.6, 0.35, 1.0e6),
+    ] {
+        let mut input = slab();
+        input.target_size_m = h;
+        input.refinement = LocalRefinement { factor, grading };
+        assert!(
+            matches!(mesh::generate(&input), Err(MeshError::InvalidSize)),
+            "{h} {factor} {grading}"
+        );
+    }
+    // Acima dos mínimos, mas com contagem estimada acima do limite.
+    let mut input = slab();
+    input.target_size_m = 0.02;
+    assert!(matches!(
+        mesh::generate(&input),
+        Err(MeshError::TooManyElements(_))
+    ));
+    input.target_size_m = 0.6;
+    input.hard_points = (0..1001)
+        .map(|k| HardPoint {
+            id: format!("p{k}"),
+            position: [0.1 + 0.005 * k as f64, 0.2],
+            refine: false,
+        })
+        .collect();
+    assert!(matches!(
+        mesh::generate(&input),
+        Err(MeshError::TooManyElements(_))
+    ));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn generation_honours_cancellation() {
+    let cancel = std::sync::atomic::AtomicBool::new(true);
+    assert!(matches!(
+        mesh::generate_with_cancel(&slab(), &cancel),
+        Err(MeshError::Cancelled)
+    ));
+}

@@ -375,6 +375,13 @@ async fn shell_analysis_and_mesh_study_run_through_mcp_like_the_ui_service() {
     // comparados com tolerância registrada de 1e-9 do maior valor absoluto de
     // cada campo: o motor em processo e o binário do worker podem diferir na
     // ordem das operações de ponto flutuante.
+    // Determinismo entre processos: a malha gerada no processo do servidor MCP
+    // e a gerada neste processo de teste são idênticas (nós, quadriláteros,
+    // qualidade e desenho).
+    assert_eq!(
+        report["surfaces"],
+        serde_json::to_value(&direct.surfaces).unwrap()
+    );
     let direct_cases = serde_json::to_value(&direct.result.as_ref().unwrap().cases).unwrap();
     let (mut mcp, mut ui) = (Vec::new(), Vec::new());
     flatten("", &report["result"]["cases"], &mut mcp);

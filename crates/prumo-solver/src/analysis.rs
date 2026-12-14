@@ -1615,32 +1615,14 @@ fn solve(
             (Vec::new(), Vec::new(), Vec::new())
         } else {
             let all: Vec<[f64; 6]> = (0..node_count).map(node_displacement).collect();
-            let restrained: Vec<bool> = (0..node_count)
-                .map(|i| {
-                    (0..3).any(|d| {
-                        matches!(
-                            conditions[i][d],
-                            SupportCondition::Fixed | SupportCondition::Spring { .. }
-                        )
-                    })
-                })
-                .collect();
-            let mut bar_neighbours = vec![Vec::new(); node_count];
-            for bar in &model.elements {
-                let [a, b] = bar.bar.nodes;
-                bar_neighbours[a].push(b);
-                bar_neighbours[b].push(a);
-            }
-            let context = shell_analysis::Context {
-                input,
-                labels: &model.labels,
-                positions: &model.positions,
-                restrained: &restrained,
-                bar_neighbours: &bar_neighbours,
-            };
-            shell_analysis::recover(&context, &model.shells, &all, case_index)
+            recover_shells(input, &model, &all, case_index)
         };
         for region in &shell_regions {
+            if region.drilling_energy_j
+                > shell_analysis::DRILLING_ENERGY_FRACTION * region.strain_energy_j
+            {
+                diagnostics.push(diagnostic(Severity::Warning, "drilling_energy_significant", format!("Caso '{}', região '{}': a penalidade de giro no plano guarda {:.1} % da energia de deformação (limite {:.0} %). O resultado depende do fator declarado `shell_drilling_factor` = {}; não use sem estudo de sensibilidade.", case.id, region.region, 100.0 * region.drilling_energy_j / region.strain_energy_j, 100.0 * shell_analysis::DRILLING_ENERGY_FRACTION, input.settings.shell_drilling_factor)));
+            }
             if region.locking_suspected {
                 diagnostics.push(diagnostic(Severity::Warning, "shear_locking_suspected", format!("Caso '{}', região '{}': energia de cisalhamento transversal {:.3e} J é {:.0} % da energia de flexão e cisalhamento numa região delgada; há indício de travamento. Resultados da região não são aceitáveis.", case.id, region.region, region.shear_energy_j, 100.0 * region.shear_energy_j / (region.bending_energy_j + region.shear_energy_j))));
             }
@@ -1834,6 +1816,165 @@ fn equilibrium(
 /// An absolute floor of 1 N and 1 N·m in the scales keeps self-equilibrated
 /// cases (thermal actions on determinate structures) from failing on
 /// round-off alone.
+type ShellRecovery = (
+    Vec<ShellResult>,
+    Vec<ShellNodeResult>,
+    Vec<ShellRegionResult>,
+);
+
+/// Shell recovery from nodal displacements (global axes, all model nodes).
+/// Shared by the engine and by the client recheck of a worker answer.
+fn recover_shells(
+    input: &AnalysisInput,
+    model: &Discrete,
+    displacements: &[[f64; 6]],
+    case_index: usize,
+) -> ShellRecovery {
+    let node_count = model.positions.len();
+    let index: BTreeMap<&str, usize> = model
+        .labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (l.as_str(), i))
+        .collect();
+    let mut restrained = vec![Vec::new(); node_count];
+    for support in &input.supports {
+        if let Some(&i) = index.get(support.node.as_str()) {
+            let axes = support
+                .axes
+                .as_ref()
+                .map_or_else(Matrix3::identity, axes_matrix);
+            for d in 0..3 {
+                if matches!(
+                    support.conditions[d],
+                    SupportCondition::Fixed | SupportCondition::Spring { .. }
+                ) {
+                    let row = axes.row(d).transpose();
+                    restrained[i].push(row / row.norm().max(f64::MIN_POSITIVE));
+                }
+            }
+        }
+    }
+    let mut bar_neighbours = vec![Vec::new(); node_count];
+    for bar in &model.elements {
+        let [a, b] = bar.bar.nodes;
+        bar_neighbours[a].push(b);
+        bar_neighbours[b].push(a);
+    }
+    let context = shell_analysis::Context {
+        input,
+        labels: &model.labels,
+        positions: &model.positions,
+        restrained: &restrained,
+        bar_neighbours: &bar_neighbours,
+    };
+    shell_analysis::recover(&context, &model.shells, displacements, case_index)
+}
+
+/// Client recheck of a worker answer with shells: recomputes element
+/// resultants, smoothed nodal values, singular points, peaks, energies and the
+/// locking flag from the returned displacements and the input, and compares
+/// every field (numbers within 1e-9 of the largest value of the same field).
+pub fn recheck_shells(input: &AnalysisInput, result: &AnalysisResult) -> Result<(), String> {
+    if input.shells.is_empty() {
+        return Ok(());
+    }
+    let mut diagnostics = Vec::new();
+    let Some(model) = discretize(input, &mut diagnostics) else {
+        return Err("a entrada não pôde ser discretizada no cliente".into());
+    };
+    let index: BTreeMap<&str, usize> = model
+        .labels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (l.as_str(), i))
+        .collect();
+    for (case_index, case) in result.cases.iter().enumerate() {
+        let mut all = vec![[0.0; 6]; model.positions.len()];
+        for d in &case.displacements {
+            let Some(&i) = index.get(d.node.as_str()) else {
+                return Err(format!("nó '{}' desconhecido no resultado", d.node));
+            };
+            let t = d.translation_m.unwrap_or([0.0; 3]);
+            let r = d.rotation_rad.unwrap_or([0.0; 3]);
+            all[i] = [t[0], t[1], t[2], r[0], r[1], r[2]];
+        }
+        let (shells, nodes, regions) = recover_shells(input, &model, &all, case_index);
+        let pairs = [
+            (
+                "cascas",
+                serde_json::to_value(&shells),
+                serde_json::to_value(&case.shells),
+            ),
+            (
+                "nós de casca",
+                serde_json::to_value(&nodes),
+                serde_json::to_value(&case.shell_nodes),
+            ),
+            (
+                "regiões de casca",
+                serde_json::to_value(&regions),
+                serde_json::to_value(&case.shell_regions),
+            ),
+        ];
+        for (what, expected, declared) in pairs {
+            let (Ok(expected), Ok(declared)) = (expected, declared) else {
+                return Err(format!("{what}: serialização falhou"));
+            };
+            if !same_values(&expected, &declared) {
+                return Err(format!(
+                    "caso '{}': {what} declaradas diferem da recuperação refeita a partir dos deslocamentos",
+                    case.id
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Structural equality of two JSON trees; numbers compared within 1e-9 of the
+/// largest absolute value found under the same key path.
+fn same_values(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    fn leaves(key: &str, v: &serde_json::Value, out: &mut Vec<(String, serde_json::Value)>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                for (k, x) in m {
+                    leaves(&format!("{key}.{k}"), x, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                out.push((format!("{key}#len"), serde_json::Value::from(items.len())));
+                for x in items {
+                    leaves(key, x, out);
+                }
+            }
+            other => out.push((key.to_owned(), other.clone())),
+        }
+    }
+    let (mut la, mut lb) = (Vec::new(), Vec::new());
+    leaves("", a, &mut la);
+    leaves("", b, &mut lb);
+    if la.len() != lb.len() {
+        return false;
+    }
+    let mut scale: BTreeMap<&str, f64> = BTreeMap::new();
+    for (k, v) in &la {
+        if let Some(x) = v.as_f64() {
+            let e = scale.entry(k.as_str()).or_insert(0.0);
+            *e = e.max(x.abs());
+        }
+    }
+    la.iter().zip(&lb).all(|((ka, va), (kb, vb))| {
+        ka == kb
+            && match (va.as_f64(), vb.as_f64()) {
+                (Some(x), Some(y)) => {
+                    (x - y).abs() <= 1e-9 * scale[ka.as_str()].max(f64::MIN_POSITIVE)
+                }
+                _ => va == vb,
+            }
+    })
+}
+
 pub fn recheck_equilibrium(input: &AnalysisInput, result: &AnalysisResult) -> Result<(), String> {
     let mut diagnostics = Vec::new();
     let Some(model) = discretize(input, &mut diagnostics) else {
