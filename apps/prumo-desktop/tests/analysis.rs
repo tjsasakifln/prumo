@@ -73,7 +73,7 @@ fn cantilever(path: &Path) -> (ProjectService, Uuid, Uuid) {
 
 fn run_panel(desktop: &mut Desktop, expected: &str) {
     let mut harness = Harness::builder()
-        .with_size(eframe::egui::vec2(1400.0, 1600.0))
+        .with_size(eframe::egui::vec2(1400.0, 4000.0))
         .build_ui(|ui| desktop.render(ui));
     if harness.query_by_label("Executar análise linear").is_none() {
         harness.get_by_label("Análise linear").click();
@@ -328,4 +328,122 @@ fn shell_mesh_and_mesh_study_are_shown_with_real_widgets() {
     assert_eq!(study["levels"].as_array().unwrap().len(), 3);
     assert_eq!(study["engineering_release"], false);
     assert!(desktop.view.analysis.study_current);
+}
+
+/// PRU-024: ligação pilar–laje pela seção e condensação pelo painel real.
+#[test]
+fn section_connection_and_condensation_are_driven_by_real_widgets() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("laje-secao.prumo");
+    let (host, _) = slab_on_columns(&path);
+    drop(host);
+    let mut desktop = Desktop::new(path.clone());
+    let revision = desktop.project.as_ref().unwrap().revision;
+    let found;
+    {
+        let mut harness = Harness::builder()
+            .with_size(eframe::egui::vec2(1400.0, 4000.0))
+            .build_ui(|ui| desktop.render(ui));
+        harness.get_by_label("Análise linear").click();
+        harness.run();
+        // Nome de nó inexistente para condensar: mensagem, nada executado.
+        let condense = "Nós a condensar (nomes separados por vírgula, opcional)";
+        harness.get_by_label(condense).click();
+        harness.run();
+        harness.get_by_label(condense).type_text("Inexistente");
+        harness.run();
+        harness.get_by_label("Executar análise linear").click();
+        harness.run();
+        assert!(
+            harness
+                .query_by_label("Nó 'Inexistente' não encontrado para condensação.")
+                .is_some()
+        );
+        harness.get_by_label(condense).click();
+        harness.run();
+        harness.key_press_modifiers(
+            eframe::egui::Modifiers {
+                ctrl: true,
+                command: true,
+                ..Default::default()
+            },
+            eframe::egui::Key::A,
+        );
+        harness.run();
+        harness.key_press(eframe::egui::Key::Backspace);
+        harness.run();
+        harness.get_by_label(MESH_LABEL).click();
+        harness.run();
+        harness.get_by_label(MESH_LABEL).type_text("2");
+        harness.run();
+        harness
+            .get_by_label("Ligar barras de apoio às cascas pela seção (vínculos rígidos)")
+            .click();
+        harness.run();
+        harness.get_by_label("Executar análise linear").click();
+        harness.step();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while harness.query_by_label("Malha de cascas").is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            harness.step();
+        }
+        found = harness.query_by_label("Malha de cascas").is_some();
+    }
+    assert!(
+        found,
+        "{} {:?}",
+        desktop.view.notice,
+        desktop
+            .view
+            .analysis
+            .report
+            .as_ref()
+            .map(|r| r["status"].clone())
+    );
+    assert!(!desktop.view.is_error, "{}", desktop.view.notice);
+    let report = desktop.view.analysis.report.clone().unwrap();
+    assert_eq!(report["status"], "solved", "{report}");
+    assert_eq!(
+        report["options"]["surfaces"]["support_connection"],
+        "section"
+    );
+    assert_eq!(
+        report["surfaces"][0]["section_links"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    assert!(report["options"].get("substructures").is_none());
+    assert_eq!(desktop.project.as_ref().unwrap().revision, revision + 1);
+    // Os rótulos do painel mostram as ligações e os graus eliminados.
+    let link = report["surfaces"][0]["section_links"][0].clone();
+    let dependent = report["result"]["coupling"]["dependent_dofs"].clone();
+    let mut harness = Harness::builder()
+        .with_size(eframe::egui::vec2(1400.0, 4000.0))
+        .build_ui(|ui| desktop.render(ui));
+    harness.get_by_label("Análise linear").click();
+    harness.run();
+    let same = report["surfaces"][0]["section_links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|l| l["linked_nodes"] == link["linked_nodes"])
+        .count();
+    assert_eq!(
+        harness
+            .query_all_by_label(&format!(
+                "Ligação pela seção (rectangle): {} nós da malha seguem o nó da barra por vínculos rígidos.",
+                link["linked_nodes"]
+            ))
+            .count(),
+        same
+    );
+    assert!(
+        harness
+            .query_by_label(&format!(
+                "Vínculos: {dependent} graus dependentes eliminados por transformação exata (sem penalidade)."
+            ))
+            .is_some()
+    );
 }

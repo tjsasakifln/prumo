@@ -177,6 +177,12 @@ struct AnalysisArgs {
     formulation_justification: Option<String>,
     #[serde(default)]
     variable_section_subdivisions: Option<u32>,
+    #[serde(default)]
+    diaphragm_max_deformation_ratio: Option<f64>,
+    #[serde(default)]
+    diaphragm_max_opening_ratio: Option<f64>,
+    #[serde(default)]
+    substructures: Vec<prumo_app::SubstructureRequest>,
     /// Malha das superfícies analíticas (cascas). Sem caminhos de arquivo.
     #[serde(default)]
     surfaces: Option<prumo_app::SurfaceMeshOptions>,
@@ -199,6 +205,13 @@ impl AnalysisArgs {
                 variable_section_subdivisions: self
                     .variable_section_subdivisions
                     .unwrap_or(defaults.variable_section_subdivisions),
+                diaphragm_max_deformation_ratio: self
+                    .diaphragm_max_deformation_ratio
+                    .unwrap_or(defaults.diaphragm_max_deformation_ratio),
+                diaphragm_max_opening_ratio: self
+                    .diaphragm_max_opening_ratio
+                    .unwrap_or(defaults.diaphragm_max_opening_ratio),
+                substructures: self.substructures,
                 surfaces: self.surfaces.unwrap_or(defaults.surfaces),
                 second_order: self.second_order,
                 member_states: self.member_states,
@@ -615,8 +628,19 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
                 "local_refinement_factor":{"type":"number","minimum":prumo_solver::mesh::MIN_REFINEMENT_FACTOR,"maximum":1},
                 "grading":{"type":"number","minimum":prumo_solver::mesh::MIN_GRADING,"maximum":prumo_solver::mesh::MAX_GRADING},
                 "formulation":{"type":"string","enum":["mitc4"]},
-                "drilling_factor":{"type":"number","minimum":1e-8,"maximum":1}
+                "drilling_factor":{"type":"number","minimum":1e-8,"maximum":1},
+                "support_connection":{"type":"string","enum":["node","section"],
+                    "description":"node (padrão): a barra de apoio toca a malha num único nó (momento concentrado, rotação singular). section: os nós da malha dentro da seção retangular ou circular da barra perpendicular à superfície seguem o nó da barra por vínculos rígidos explícitos (eliminação exata), listados no resumo da malha."}
             }},
+            "diaphragm_max_deformation_ratio":{"type":"number","exclusiveMinimum":0,
+                "description":"Critério de uso do diafragma rígido: razão máxima entre a deformação estimada da laje no plano e o deslocamento lateral. Padrão 0,1 (triagem do Prumo, não normativa)."},
+            "diaphragm_max_opening_ratio":{"type":"number","minimum":0,"exclusiveMaximum":1,
+                "description":"Fração máxima de aberturas da laje para o diafragma rígido sem aviso. Padrão 0,3."},
+            "substructures":{"type":"array","maxItems":64,"items":{"type":"object","additionalProperties":false,
+                "properties":{"name":{"type":"string","minLength":1,"maxLength":128},
+                    "node_ids":{"type":"array","minItems":1,"maxItems":50000,"items":{"type":"string","format":"uuid"}}},
+                "required":["name","node_ids"]},
+                "description":"Subsistemas condensados na solução (superelementos); os nós internos são recuperados após a solução do contorno."},
             "second_order": second_order_schema(),
             "member_states":{"type":"array","maxItems":prumo_app::MAX_MEMBER_STATES,"items":{"type":"object","additionalProperties":false,
                 "required":["member_id","behavior","justification"],
@@ -631,8 +655,8 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
         });
         result.push(definition(
             "prumo.analysis.run",
-            "Executa a análise estática linear de pórticos, treliças e cascas da revisão informada num processo isolado, com o caso único 'acoes' (soma das ações nodais). Superfícies analíticas viram cascas MITC4 com malha própria (aberturas, pontos obrigatórios nos apoios, refinamento local); só compartilham nós que o modelo já liga por apoio de superfície citando o pilar. Recusa vínculos rígidos, apoios unilaterais, seções excêntricas, apoios de borda e regiões de espessura ainda não suportadas, com código e entidade. Retorna estado, deslocamentos, reações, esforços, resultantes de casca, qualidade de malha, pontos singulares, equilíbrio e hash. Picos singulares nunca são valores de dimensionamento. Com escopo de modelo registra o resumo no grafo de dependências; não altera o modelo e não libera dimensionamento.",
-analysis_args.clone(),
+            "Executa a análise estática linear de pórticos, treliças e cascas da revisão informada num processo isolado, com o caso único 'acoes' (soma das ações nodais). Superfícies analíticas viram cascas MITC4 com malha própria (aberturas, pontos obrigatórios nos apoios, refinamento local). Vínculos rígidos, equações de vínculo e diafragmas do modelo entram como restrições exatas (eliminação mestre–escravo, sem penalidade); restrições redundantes, conflitantes ou circulares são recusadas antes do cálculo com nó, grau e vínculo. Diafragma rígido informa centro de rigidez, excentricidade e critério de uso. Subsistemas podem ser condensados com recuperação dos internos. Recusa apoios unilaterais, seções excêntricas, apoios de borda e regiões de espessura ainda não suportadas, com código e entidade. Retorna estado, deslocamentos, reações, esforços, resultantes de casca, forças nos vínculos, energia, qualidade de malha, pontos singulares, equilíbrio e hash. Picos singulares nunca são valores de dimensionamento. Com escopo de modelo registra o resumo no grafo de dependências; não altera o modelo e não libera dimensionamento.",
+            analysis_args.clone(),
             &["expected_revision"],
             false,
         ));

@@ -37,6 +37,7 @@ fn diag(severity: Severity, code: &str, message: String) -> Diagnostic {
         member: None,
         dof: None,
         mode: Vec::new(),
+        constraint: None,
     }
 }
 

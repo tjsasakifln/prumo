@@ -68,6 +68,7 @@ fn column(p: f64, h: f64, settings: NonlinearSettings) -> AnalysisInput {
         }],
         settings: SolverSettings { nonlinear: Some(settings), ..Default::default() },
         shells: Vec::new(),
+        coupling: Default::default(),
     }
 }
 

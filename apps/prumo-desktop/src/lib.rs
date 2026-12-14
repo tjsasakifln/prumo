@@ -826,9 +826,22 @@ impl Desktop {
                 prumo_solver::Formulation::EulerBernoulli
             },
             formulation_justification: request.justification,
+            substructures: if request.condensed_nodes.is_empty() {
+                Vec::new()
+            } else {
+                vec![prumo_app::SubstructureRequest {
+                    name: "Subsistema condensado".into(),
+                    node_ids: request.condensed_nodes,
+                }]
+            },
             surfaces: prumo_app::SurfaceMeshOptions {
                 target_size_m: request.mesh_size_m,
                 refinement_level: request.refinement_level,
+                support_connection: if request.section_connection {
+                    prumo_app::SupportConnection::Section
+                } else {
+                    prumo_app::SupportConnection::Node
+                },
                 ..Default::default()
             },
             second_order: request.second_order.as_ref().map(second_order_settings),

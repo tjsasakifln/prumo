@@ -47,6 +47,7 @@ fn input(
         }],
         settings: SolverSettings::default(),
         shells,
+        coupling: Default::default(),
     }
 }
 

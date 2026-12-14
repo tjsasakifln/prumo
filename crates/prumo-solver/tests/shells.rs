@@ -55,6 +55,7 @@ fn base(
         }],
         settings: SolverSettings::default(),
         shells,
+        coupling: Default::default(),
     }
 }
 

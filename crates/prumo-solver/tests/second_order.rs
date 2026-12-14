@@ -769,6 +769,17 @@ fn refusals_and_declared_limits() {
     model.members[0].releases[1][4] = EndCondition::Released;
     refused(&with(model, settings(GeometricFormulation::Corotational, 4)), "corotational_release_not_supported");
     refused(&with(base(), NonlinearSettings { max_iterations: 0, ..settings(GeometricFormulation::PDelta, 4) }), "invalid_nonlinear_settings");
+    // PRU-024 couplings are not carried by the second order yet: refused,
+    // never dropped.
+    let mut model = base();
+    model.nodes.push(node("C", [0.5, 0.0, L]));
+    model.coupling.rigid_links.push(RigidLink {
+        id: "ligação".into(),
+        master_node: "B".into(),
+        slave_node: "C".into(),
+        coupled: [true; 6],
+    });
+    refused(&with(model, settings(GeometricFormulation::PDelta, 4)), "nonlinear_coupling_not_supported");
     // The report declares the limits for bars, plates and large displacements.
     let result = solved_nl(&with(base(), settings(GeometricFormulation::Corotational, 4)));
     let domain = result.nonlinear.as_ref().unwrap().domain.join(" ");

@@ -1,9 +1,11 @@
-//! PRU-021/PRU-022: análise estática linear de pórticos e treliças.
+//! PRU-021/PRU-022/PRU-024: análise estática linear de pórticos e treliças,
+//! com vínculos multiponto, diafragmas e condensação de subsistemas.
 //!
 //! O projeto é lido numa revisão, traduzido para o contrato SI do motor
-//! (`prumo-solver`) e calculado num processo isolado. A tradução recusa, com
-//! diagnóstico localizado, tudo o que o motor linear não representa: vínculos
-//! rígidos (PRU-024), regiões de superfície (PRU-023), apoios unilaterais e
+//! (`prumo-solver`) e calculado num processo isolado. Vínculos rígidos,
+//! equações de vínculo e diafragmas do domínio viram restrições exatas do
+//! motor. A tradução recusa, com diagnóstico localizado, tudo o que o motor
+//! linear não representa: regiões de superfície (PRU-023), apoios unilaterais e
 //! barras não lineares (PRU-026), seções excêntricas ou com eixos não
 //! principais. Nenhuma rigidez é acrescentada para obter solução.
 //!
@@ -37,6 +39,19 @@ pub const DEFAULT_VARIABLE_SUBDIVISIONS: u32 = 16;
 /// Tolerância relativa de forma: abaixo dela o produto de inércia e o centroide
 /// são tratados como nulos (arredondamento da integração poligonal).
 const SECTION_SHAPE_TOLERANCE: f64 = 1.0e-9;
+/// Critério de triagem adotado pelo Prumo para o diafragma rígido (não é item
+/// normativo): deformação da laje no plano até 10% do deslocamento lateral.
+pub const DEFAULT_DIAPHRAGM_MAX_DEFORMATION_RATIO: f64 = 0.1;
+/// Critério de triagem adotado pelo Prumo: aberturas até 30% da área da laje.
+pub const DEFAULT_DIAPHRAGM_MAX_OPENING_RATIO: f64 = 0.3;
+
+/// Subsistema a condensar (superelemento): nós analíticos internos.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubstructureRequest {
+    pub name: String,
+    pub node_ids: Vec<Uuid>,
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +66,16 @@ pub struct LinearAnalysisOptions {
     /// Malha das superfícies analíticas (PRU-023).
     #[serde(default)]
     pub surfaces: crate::shells::SurfaceMeshOptions,
+    /// Limite da razão entre a deformação da laje no plano e o deslocamento
+    /// lateral para aceitar o diafragma rígido sem aviso (PRU-024).
+    #[serde(default = "default_deformation_ratio")]
+    pub diaphragm_max_deformation_ratio: f64,
+    /// Limite da fração de aberturas da laje para o diafragma rígido.
+    #[serde(default = "default_opening_ratio")]
+    pub diaphragm_max_opening_ratio: f64,
+    /// Subsistemas condensados na solução, com recuperação dos internos.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub substructures: Vec<SubstructureRequest>,
     /// Segunda ordem geométrica, flambagem elástica e imperfeições (PRU-026).
     /// Ausente: análise linear de primeira ordem, que recusa contato e
     /// barras dependentes do estado.
@@ -60,6 +85,14 @@ pub struct LinearAnalysisOptions {
     /// (hipótese de cálculo com justificativa; o modelo não é alterado).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub member_states: Vec<MemberStateHypothesis>,
+}
+
+const fn default_deformation_ratio() -> f64 {
+    DEFAULT_DIAPHRAGM_MAX_DEFORMATION_RATIO
+}
+
+const fn default_opening_ratio() -> f64 {
+    DEFAULT_DIAPHRAGM_MAX_OPENING_RATIO
 }
 
 /// Limite de hipóteses de comportamento por análise.
@@ -98,6 +131,9 @@ impl Default for LinearAnalysisOptions {
             formulation: solver::Formulation::EulerBernoulli,
             formulation_justification: None,
             variable_section_subdivisions: DEFAULT_VARIABLE_SUBDIVISIONS,
+            diaphragm_max_deformation_ratio: DEFAULT_DIAPHRAGM_MAX_DEFORMATION_RATIO,
+            diaphragm_max_opening_ratio: DEFAULT_DIAPHRAGM_MAX_OPENING_RATIO,
+            substructures: Vec::new(),
             surfaces: crate::shells::SurfaceMeshOptions::default(),
             second_order: None,
             member_states: Vec::new(),
@@ -218,16 +254,7 @@ pub fn translate_with_cancel(
         cancel,
     )?;
     let state = mechanics::state(project).map_err(invalid_input)?;
-    for link in &state.links {
-        issues.push(issue(
-            "rigid_link_requires_pru_024",
-            format!(
-                "O vínculo rígido '{}' exige restrições multiponto (PRU-024); não é aproximado por rigidez elevada.",
-                link.spec.name
-            ),
-            &[link.id],
-        ));
-    }
+    let mut coupling = translate_coupling(project, &state, options, &mut sources, &mut issues)?;
     let report = mechanics::analyse(project).map_err(invalid_input)?;
     for diagnostic in report
         .diagnostics
@@ -527,6 +554,7 @@ pub fn translate_with_cancel(
         });
     }
     nodes.extend(surface_translation.nodes);
+    coupling.rigid_links.extend(surface_translation.links);
     let settings = solver::SolverSettings {
         shell_drilling_factor: options.surfaces.drilling_factor,
         shell_singular_radius_m: surface_translation.singular_radius_m,
@@ -546,6 +574,7 @@ pub fn translate_with_cancel(
         }],
         settings,
         shells: surface_translation.shells,
+        coupling,
     };
     Ok(Translation {
         input,
@@ -615,6 +644,112 @@ fn member_state_map(
         }
     }
     map
+}
+
+/// Vínculos rígidos, equações de vínculo, diafragmas e subsistemas (PRU-024)
+/// no contrato do motor. Eixos de engenharia = eixos globais do motor.
+fn translate_coupling(
+    project: &Project,
+    state: &mechanics::MechanicsState,
+    options: &LinearAnalysisOptions,
+    sources: &mut BTreeSet<SourceKey>,
+    issues: &mut Vec<TranslationIssue>,
+) -> Result<solver::Coupling, AppError> {
+    let mut coupling = solver::Coupling::default();
+    for link in &state.links {
+        coupling.rigid_links.push(solver::RigidLink {
+            id: link.id.to_string(),
+            master_node: link.spec.master_node_id.to_string(),
+            slave_node: link.spec.slave_node_id.to_string(),
+            coupled: link.spec.coupled,
+        });
+    }
+    for equation in &state.equations {
+        coupling.equations.push(solver::LinearEquation {
+            id: equation.id.to_string(),
+            terms: equation
+                .spec
+                .terms
+                .iter()
+                .map(|term| solver::EquationTerm {
+                    node: term.node_id.to_string(),
+                    dof: term.dof.index(),
+                    coefficient: term.coefficient,
+                })
+                .collect(),
+        });
+    }
+    let ratios_ok = options.diaphragm_max_deformation_ratio.is_finite()
+        && options.diaphragm_max_deformation_ratio > 0.0
+        && options.diaphragm_max_opening_ratio.is_finite()
+        && (0.0..1.0).contains(&options.diaphragm_max_opening_ratio);
+    if !ratios_ok {
+        issues.push(issue(
+            "invalid_diaphragm_criterion",
+            "Limites do critério de diafragma rígido: razão de deformação positiva e fração de aberturas em [0, 1).",
+            &[],
+        ));
+    }
+    for diaphragm in &state.diaphragms {
+        let spec = &diaphragm.spec;
+        let in_plane = match &spec.slab {
+            None => None,
+            Some(slab) => {
+                let Some(material) = project
+                    .model
+                    .materials
+                    .iter()
+                    .find(|material| material.id == slab.material_id)
+                else {
+                    issues.push(issue(
+                        "unknown_material",
+                        format!(
+                            "O diafragma '{}' cita um material de laje inexistente.",
+                            spec.name
+                        ),
+                        &[diaphragm.id, slab.material_id],
+                    ));
+                    continue;
+                };
+                sources.insert(SourceKey {
+                    kind: SourceKind::Material,
+                    id: material.id,
+                });
+                let elastic = material.elastic_modulus.si();
+                Some(solver::InPlaneProperties {
+                    thickness_m: slab.thickness_m,
+                    elastic_modulus_pa: elastic,
+                    shear_modulus_pa: elastic / (2.0 * (1.0 + material.poisson_ratio)),
+                    opening_ratio: slab.opening_ratio,
+                    max_deformation_ratio: options.diaphragm_max_deformation_ratio,
+                    max_opening_ratio: options.diaphragm_max_opening_ratio,
+                })
+            }
+        };
+        let mass_centre_m = match spec.mass_centre {
+            Some(point) => Some(point.to_si().map_err(invalid_input)?.as_array()),
+            None => None,
+        };
+        coupling.diaphragms.push(solver::Diaphragm {
+            id: diaphragm.id.to_string(),
+            kind: match spec.kind {
+                mechanics::DiaphragmKind::Rigid => solver::DiaphragmKind::Rigid,
+                mechanics::DiaphragmKind::Flexible => solver::DiaphragmKind::Flexible,
+                mechanics::DiaphragmKind::SemiRigid => solver::DiaphragmKind::SemiRigid,
+            },
+            master_node: spec.master_node_id.to_string(),
+            nodes: spec.node_ids.iter().map(Uuid::to_string).collect(),
+            mass_centre_m,
+            in_plane,
+        });
+    }
+    for request in &options.substructures {
+        coupling.substructures.push(solver::Substructure {
+            id: request.name.clone(),
+            internal_nodes: request.node_ids.iter().map(Uuid::to_string).collect(),
+        });
+    }
+    Ok(coupling)
 }
 
 /// O eixo y declarado projetado no plano normal ao trecho flexível (com offsets).

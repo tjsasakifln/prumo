@@ -107,6 +107,7 @@ pub fn input(
         supports,
         load_cases,
         settings: SolverSettings::default(),
+        coupling: Default::default(),
         shells: Vec::new(),
     }
 }

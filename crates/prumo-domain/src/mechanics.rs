@@ -273,6 +273,64 @@ pub struct RigidLinkInput {
     pub justification: String,
 }
 
+/// Behaviour of a floor in its own (horizontal) plane (PRU-024).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiaphragmKind {
+    /// ux, uy and rz of the nodes follow the master node (exact constraint).
+    Rigid,
+    /// No constraint; in-plane stiffness only from the analytical elements.
+    Flexible,
+    /// In-plane stiffness of the slab membrane (requires shells, PRU-023).
+    SemiRigid,
+}
+
+/// Slab data used by the rigid-diaphragm criterion. Thickness in metres.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlabInPlane {
+    #[serde(deserialize_with = "crate::numeric::scalar")]
+    pub thickness_m: f64,
+    pub material_id: Uuid,
+    /// Opened fraction of the slab area, 0 ≤ ratio < 1.
+    #[serde(deserialize_with = "crate::numeric::scalar")]
+    pub opening_ratio: f64,
+}
+
+/// Floor diaphragm: the nodes of one level and the master node whose in-plane
+/// motion governs them when rigid. The plane is horizontal (engineering XY).
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiaphragmInput {
+    pub name: String,
+    pub kind: DiaphragmKind,
+    pub master_node_id: Uuid,
+    pub node_ids: Vec<Uuid>,
+    pub slab: Option<SlabInPlane>,
+    pub mass_centre: Option<PointInput>,
+    pub justification: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EquationTermInput {
+    pub node_id: Uuid,
+    pub dof: Dof,
+    /// SI coefficient (m/rad or rad/m when translations and rotations mix).
+    #[serde(deserialize_with = "crate::numeric::scalar")]
+    pub coefficient: f64,
+}
+
+/// Homogeneous multipoint equation Σ aₖ·uₖ = 0 in engineering axes. The first
+/// term is the dependent degree and its coefficient cannot be zero.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConstraintEquationInput {
+    pub name: String,
+    pub terms: Vec<EquationTermInput>,
+    pub justification: String,
+}
+
 /// Rigid end offsets of an analytical member in engineering axes.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -303,6 +361,18 @@ pub struct RigidLink {
 }
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct Diaphragm {
+    pub id: Uuid,
+    pub spec: DiaphragmInput,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConstraintEquation {
+    pub id: Uuid,
+    pub spec: ConstraintEquationInput,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct MemberOffset {
     pub id: Uuid,
     pub member_id: Uuid,
@@ -318,16 +388,54 @@ pub struct MechanicsState {
     pub releases: Vec<Release>,
     pub links: Vec<RigidLink>,
     pub offsets: Vec<MemberOffset>,
+    /// PRU-024. Omitted when empty, so earlier projects keep their snapshot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diaphragms: Vec<Diaphragm>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub equations: Vec<ConstraintEquation>,
+}
+
+impl MechanicsState {
+    fn len(&self) -> usize {
+        self.supports.len()
+            + self.releases.len()
+            + self.links.len()
+            + self.offsets.len()
+            + self.diaphragms.len()
+            + self.equations.len()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MechanicsEdit {
-    PutSupport { id: Uuid, support: SupportInput },
-    PutRelease { id: Uuid, release: ReleaseInput },
-    PutRigidLink { id: Uuid, link: RigidLinkInput },
-    PutOffset { id: Uuid, offset: OffsetInput },
-    Remove { id: Uuid },
+    PutSupport {
+        id: Uuid,
+        support: SupportInput,
+    },
+    PutRelease {
+        id: Uuid,
+        release: ReleaseInput,
+    },
+    PutRigidLink {
+        id: Uuid,
+        link: RigidLinkInput,
+    },
+    PutOffset {
+        id: Uuid,
+        offset: OffsetInput,
+    },
+    PutDiaphragm {
+        id: Uuid,
+        diaphragm: DiaphragmInput,
+    },
+    PutConstraintEquation {
+        id: Uuid,
+        equation: ConstraintEquationInput,
+    },
+    Remove {
+        id: Uuid,
+    },
 }
 
 pub fn state(project: &Project) -> Result<MechanicsState, DomainError> {
@@ -338,11 +446,7 @@ pub fn state(project: &Project) -> Result<MechanicsState, DomainError> {
 }
 
 fn store(project: &mut Project, state: &MechanicsState) -> Result<(), DomainError> {
-    if state.supports.is_empty()
-        && state.releases.is_empty()
-        && state.links.is_empty()
-        && state.offsets.is_empty()
-    {
+    if state.len() == 0 {
         project.extensions.remove(MECHANICS_KEY);
     } else {
         project.extensions.insert(
@@ -362,6 +466,8 @@ pub fn register_ids(project: &Project, ids: &mut BTreeSet<Uuid>) -> Result<(), D
         .chain(state.releases.iter().map(|x| x.id))
         .chain(state.links.iter().map(|x| x.id))
         .chain(state.offsets.iter().map(|x| x.id))
+        .chain(state.diaphragms.iter().map(|x| x.id))
+        .chain(state.equations.iter().map(|x| x.id))
     {
         crate::insert_id(ids, id)?;
     }
@@ -386,6 +492,12 @@ pub fn active_values(project: &Project) -> Result<BTreeMap<Uuid, serde_json::Val
         put(x.id, serde_json::to_value(x))?;
     }
     for x in &state.offsets {
+        put(x.id, serde_json::to_value(x))?;
+    }
+    for x in &state.diaphragms {
+        put(x.id, serde_json::to_value(x))?;
+    }
+    for x in &state.equations {
         put(x.id, serde_json::to_value(x))?;
     }
     Ok(values)
@@ -417,9 +529,7 @@ fn validate_justification(text: &str, context: &str) -> Result<(), DomainError> 
 /// contradiction is reported with the entity name, identity and degree of freedom.
 pub fn validate_project(project: &Project) -> Result<(), DomainError> {
     let state = state(project)?;
-    if state.supports.len() + state.releases.len() + state.links.len() + state.offsets.len()
-        > MAX_ITEMS
-    {
+    if state.len() > MAX_ITEMS {
         return Err(DomainError::ModelLimit);
     }
     let mut supported = BTreeMap::new();
@@ -567,6 +677,7 @@ pub fn validate_project(project: &Project) -> Result<(), DomainError> {
             )));
         }
     }
+    validate_coupling(project, &state)?;
     let mut offset_members = BTreeSet::new();
     for offset in &state.offsets {
         let context = format!(
@@ -609,6 +720,93 @@ pub fn validate_project(project: &Project) -> Result<(), DomainError> {
         if (b - a).norm() <= crate::MIN_MEMBER_LENGTH_M {
             return Err(invalid(format!(
                 "{context}: as excentricidades anulam o comprimento deformável da barra."
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Diaphragms and multipoint equations (PRU-024). Conflicts between several
+/// constraints on the same degree are located by the solver before solving.
+fn validate_coupling(project: &Project, state: &MechanicsState) -> Result<(), DomainError> {
+    let mut in_diaphragm: BTreeMap<Uuid, Uuid> = BTreeMap::new();
+    for diaphragm in &state.diaphragms {
+        let d = &diaphragm.spec;
+        let context = format!("Diafragma '{}' ({})", d.name, diaphragm.id);
+        validate_name(&d.name)?;
+        validate_justification(&d.justification, &context)?;
+        node_name(project, d.master_node_id)
+            .map_err(|_| invalid(format!("{context}: nó mestre inexistente.")))?;
+        if d.node_ids.is_empty() || d.node_ids.len() > MAX_ITEMS {
+            return Err(invalid(format!(
+                "{context}: informe de 1 a {MAX_ITEMS} nós do pavimento além do mestre."
+            )));
+        }
+        let mut seen = BTreeSet::new();
+        for node in &d.node_ids {
+            let name = node_name(project, *node)
+                .map_err(|_| invalid(format!("{context}: nó {node} inexistente.")))?;
+            if *node == d.master_node_id || !seen.insert(*node) {
+                return Err(invalid(format!(
+                    "{context}: o nó '{name}' está repetido ou é o próprio mestre."
+                )));
+            }
+            if let Some(other) = in_diaphragm.insert(*node, diaphragm.id) {
+                return Err(invalid(format!(
+                    "{context}: o nó '{name}' já pertence ao diafragma {other}; um nó pertence a um só pavimento."
+                )));
+            }
+        }
+        if let Some(slab) = &d.slab {
+            if !(slab.thickness_m.is_finite() && slab.thickness_m > 0.0 && slab.thickness_m <= 10.0)
+                || !(slab.opening_ratio.is_finite() && (0.0..1.0).contains(&slab.opening_ratio))
+            {
+                return Err(invalid(format!(
+                    "{context}: espessura da laje entre 0 e 10 m e fração de aberturas em [0, 1)."
+                )));
+            }
+            if !project
+                .model
+                .materials
+                .iter()
+                .any(|m| m.id == slab.material_id)
+            {
+                return Err(invalid(format!("{context}: material da laje inexistente.")));
+            }
+        }
+        if let Some(centre) = d.mass_centre {
+            centre.to_si()?;
+        }
+    }
+    for equation in &state.equations {
+        let e = &equation.spec;
+        let context = format!("Equação de vínculo '{}' ({})", e.name, equation.id);
+        validate_name(&e.name)?;
+        validate_justification(&e.justification, &context)?;
+        if e.terms.len() < 2 || e.terms.len() > 64 {
+            return Err(invalid(format!(
+                "{context}: informe de 2 a 64 termos; um termo único é um apoio."
+            )));
+        }
+        let mut seen = BTreeSet::new();
+        for term in &e.terms {
+            node_name(project, term.node_id)
+                .map_err(|_| invalid(format!("{context}: nó {} inexistente.", term.node_id)))?;
+            if !term.coefficient.is_finite() || term.coefficient.abs() > 1.0e12 {
+                return Err(invalid(format!(
+                    "{context}: coeficiente não finito ou fora do domínio."
+                )));
+            }
+            if !seen.insert((term.node_id, term.dof)) {
+                return Err(invalid(format!(
+                    "{context}: o grau {} de um nó aparece duas vezes; some os coeficientes.",
+                    term.dof.label()
+                )));
+            }
+        }
+        if e.terms[0].coefficient == 0.0 || e.terms[1..].iter().all(|t| t.coefficient == 0.0) {
+            return Err(invalid(format!(
+                "{context}: o primeiro termo é o grau dependente (coeficiente não nulo) e ao menos outro termo deve ter coeficiente não nulo."
             )));
         }
     }
@@ -664,21 +862,32 @@ pub fn apply(
             };
             put!(state.offsets, id, value)
         }
+        MechanicsEdit::PutDiaphragm { id, diaphragm } => {
+            put!(
+                state.diaphragms,
+                id,
+                Diaphragm {
+                    id,
+                    spec: diaphragm
+                }
+            )
+        }
+        MechanicsEdit::PutConstraintEquation { id, equation } => {
+            put!(
+                state.equations,
+                id,
+                ConstraintEquation { id, spec: equation }
+            )
+        }
         MechanicsEdit::Remove { id } => {
-            let before = state.supports.len()
-                + state.releases.len()
-                + state.links.len()
-                + state.offsets.len();
+            let before = state.len();
             state.supports.retain(|x| x.id != id);
             state.releases.retain(|x| x.id != id);
             state.links.retain(|x| x.id != id);
             state.offsets.retain(|x| x.id != id);
-            if before
-                == state.supports.len()
-                    + state.releases.len()
-                    + state.links.len()
-                    + state.offsets.len()
-            {
+            state.diaphragms.retain(|x| x.id != id);
+            state.equations.retain(|x| x.id != id);
+            if before == state.len() {
                 return Err(DomainError::UnknownReference(id));
             }
             project
@@ -1097,12 +1306,36 @@ pub fn analyse(project: &Project) -> Result<MechanicsReport, DomainError> {
     }
     let supports: BTreeMap<Uuid, &Support> =
         state.supports.iter().map(|s| (s.spec.node_id, s)).collect();
-    let slaves: BTreeMap<Uuid, &RigidLink> = state
-        .links
-        .iter()
-        .map(|l| (l.spec.slave_node_id, l))
-        .collect();
-    let masters: BTreeSet<Uuid> = state.links.iter().map(|l| l.spec.master_node_id).collect();
+    // Dependent degrees of links, rigid diaphragms (ux, uy, rz) and multipoint
+    // equations (first term), and every node that takes part in a constraint.
+    let mut coupled: BTreeMap<(Uuid, Dof), Uuid> = BTreeMap::new();
+    let mut masters: BTreeSet<Uuid> = BTreeSet::new();
+    let mut slaves: BTreeSet<Uuid> = BTreeSet::new();
+    for l in &state.links {
+        masters.insert(l.spec.master_node_id);
+        slaves.insert(l.spec.slave_node_id);
+        for dof in Dof::ALL.into_iter().filter(|d| l.spec.coupled[d.index()]) {
+            coupled.entry((l.spec.slave_node_id, dof)).or_insert(l.id);
+        }
+    }
+    for d in &state.diaphragms {
+        masters.insert(d.spec.master_node_id);
+        slaves.extend(d.spec.node_ids.iter().copied());
+        if d.spec.kind == DiaphragmKind::Rigid {
+            for node in &d.spec.node_ids {
+                for dof in [Dof::Ux, Dof::Uy, Dof::Rz] {
+                    coupled.entry((*node, dof)).or_insert(d.id);
+                }
+            }
+        }
+    }
+    for e in &state.equations {
+        if let Some((first, rest)) = e.spec.terms.split_first() {
+            slaves.insert(first.node_id);
+            masters.extend(rest.iter().map(|t| t.node_id));
+            coupled.entry((first.node_id, first.dof)).or_insert(e.id);
+        }
+    }
     let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     let mut nodes = Vec::new();
     for node in &project.model.analytical_nodes {
@@ -1110,8 +1343,8 @@ pub fn analyse(project: &Project) -> Result<MechanicsReport, DomainError> {
         let has_translation = indicator.frame_member_ends + indicator.axial_member_ends > 0;
         let has_rotation = indicator.frame_member_ends > 0;
         let support = supports.get(&node.id);
-        let link = slaves.get(&node.id);
-        let in_link = link.is_some() || masters.contains(&node.id);
+        let is_slave = slaves.contains(&node.id);
+        let in_link = is_slave || masters.contains(&node.id);
         let mut translation = indicator.translation;
         let mut rotation = indicator.rotation;
         let mut dofs = Vec::new();
@@ -1123,38 +1356,37 @@ pub fn analyse(project: &Project) -> Result<MechanicsReport, DomainError> {
                 has_translation || in_link
             };
             let axis = rows[dof.index() % 3];
-            let (state_value, source) =
-                if let Some(l) = link.filter(|l| l.spec.coupled[dof.index()]) {
-                    counts.coupled += 1;
-                    (DofState::Coupled { link_id: l.id }, Some(l.id))
-                } else if !active {
-                    (DofState::Inactive {}, None)
-                } else {
-                    match support.map(|s| (s.spec.conditions[dof.index()], s.id)) {
-                        Some((SupportCondition::Fixed {}, id)) => {
-                            counts.restrained += 1;
-                            (DofState::Restrained {}, Some(id))
-                        }
-                        Some((SupportCondition::Spring { stiffness }, id)) => {
-                            counts.springs += 1;
-                            (
-                                DofState::Spring {
-                                    stiffness_si: stiffness.si(),
-                                    unit: if dof.is_rotation() { "N·m/rad" } else { "N/m" }.into(),
-                                },
-                                Some(id),
-                            )
-                        }
-                        Some((SupportCondition::Unilateral { prevents, .. }, id)) => {
-                            counts.unilateral += 1;
-                            (DofState::Unilateral { prevents }, Some(id))
-                        }
-                        _ => {
-                            counts.free += 1;
-                            (DofState::Free {}, None)
-                        }
+            let (state_value, source) = if let Some(id) = coupled.get(&(node.id, dof)).copied() {
+                counts.coupled += 1;
+                (DofState::Coupled { link_id: id }, Some(id))
+            } else if !active {
+                (DofState::Inactive {}, None)
+            } else {
+                match support.map(|s| (s.spec.conditions[dof.index()], s.id)) {
+                    Some((SupportCondition::Fixed {}, id)) => {
+                        counts.restrained += 1;
+                        (DofState::Restrained {}, Some(id))
                     }
-                };
+                    Some((SupportCondition::Spring { stiffness }, id)) => {
+                        counts.springs += 1;
+                        (
+                            DofState::Spring {
+                                stiffness_si: stiffness.si(),
+                                unit: if dof.is_rotation() { "N·m/rad" } else { "N/m" }.into(),
+                            },
+                            Some(id),
+                        )
+                    }
+                    Some((SupportCondition::Unilateral { prevents, .. }, id)) => {
+                        counts.unilateral += 1;
+                        (DofState::Unilateral { prevents }, Some(id))
+                    }
+                    _ => {
+                        counts.free += 1;
+                        (DofState::Free {}, None)
+                    }
+                }
+            };
             if active {
                 counts.active += 1;
             }
@@ -1184,9 +1416,7 @@ pub fn analyse(project: &Project) -> Result<MechanicsReport, DomainError> {
                     *target += v * v.transpose();
                 }
             }
-            if let Some(l) = link
-                && l.spec.coupled[dof.index()]
-            {
+            if coupled.contains_key(&(node.id, dof)) {
                 let target = if dof.is_rotation() {
                     &mut rotation
                 } else {
@@ -1207,15 +1437,16 @@ pub fn analyse(project: &Project) -> Result<MechanicsReport, DomainError> {
             });
         }
         let ends = member_ends.remove(&node.id).unwrap_or_default();
-        if masters.contains(&node.id) {
-            // A master receives stiffness from its slaves; the local test is left
-            // to the assembled system to avoid declaring a false mechanism.
+        if in_link && (masters.contains(&node.id) || !has_translation) {
+            // A master receives stiffness from its slaves, and a dependent node
+            // without bars (e.g. a mass centre) moves with its master; the local
+            // test is left to the assembled system to avoid a false mechanism.
             diagnostics.push(MechanicsDiagnostic {
                 severity: Severity::Information,
                 code: "link_master_checked_globally".into(),
                 entity_ids: vec![node.id],
                 message: format!(
-                    "O nó '{}' é mestre de vínculo rígido; sua estabilidade é conferida no sistema montado.",
+                    "O nó '{}' participa de vínculo rígido, diafragma ou equação de vínculo; sua estabilidade é conferida no sistema montado.",
                     node.name
                 ),
                 suggestion: "Nenhuma ação necessária.".into(),
@@ -1257,7 +1488,7 @@ pub fn analyse(project: &Project) -> Result<MechanicsReport, DomainError> {
                     });
                 }
             }
-        } else if support.is_none() && link.is_none() {
+        } else if support.is_none() && !is_slave {
             diagnostics.push(MechanicsDiagnostic {
                 severity: Severity::Warning,
                 code: "isolated_node".into(),

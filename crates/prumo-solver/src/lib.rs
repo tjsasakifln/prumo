@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Prumo structural engine: linear statics (PRU-021 to PRU-023) and geometric
+//! Prumo structural engine: linear statics (PRU-021 to PRU-024) and geometric
 //! second order, stability and state-dependent members (PRU-026).
 //!
 //! Pure Rust, independent of the BIM model: the product translates an immutable
@@ -8,9 +8,12 @@
 //! limited analyses never carry results, and no result approves a design
 //! (`engineering_release` is always false).
 pub mod analysis;
+pub mod condensation;
+pub mod constraints;
 pub mod contract;
 pub mod convergence;
 pub mod corotational;
+pub mod coupling;
 pub mod element;
 pub mod geometric;
 pub mod grillage;
@@ -29,3 +32,4 @@ pub use analysis::{
 };
 pub use contract::*;
 pub use nonlinear_contract::*;
+pub use coupling::*;

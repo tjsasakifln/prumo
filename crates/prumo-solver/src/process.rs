@@ -298,6 +298,9 @@ fn verify(
         // reactions only name input nodes.
         let nodes: std::collections::BTreeSet<&str> =
             input.nodes.iter().map(|n| n.id.as_str()).collect();
+        // Reactions belong to supports only: constraint forces are internal.
+        let supported: std::collections::BTreeSet<&str> =
+            input.supports.iter().map(|s| s.node.as_str()).collect();
         let members: Vec<&str> = input.members.iter().map(|m| m.id.as_str()).collect();
         for case in &result.cases {
             let displaced: Vec<&str> = case.displacements.iter().map(|d| d.node.as_str()).collect();
@@ -314,7 +317,7 @@ fn verify(
                 || case
                     .reactions
                     .iter()
-                    .any(|r| !nodes.contains(r.node.as_str()))
+                    .any(|r| !supported.contains(r.node.as_str()))
             {
                 return mismatch("Nós, barras ou reações do resultado");
             }
@@ -356,6 +359,10 @@ fn verify(
             crate::analysis::recheck_equilibrium(input, result)
         }
         .map_err(|e| WorkerError::Protocol(format!("Equilíbrio do resultado não confere: {e}.")))?;
+        // The returned displacements must satisfy every constraint (PRU-024).
+        crate::constraints::recheck_kinematics(input, result).map_err(|e| {
+            WorkerError::Protocol(format!("Vínculos do resultado não conferem: {e}."))
+        })?;
         // Shell resultants, singular zones and peaks are recomputed here from
         // the returned displacements; the worker is not trusted for them.
         crate::analysis::recheck_shells(input, result).map_err(|e| {

@@ -3,7 +3,8 @@
 //! pórtico (pilares em balanço e engastados-guiados), equilíbrio global e
 //! contagens; o estudo de malha classifica cada grandeza.
 use prumo_app::{
-    AccessScope, LinearAnalysisOptions, ProjectGrant, ProjectService, SurfaceMeshOptions,
+    AccessScope, LinearAnalysisOptions, ProjectGrant, ProjectService, SupportConnection,
+    SurfaceMeshOptions,
 };
 use prumo_domain::Project;
 use prumo_domain::dependencies::ResultState;
@@ -350,9 +351,13 @@ fn untranslatable_surfaces_are_refused_with_codes_and_nothing_is_recorded() {
 }
 
 fn study(host: &ProjectService) -> prumo_app::MeshStudyReport {
+    study_with(host, options(0))
+}
+
+fn study_with(host: &ProjectService, options: LinearAnalysisOptions) -> prumo_app::MeshStudyReport {
     let revision = host.read().unwrap().revision;
     let study = host
-        .run_mesh_study(revision, options(0), &AtomicBool::new(false))
+        .run_mesh_study(revision, options, &AtomicBool::new(false))
         .unwrap();
     assert_eq!(study.levels.len(), 3);
     assert!(study.levels.iter().all(|l| l.status == "solved"));
@@ -431,6 +436,7 @@ fn mesh_study_reports_point_column_connections_as_not_converged_under_vertical_l
     // ligação pilar/laje cai com o refinamento. O teste fixa o comportamento
     // honesto (não convergido, nada liberado) e a pendência fica registrada em
     // docs/evidencias/PRU-023.md: ligar o pilar à laje pela seção do pilar.
+    // A PRU-024 trata essa ligação: veja o teste seguinte.
     let directory = tempfile::tempdir().unwrap();
     let host = service(&directory);
     build_with(&host, false);
@@ -447,6 +453,144 @@ fn mesh_study_reports_point_column_connections_as_not_converged_under_vertical_l
             .iter()
             .all(|s| *s != ConvergenceStatus::Converged)
     );
+}
+
+// ------------------------------------------------------------ PRU-024
+
+fn section_options(level: u32) -> LinearAnalysisOptions {
+    let mut options = options(level);
+    options.surfaces.support_connection = SupportConnection::Section;
+    options
+}
+
+#[test]
+fn section_connection_ties_the_column_section_and_converges_under_vertical_load() {
+    // PRU-024. Expectativa registrada antes da execução: com cada pilar ligado
+    // à laje pela sua seção (0,3 x 0,3 m, um quarto dentro da laje nos cantos),
+    // por vínculos rígidos explícitos, o trabalho externo e as reações
+    // verticais convergem pelo mesmo critério que falhou com um único nó.
+    let directory = tempfile::tempdir().unwrap();
+    let host = service(&directory);
+    let slab = build_with(&host, false);
+    let revision = host.read().unwrap().revision;
+    let report = host
+        .run_linear_analysis(revision, section_options(1), &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(report.status, "solved", "{:#?}", report.translation_issues);
+    let mesh = &report.surfaces[0];
+    assert_eq!(mesh.section_links.len(), 4);
+    let linked: usize = mesh.section_links.iter().map(|l| l.linked_nodes).sum();
+    for link in &mesh.section_links {
+        assert!(slab.columns.contains(&link.support_object_id));
+        assert_eq!(link.shape, "rectangle");
+        // Canto do pilar dentro da laje: ao menos os três vértices recortados.
+        assert!(link.linked_nodes >= 3, "{link:?}");
+    }
+    let result = report.result.as_ref().unwrap();
+    let coupling = result.coupling.as_ref().unwrap();
+    assert_eq!(coupling.dependent_dofs, 6 * linked);
+    let case = &result.cases[0];
+    assert!(case.equilibrium.passed);
+    let rz: f64 = case.reactions.iter().map(|r| r.force_n[2]).sum();
+    assert!((rz - LOAD_KN * 1e3).abs() < 1e-6 * LOAD_KN * 1e3);
+    // A região rígida tem cantos: os picos de momento junto ao pilar seguem
+    // em zona singular e nunca são valores de dimensionamento.
+    let region = &case.shell_regions[0];
+    assert!(!region.singular_points.is_empty());
+    assert!(!region.peaks_usable_for_design);
+
+    let study = study_with(&host, section_options(0));
+    let point = study_with(&host, options(0));
+    let work = status_of(&study, "external_work");
+    println!(
+        "seção: trabalho {work:?}; nó único: {:?}",
+        status_of(&point, "external_work")
+    );
+    assert_eq!(work, vec![ConvergenceStatus::Converged]);
+    assert_eq!(
+        status_of(&point, "external_work"),
+        vec![ConvergenceStatus::NotConverged]
+    );
+    assert_eq!(
+        status_of(&study, "max_translation"),
+        vec![ConvergenceStatus::Converged]
+    );
+    // Observado e fixado: a energia de deformação da região de casca e o pico
+    // de momento fora das zonas singulares ainda não convergem (os cantos da
+    // região rígida concentram esforços além do raio de exclusão). O estudo
+    // inteiro continua `not_converged` e nada é liberado.
+    assert_eq!(study.status, "not_converged");
+    assert!(!study.engineering_release);
+}
+
+#[test]
+fn semirigid_diaphragm_uses_the_slab_shells_and_refuses_nodes_outside_them() {
+    let directory = tempfile::tempdir().unwrap();
+    let host = service(&directory);
+    build(&host);
+    let project = host.read().unwrap();
+    let at = |x: f64, y: f64, z: f64| {
+        project
+            .model
+            .analytical_nodes
+            .iter()
+            .find(|n| n.position_m.as_array() == [x, y, z])
+            .unwrap()
+            .id
+    };
+    let tops = [
+        at(4.0, 0.0, HEIGHT),
+        at(4.0, 4.0, HEIGHT),
+        at(0.0, 4.0, HEIGHT),
+    ];
+    let master = at(0.0, 0.0, HEIGHT);
+    let base = at(4.0, 4.0, 0.0);
+    let diaphragm = Uuid::new_v4();
+    let put = |host: &ProjectService, nodes: Vec<Uuid>| {
+        edit(
+            host,
+            json!({"edit":"edit_mechanics","command":{"operation":"put_diaphragm","id":diaphragm,
+            "diaphragm":{"name":"Pavimento 1","kind":"semi_rigid","master_node_id":master,"node_ids":nodes,
+            "slab":null,"mass_centre":null,"justification":"Laje modelada em cascas."}}}),
+        )
+    };
+    put(&host, tops.to_vec());
+    let revision = host.read().unwrap().revision;
+    let report = host
+        .run_linear_analysis(revision, options(1), &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(report.status, "solved", "{:#?}", report.translation_issues);
+    let result = report.result.as_ref().unwrap();
+    let floor = &result.coupling.as_ref().unwrap().diaphragms[0];
+    assert_eq!(floor.kind, prumo_solver::DiaphragmKind::SemiRigid);
+    assert_eq!(floor.dependent_dofs, 0);
+    let distortion = &floor.in_plane_distortion[0];
+    assert!(distortion.max_in_plane_displacement_m > 0.0);
+    assert!(distortion.ratio.is_finite());
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "semirigid_diaphragm_hypothesis")
+    );
+    // Um nó fora das cascas (base do pilar): recusado pelo motor com o nó.
+    let mut nodes = tops.to_vec();
+    nodes.push(base);
+    put(&host, nodes);
+    let revision = host.read().unwrap().revision;
+    let report = host
+        .run_linear_analysis(revision, options(0), &AtomicBool::new(false))
+        .unwrap();
+    assert_ne!(report.status, "solved");
+    let refused = report
+        .result
+        .as_ref()
+        .unwrap()
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "semirigid_diaphragm_requires_shells")
+        .unwrap();
+    assert_eq!(refused.node.as_deref(), Some(base.to_string().as_str()));
 }
 
 fn recorded_status(host: &ProjectService, record: Uuid) -> String {

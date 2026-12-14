@@ -3,9 +3,9 @@
 use crate::UiAction;
 use crate::layout::{choose, number, text_field};
 use prumo_domain::mechanics::{
-    self, ContactSense, Dof, DofState, EndCondition, HypothesisTemplate, MechanicsEdit, MemberEnd,
-    ReleaseInput, RestraintFrame, RigidLinkInput, Severity, SpringStiffness, SpringUnit,
-    SupportCondition, SupportInput,
+    self, ContactSense, DiaphragmInput, DiaphragmKind, Dof, DofState, EndCondition,
+    HypothesisTemplate, MechanicsEdit, MemberEnd, ReleaseInput, RestraintFrame, RigidLinkInput,
+    Severity, SlabInPlane, SpringStiffness, SpringUnit, SupportCondition, SupportInput,
 };
 use prumo_domain::{Command, Project, model::ModelEdit};
 use uuid::Uuid;
@@ -29,6 +29,14 @@ pub struct MechanicsPanel {
     pub link_master: Option<Uuid>,
     pub link_slave: Option<Uuid>,
     pub link_justification: String,
+    /// PRU-024: diafragma do pavimento na cota do nó mestre.
+    pub diaphragm_master: Option<Uuid>,
+    pub diaphragm_kind: DiaphragmKind,
+    pub diaphragm_name: String,
+    pub diaphragm_thickness: String,
+    pub diaphragm_openings: String,
+    pub diaphragm_material: Option<Uuid>,
+    pub diaphragm_justification: String,
     pub message: String,
 }
 
@@ -50,6 +58,13 @@ impl Default for MechanicsPanel {
             link_master: None,
             link_slave: None,
             link_justification: String::new(),
+            diaphragm_master: None,
+            diaphragm_kind: DiaphragmKind::Rigid,
+            diaphragm_name: "Diafragma".into(),
+            diaphragm_thickness: String::new(),
+            diaphragm_openings: "0".into(),
+            diaphragm_material: None,
+            diaphragm_justification: String::new(),
             message: String::new(),
         }
     }
@@ -92,7 +107,57 @@ fn state_label(state: &DofState) -> String {
     }
 }
 
+/// Tolerância de cota para reunir os nós do pavimento do mestre (m).
+const LEVEL_TOLERANCE_M: f64 = 1.0e-6;
+
 impl MechanicsPanel {
+    /// Diafragma com todos os nós analíticos na cota do mestre.
+    fn diaphragm_input(&self, project: &Project) -> Result<DiaphragmInput, String> {
+        let master = self
+            .diaphragm_master
+            .ok_or("Selecione o nó mestre do diafragma.")?;
+        let z = project
+            .model
+            .analytical_nodes
+            .iter()
+            .find(|n| n.id == master)
+            .ok_or("Nó mestre inexistente.")?
+            .position_m
+            .as_array()[2];
+        let node_ids: Vec<Uuid> = project
+            .model
+            .analytical_nodes
+            .iter()
+            .filter(|n| {
+                n.id != master && (n.position_m.as_array()[2] - z).abs() <= LEVEL_TOLERANCE_M
+            })
+            .map(|n| n.id)
+            .collect();
+        if node_ids.is_empty() {
+            return Err("Não há outros nós na cota do mestre.".into());
+        }
+        let slab = if self.diaphragm_thickness.trim().is_empty() {
+            None
+        } else {
+            Some(SlabInPlane {
+                thickness_m: number(&self.diaphragm_thickness)?,
+                material_id: self
+                    .diaphragm_material
+                    .ok_or("Selecione o material da laje.")?,
+                opening_ratio: number(&self.diaphragm_openings)?,
+            })
+        };
+        Ok(DiaphragmInput {
+            name: self.diaphragm_name.clone(),
+            kind: self.diaphragm_kind,
+            master_node_id: master,
+            node_ids,
+            slab,
+            mass_centre: None,
+            justification: self.diaphragm_justification.clone(),
+        })
+    }
+
     fn apply_template(&mut self, template: HypothesisTemplate) {
         self.support_template = template;
         if let Some(conditions) = mechanics::support_template(template) {
@@ -269,6 +334,29 @@ impl MechanicsPanel {
                 }
             }
             ui.separator();
+            ui.strong("Diafragma do pavimento (plano XY, nós na cota do mestre)");
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut self.diaphragm_kind, DiaphragmKind::Rigid, "Rígido");
+                ui.radio_value(&mut self.diaphragm_kind, DiaphragmKind::Flexible, "Flexível");
+                ui.radio_value(&mut self.diaphragm_kind, DiaphragmKind::SemiRigid, "Semirrígido (membrana das cascas)");
+            });
+            text_field(ui, "Nome do diafragma", &mut self.diaphragm_name);
+            choose(ui, "Nó mestre do diafragma", &mut self.diaphragm_master, &nodes, "Selecione");
+            let materials: Vec<_> = project.model.materials.iter().map(|m| (m.id, m.name.clone())).collect();
+            text_field(ui, "Espessura da laje (m, opcional)", &mut self.diaphragm_thickness);
+            choose(ui, "Material da laje", &mut self.diaphragm_material, &materials, "Selecione");
+            text_field(ui, "Fração de aberturas da laje (0 a 1)", &mut self.diaphragm_openings);
+            text_field(ui, "Justificativa do diafragma", &mut self.diaphragm_justification);
+            if ui.button("Aplicar diafragma").clicked() {
+                match self.diaphragm_input(project) {
+                    Ok(diaphragm) => {
+                        submit(project, MechanicsEdit::PutDiaphragm { id: Uuid::new_v4(), diaphragm }, actions);
+                        self.message.clear();
+                    }
+                    Err(error) => self.message = error,
+                }
+            }
+            ui.separator();
             ui.strong("Hipóteses registradas");
             for support in &state.supports {
                 ui.horizontal(|ui| { ui.label(format!("Apoio {}: {}", support.spec.name, support.spec.justification)); if ui.button(format!("Retirar apoio {}", support.spec.name)).clicked() { submit(project, MechanicsEdit::Remove { id: support.id }, actions); } });
@@ -279,6 +367,13 @@ impl MechanicsPanel {
             }
             for link in &state.links {
                 ui.horizontal(|ui| { ui.label(format!("{}: {}", link.spec.name, link.spec.justification)); if ui.button(format!("Retirar vínculo {}", link.id)).clicked() { submit(project, MechanicsEdit::Remove { id: link.id }, actions); } });
+            }
+            for diaphragm in &state.diaphragms {
+                let kind = match diaphragm.spec.kind { DiaphragmKind::Rigid => "rígido", DiaphragmKind::Flexible => "flexível", DiaphragmKind::SemiRigid => "semirrígido" };
+                ui.horizontal(|ui| { ui.label(format!("Diafragma {} ({kind}, {} nós): {}", diaphragm.spec.name, diaphragm.spec.node_ids.len(), diaphragm.spec.justification)); if ui.button(format!("Retirar diafragma {}", diaphragm.spec.name)).clicked() { submit(project, MechanicsEdit::Remove { id: diaphragm.id }, actions); } });
+            }
+            for equation in &state.equations {
+                ui.horizontal(|ui| { ui.label(format!("Equação de vínculo {} ({} termos): {}", equation.spec.name, equation.spec.terms.len(), equation.spec.justification)); if ui.button(format!("Retirar equação {}", equation.spec.name)).clicked() { submit(project, MechanicsEdit::Remove { id: equation.id }, actions); } });
             }
             if !self.message.is_empty() { ui.colored_label(egui::Color32::from_rgb(255, 145, 145), &self.message); }
         });

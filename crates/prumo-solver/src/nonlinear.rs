@@ -95,6 +95,14 @@ pub fn validate_nonlinear(input: &AnalysisInput, s: &NonlinearSettings) -> Vec<D
     if !input.shells.is_empty() {
         out.push(err("nonlinear_shells_not_supported", "A análise não linear ainda não tem matriz geométrica de placas e cascas; o modelo com cascas é recusado em vez de tratar as cascas em primeira ordem.".into()));
     }
+    if !input.coupling.is_empty() {
+        // PRU-024 couplings (rigid links, constraint equations, diaphragms,
+        // substructures) are not yet carried by the nonlinear numbering: the
+        // geometric matrix would have to enter before K* = TᵀKT and the
+        // co-rotational links would need finite rotations. Refused, never
+        // dropped silently.
+        out.push(err("nonlinear_coupling_not_supported", "A análise de segunda ordem ainda não incorpora vínculos rígidos, equações de vínculo, diafragmas nem subsistemas condensados (PRU-024); o modelo é recusado em vez de ignorar os vínculos.".into()));
+    }
     let nodes: BTreeSet<&str> = input.nodes.iter().map(|n| n.id.as_str()).collect();
     let corot = s.formulation == GeometricFormulation::Corotational;
     let members: BTreeMap<&str, &Member> = input.members.iter().map(|m| (m.id.as_str(), m)).collect();
@@ -610,6 +618,7 @@ impl Ctx<'_> {
                     member: None,
                     dof: Some(dof),
                     mode,
+                    constraint: None,
                 });
                 Err(if unstable { Solve::Unstable(diag) } else { Solve::Mechanism(diag) })
             }
@@ -2132,6 +2141,9 @@ impl Ctx<'_> {
                 shells: Vec::new(),
                 shell_nodes: Vec::new(),
                 shell_regions: Vec::new(),
+                strain_energy_j: None,
+                condensed_work_j: None,
+                constraint_forces: Vec::new(),
             },
             nodes,
             segments,

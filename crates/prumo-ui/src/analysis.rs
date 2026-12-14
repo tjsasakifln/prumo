@@ -1,7 +1,8 @@
-//! Painel "Análise linear" (PRU-021/022/023/026). Executa pelo serviço do
-//! hospedeiro em segundo plano; mostra estado, equilíbrio, condicionamento,
-//! diagnósticos, malha de cascas, pontos singulares, o estudo de malha e a
-//! segunda ordem com flambagem elástica, imperfeições e conjunto ativo.
+//! Painel "Análise linear" (PRU-021/022/023/024/026). Executa pelo serviço
+//! do hospedeiro em segundo plano; mostra estado, equilíbrio,
+//! condicionamento, diagnósticos, malha de cascas, pontos singulares, estudo
+//! de malha, vínculos, diafragmas, condensação e a segunda ordem com
+//! flambagem elástica, imperfeições e conjunto ativo.
 use crate::UiAction;
 use egui::{Color32, RichText};
 use prumo_domain::Project;
@@ -13,12 +14,16 @@ pub struct AnalysisRequest {
     pub expected_revision: u64,
     pub timoshenko: bool,
     pub justification: Option<String>,
+    /// Nós internos de um subsistema a condensar (vazio: sem condensação).
+    pub condensed_nodes: Vec<uuid::Uuid>,
     /// Tamanho-alvo da malha das superfícies (m); `None` = automático.
     pub mesh_size_m: Option<f64>,
     /// Refinamentos uniformes aninhados (0 a 3).
     pub refinement_level: u32,
     /// Verdadeiro: estudo de convergência com três malhas aninhadas.
     pub mesh_study: bool,
+    /// Verdadeiro: barras de apoio ligadas à malha pela seção (PRU-024).
+    pub section_connection: bool,
     /// Segunda ordem (PRU-026); `None` = análise linear.
     pub second_order: Option<SecondOrderRequest>,
 }
@@ -61,9 +66,13 @@ pub struct AnalysisPanel {
     pub current: bool,
     pub timoshenko: bool,
     pub justification: String,
+    /// Nomes dos nós a condensar, separados por vírgula.
+    pub condensed: String,
+    pub message: String,
     /// Texto do tamanho de malha (m); vazio = automático.
     pub mesh_size: String,
     pub refinement_level: u32,
+    pub section_connection: bool,
     /// Último estudo de malha (`MeshStudyReport`) em JSON.
     pub study: Option<Value>,
     pub study_current: bool,
@@ -110,6 +119,11 @@ impl AnalysisPanel {
                     .labelled_by(label.id);
             });
             ui.horizontal(|ui| {
+                let label = ui.label("Nós a condensar (nomes separados por vírgula, opcional)");
+                ui.text_edit_singleline(&mut self.condensed)
+                    .labelled_by(label.id);
+            });
+            ui.horizontal(|ui| {
                 let label = ui.label("Tamanho da malha das superfícies (m, vazio = automático)");
                 ui.text_edit_singleline(&mut self.mesh_size)
                     .labelled_by(label.id);
@@ -120,6 +134,10 @@ impl AnalysisPanel {
                     ui.radio_value(&mut self.refinement_level, level, format!("nível {level}"));
                 }
             });
+            ui.checkbox(
+                &mut self.section_connection,
+                "Ligar barras de apoio às cascas pela seção (vínculos rígidos)",
+            );
             let size = self.mesh_size.trim().replace(',', ".");
             let mesh_size_m = if size.is_empty() {
                 Ok(None)
@@ -136,6 +154,9 @@ impl AnalysisPanel {
                 );
             }
             let second_order = self.second_order_controls(ui);
+            if !self.message.is_empty() {
+                ui.colored_label(Color32::LIGHT_RED, &self.message);
+            }
             if self.running {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -146,7 +167,7 @@ impl AnalysisPanel {
                 });
             } else if let (Ok(mesh_size_m), Ok(second_order)) = (mesh_size_m, second_order) {
                 let justification = self.justification.trim();
-                let request = |mesh_study| AnalysisRequest {
+                let request = |mesh_study, condensed_nodes: Vec<uuid::Uuid>| AnalysisRequest {
                     expected_revision: project.revision,
                     timoshenko: self.timoshenko,
                     justification: (!justification.is_empty()).then(|| justification.to_owned()),
@@ -154,7 +175,11 @@ impl AnalysisPanel {
                     refinement_level: self.refinement_level,
                     mesh_study,
                     second_order: second_order.clone(),
+                    condensed_nodes,
+                    section_connection: self.section_connection,
                 };
+                let condensed = condensed_nodes(project, &self.condensed);
+                let mut clicked = None;
                 ui.horizontal(|ui| {
                     let label = if second_order.is_some() {
                         "Executar análise de segunda ordem"
@@ -162,12 +187,21 @@ impl AnalysisPanel {
                         "Executar análise linear"
                     };
                     if ui.button(label).clicked() {
-                        actions.push(UiAction::RunAnalysis(request(false)));
+                        clicked = Some(false);
                     }
                     if ui.button("Estudo de malha").clicked() {
-                        actions.push(UiAction::RunAnalysis(request(true)));
+                        clicked = Some(true);
                     }
                 });
+                if let Some(mesh_study) = clicked {
+                    match condensed {
+                        Ok(condensed_nodes) => {
+                            self.message.clear();
+                            actions.push(UiAction::RunAnalysis(request(mesh_study, condensed_nodes)));
+                        }
+                        Err(message) => self.message = message,
+                    }
+                }
             }
             if let Some(study) = &self.study {
                 show_study(ui, study, self.study_current);
@@ -228,7 +262,66 @@ impl AnalysisPanel {
                 number(&result["condition_estimate"])
                     .map_or_else(|| "não calculado".into(), |value| format!("{value:.3e}"))
             ));
+            let coupling = &result["coupling"];
+            if coupling.is_object() {
+                ui.label(format!(
+                    "Vínculos: {} graus dependentes eliminados por transformação exata (sem penalidade).",
+                    coupling["dependent_dofs"]
+                ));
+                for diaphragm in coupling["diaphragms"].as_array().into_iter().flatten() {
+                    let point = |v: &Value| match (number(&v[0]), number(&v[1])) {
+                        (Some(x), Some(y)) => format!("({x:.3}; {y:.3}) m"),
+                        _ => "não disponível".into(),
+                    };
+                    let check = &diaphragm["in_plane_check"];
+                    ui.label(format!(
+                        "Diafragma {} ({}): centro geométrico {}, centro de massa {}, centro de rigidez {}, excentricidade {}. Critério de uso: {}",
+                        diaphragm["id"].as_str().unwrap_or(""),
+                        diaphragm["kind"].as_str().unwrap_or(""),
+                        point(&diaphragm["geometric_centre_m"]),
+                        point(&diaphragm["mass_centre_m"]),
+                        point(&diaphragm["rigidity_centre_m"]),
+                        point(&diaphragm["eccentricity_m"]),
+                        if check.is_object() {
+                            format!(
+                                "razão de deformação no plano {:.3e} (X) e {:.3e} (Y), limite {}; {}",
+                                number(&check["deformation_ratio_x"]).unwrap_or(f64::NAN),
+                                number(&check["deformation_ratio_y"]).unwrap_or(f64::NAN),
+                                check["max_deformation_ratio"],
+                                if check["passed"] == true { "atendido" } else { "não atendido, veja os avisos" }
+                            )
+                        } else {
+                            "não conferido".into()
+                        }
+                    ));
+                    for distortion in diaphragm["in_plane_distortion"].as_array().into_iter().flatten() {
+                        ui.label(format!(
+                            "Diafragma {}, caso {}: distorção no plano {:.3} (afastamento {:.3e} m do melhor movimento rígido, deslocamento máx. {:.3e} m).",
+                            diaphragm["id"].as_str().unwrap_or(""),
+                            distortion["case"].as_str().unwrap_or(""),
+                            number(&distortion["ratio"]).unwrap_or(f64::NAN),
+                            number(&distortion["max_deviation_from_rigid_m"]).unwrap_or(f64::NAN),
+                            number(&distortion["max_in_plane_displacement_m"]).unwrap_or(f64::NAN),
+                        ));
+                    }
+                }
+                for sub in coupling["substructures"].as_array().into_iter().flatten() {
+                    ui.label(format!(
+                        "Subsistema {} condensado: {} equações internas, {} de contorno; internos recuperados.",
+                        sub["id"].as_str().unwrap_or(""),
+                        sub["internal_equations"],
+                        sub["boundary"].as_array().map_or(0, Vec::len)
+                    ));
+                }
+            }
             for case in result["cases"].as_array().into_iter().flatten() {
+                if let Some(energy) = number(&case["strain_energy_j"]) {
+                    ui.label(format!(
+                        "Caso {}: energia de deformação {energy:.6e} J{}",
+                        case["id"].as_str().unwrap_or(""),
+                        number(&case["condensed_work_j"]).map_or_else(String::new, |w| format!(", trabalho no sistema condensado {w:.6e} J"))
+                    ));
+                }
                 let equilibrium = &case["equilibrium"];
                 ui.label(format!(
                     "Caso {}: erro relativo de forças {:.2e}, de momentos {:.2e} ({})",
@@ -442,6 +535,21 @@ fn show_second_order(ui: &mut egui::Ui, project: &Project, result: &Value) {
     }
 }
 
+/// Resolve os nomes digitados para identidades de nós analíticos.
+fn condensed_nodes(project: &Project, text: &str) -> Result<Vec<uuid::Uuid>, String> {
+    let mut ids = Vec::new();
+    for name in text.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        let node = project
+            .model
+            .analytical_nodes
+            .iter()
+            .find(|node| node.name == name)
+            .ok_or_else(|| format!("Nó '{name}' não encontrado para condensação."))?;
+        ids.push(node.id);
+    }
+    Ok(ids)
+}
+
 /// Malha de cascas: qualidade, nós compartilhados, desenho e pontos singulares.
 fn show_shells(ui: &mut egui::Ui, report: &Value, result: &Value) {
     let surfaces = report["surfaces"].as_array().cloned().unwrap_or_default();
@@ -463,6 +571,13 @@ fn show_shells(ui: &mut egui::Ui, report: &Value, result: &Value) {
             number(&surface["area_error"]).unwrap_or(f64::NAN),
             surface["shared_nodes"].as_array().map_or(0, Vec::len),
         ));
+        for link in surface["section_links"].as_array().into_iter().flatten() {
+            ui.label(format!(
+                "Ligação pela seção ({}): {} nós da malha seguem o nó da barra por vínculos rígidos.",
+                link["shape"].as_str().unwrap_or(""),
+                link["linked_nodes"],
+            ));
+        }
         draw_mesh(ui, surface);
     }
     let mesh = &result["shell_mesh"];

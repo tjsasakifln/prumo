@@ -14,9 +14,12 @@ mod transactions;
 pub use access::{AccessScope, ProjectGrant, ScopedModelView};
 pub use analysis::{
     LastLinearAnalysis, LinearAnalysisOptions, LinearAnalysisReport, MAX_MEMBER_STATES, MemberStateBehavior,
-    MemberStateHypothesis, Translation, TranslationIssue,
+    MemberStateHypothesis, SubstructureRequest,
+    Translation, TranslationIssue,
 };
-pub use shells::{MeshStudyReport, SurfaceMeshOptions, SurfaceMeshSummary};
+pub use shells::{
+    MeshStudyReport, SectionLinkSummary, SupportConnection, SurfaceMeshOptions, SurfaceMeshSummary,
+};
 #[cfg(test)]
 mod storage_fault_tests;
 use prumo_domain::canonical::ModelSnapshot;

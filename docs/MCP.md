@@ -53,7 +53,7 @@ As mutações paramétricas são variantes de `prumo.model.edit`, também aceita
 | `edit_layout` | `command.operation` | `put_level`, `put_axis`, `put_frame`, `bind_object`, `unbind_object` |
 | `edit_framing` | `command.operation` | `put_member`, `create_truss` |
 | `edit_surfaces` | `command.action` | `create`, `update`, `set_openings`, `set_supports` |
-| `edit_mechanics` | `command.operation` | `put_support`, `put_release`, `put_rigid_link`, `put_offset`, `remove` |
+| `edit_mechanics` | `command.operation` | `put_support`, `put_release`, `put_rigid_link`, `put_offset`, `put_diaphragm`, `put_constraint_equation`, `remove` |
 | `edit_review` | `command.operation` | `acknowledge`, `withdraw` |
 | `edit_patterns` | `command.operation` | `copy_set`, `copy_level`, `propagate`, `set_exception`, `batch_assign`, `create_starter` |
 | `edit_assemblies` | `command.action` | `create`, `update`, `adopt`, `promote`, `set_supports`, `set_continuities` |
@@ -197,7 +197,7 @@ Somente protocolo sai em stdout. Os testes usam o SDK oficial em processo filho 
 | `prumo.catalogue.read` | leitura | Entradas atuais e histórico do catálogo, com revisão e snapshot do projeto |
 | `prumo.catalogue.material` | leitura | Estado único do material nas condições declaradas, fonte e valores preservados |
 | `prumo.catalogue.section` | cálculo | Área, centroide, inércias e torção da seção, método e estado de convergência |
-| `prumo.analysis.run` | cálculo | Análise estática linear de pórticos, treliças e cascas da revisão informada, num processo isolado; opções de malha das superfícies (`surfaces`: tamanho, nível de refinamento, fator local, gradação, formulação, fator de giro); recusas localizadas, deslocamentos, reações, esforços, resultantes de casca, qualidade de malha, pontos singulares, equilíbrio, condicionamento e hash. Com escopo de modelo registra o resumo no grafo de dependências, sem alterar o modelo (PRU-021/022/023) |
+| `prumo.analysis.run` | cálculo | Análise estática linear de pórticos, treliças e cascas da revisão informada, num processo isolado; opções de malha das superfícies (`surfaces`: tamanho, nível de refinamento, fator local, gradação, formulação, fator de giro, `support_connection` `node` ou `section`); vínculos rígidos, equações de vínculo e diafragmas do modelo por eliminação exata, com conflitos localizados por nó, grau e vínculo antes do cálculo; limites do critério de diafragma rígido (`diaphragm_max_deformation_ratio`, `diaphragm_max_opening_ratio`) e subsistemas condensados (`substructures`); recusas localizadas, deslocamentos, reações, esforços, resultantes de casca, qualidade de malha, pontos singulares, forças nos vínculos, energia, relatório de diafragmas (centros, critério, distorção no plano), equilíbrio, condicionamento e hash. Com escopo de modelo registra o resumo no grafo de dependências, sem alterar o modelo (PRU-021/022/023/024) |
 | `prumo.analysis.mesh_study` | cálculo | Estudo de convergência com três malhas aninhadas: ordem observada, Richardson e GCI por grandeza, estados convergido, não convergido ou singular, critérios registrados antes. Registra a malha mais fina; picos singulares nunca liberados (PRU-023) |
 | `prumo.analysis.mesh_study_last` | cálculo | Último estudo de malha da sessão e se ainda corresponde ao modelo atual (PRU-023) |
 | `prumo.analysis.last` | cálculo | Último resultado da sessão e se ainda corresponde ao modelo, material, seções, apoios e ações atuais |
