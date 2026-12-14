@@ -107,7 +107,7 @@ fn real_ui_pins_registers_previews_and_explicitly_migrates_normative_package() {
     let mut desktop = Desktop::new(path.clone());
     {
         let mut harness = Harness::builder()
-            .with_size(eframe::egui::vec2(1500.0, 2600.0))
+            .with_size(eframe::egui::vec2(1500.0, 3000.0))
             .build_ui(|ui| desktop.render(ui));
         harness.get_by_label("Criar projeto").click();
         harness.run();
