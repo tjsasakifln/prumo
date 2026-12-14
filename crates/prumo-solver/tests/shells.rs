@@ -73,7 +73,9 @@ fn solved(input: &AnalysisInput) -> AnalysisResult {
 // ---------------------------------------------------------------- patch tests
 
 /// MacNeal-Harder patch: rectangle 0.24 × 0.12 with four distorted interior nodes.
-fn patch_nodes() -> (Vec<(&'static str, [f64; 2])>, Vec<[&'static str; 4]>) {
+type PatchNodes = Vec<(&'static str, [f64; 2])>;
+
+fn patch_nodes() -> (PatchNodes, Vec<[&'static str; 4]>) {
     let nodes = vec![
         ("1", [0.0, 0.0]),
         ("2", [0.24, 0.0]),
@@ -889,7 +891,7 @@ fn scordelis(n: usize) -> (AnalysisInput, String) {
                 c[3] = F;
                 c[5] = F;
             }
-            if c.iter().any(|x| *x == F) {
+            if c.contains(&F) {
                 supports.push(common::support(&name(i, j), c));
             }
         }

@@ -104,7 +104,9 @@ pub fn validate_shells(
     let mut ids = BTreeSet::new();
     let mut regions: BTreeMap<&str, RegionStats> = BTreeMap::new();
     let mut directed: BTreeMap<(&str, &str, &str), Vec<&str>> = BTreeMap::new();
-    let mut undirected: BTreeMap<(&str, &str, &str), Vec<(&str, f64)>> = BTreeMap::new();
+    // (região, nó, nó) -> [(casca, espessura)]
+    type EdgeUsers<'a> = BTreeMap<(&'a str, &'a str, &'a str), Vec<(&'a str, f64)>>;
+    let mut undirected: EdgeUsers = BTreeMap::new();
     let mut full_integration = Vec::new();
     for shell in &input.shells {
         let id = shell.id.as_str();
@@ -664,8 +666,8 @@ pub fn recover(
                     acc.0[j] += n[j] * w;
                     acc.1[j] += m[j] * w;
                 }
-                for j in 0..2 {
-                    acc.2[j] += q[j] * w;
+                for (a, qj) in acc.2.iter_mut().zip(q.iter()) {
+                    *a += qj * w;
                 }
                 weight += w;
             }

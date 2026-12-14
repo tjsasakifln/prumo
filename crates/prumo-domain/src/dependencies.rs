@@ -125,6 +125,9 @@ pub enum InspectionPayload {
         /// Largest relative force/moment unbalance over the cases; absent unless solved.
         max_equilibrium_error: Option<f64>,
         condition_estimate: Option<f64>,
+        /// Flat shell elements generated from analytical surfaces (PRU-023).
+        #[serde(default)]
+        shell_elements: usize,
     },
     /// Metadata for future producers; no public command accepts or approves this evidence.
     ExternalEvidence {
@@ -185,6 +188,7 @@ impl InspectionPayload {
                 diagnostics,
                 max_equilibrium_error,
                 condition_estimate,
+                shell_elements,
             } => {
                 validate_hash(result_sha256)?;
                 validate_hash(input_sha256)?;
@@ -201,9 +205,16 @@ impl InspectionPayload {
                 .contains(&status.as_str())
                     || method.is_empty()
                     || method.chars().count() > 1_000
-                    || [load_cases, nodes, members, free_dofs, diagnostics]
-                        .into_iter()
-                        .any(|count| *count > 10_000_000)
+                    || [
+                        load_cases,
+                        nodes,
+                        members,
+                        free_dofs,
+                        diagnostics,
+                        shell_elements,
+                    ]
+                    .into_iter()
+                    .any(|count| *count > 10_000_000)
                     || max_equilibrium_error
                         .is_some_and(|e| !e.is_finite() || !(0.0..=1.0).contains(&e))
                     || condition_estimate.is_some_and(|c| !c.is_finite() || c < 0.0)

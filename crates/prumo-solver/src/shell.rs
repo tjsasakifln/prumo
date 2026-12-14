@@ -88,7 +88,10 @@ pub fn geometry(
     let center = points.iter().fold(Vector3::zeros(), |a, p| a + p) / 4.0;
     let cross = (points[2] - points[0]).cross(&(points[3] - points[1]));
     let scale = (points[2] - points[0]).norm() * (points[3] - points[1]).norm();
-    if !(cross.norm() > 1.0e-12 * scale) || scale <= 0.0 || !scale.is_finite() {
+    if cross.norm().partial_cmp(&(1.0e-12 * scale)) != Some(std::cmp::Ordering::Greater)
+        || scale <= 0.0
+        || !scale.is_finite()
+    {
         return Err(GeometryError::Degenerate);
     }
     let z = cross.normalize();
@@ -479,8 +482,8 @@ impl ShellElement {
             .map(|(xi, eta)| {
                 let (n, _, _) = shape(*xi, *eta);
                 let mut p = Vector2::zeros();
-                for k in 0..4 {
-                    p += Vector2::new(self.geometry.local[k][0], self.geometry.local[k][1]) * n[k];
+                for (corner, nk) in self.geometry.local.iter().zip(n.iter()) {
+                    p += Vector2::new(corner[0], corner[1]) * *nk;
                 }
                 let det = jacobian(&self.geometry.local, *xi, *eta).determinant();
                 (self.geometry.center + rt * Vector3::new(p.x, p.y, 0.0), det)

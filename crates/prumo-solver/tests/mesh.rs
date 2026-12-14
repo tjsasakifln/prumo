@@ -56,6 +56,16 @@ fn on_boundary(p: [f64; 2], rings: &[Vec<[f64; 2]>]) -> bool {
 }
 
 #[test]
+fn generation_is_deterministic() {
+    // Mesma entrada, mesma malha bit a bit, inclusive em outro processo: o
+    // gerador não depende da ordem de iteração de tabelas de dispersão.
+    let a = mesh::generate(&slab()).unwrap();
+    let b = mesh::generate(&slab()).unwrap();
+    assert_eq!(a, b);
+    assert_eq!(mesh::refine_uniform(&a), mesh::refine_uniform(&b));
+}
+
+#[test]
 fn slab_with_opening_and_columns_is_valid_and_conserves_area() {
     let input = slab();
     let m = mesh::generate(&input).unwrap();

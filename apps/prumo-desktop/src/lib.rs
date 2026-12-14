@@ -30,9 +30,14 @@ impl Drop for QualificationJob {
     }
 }
 
+enum AnalysisOutcome {
+    Linear(Box<prumo_app::LinearAnalysisReport>),
+    MeshStudy(Box<prumo_app::MeshStudyReport>),
+}
+
 struct AnalysisJob {
     cancel: Arc<AtomicBool>,
-    receiver: mpsc::Receiver<Result<prumo_app::LinearAnalysisReport, prumo_app::AppError>>,
+    receiver: mpsc::Receiver<Result<AnalysisOutcome, prumo_app::AppError>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -821,14 +826,29 @@ impl Desktop {
                 prumo_solver::Formulation::EulerBernoulli
             },
             formulation_justification: request.justification,
+            surfaces: prumo_app::SurfaceMeshOptions {
+                target_size_m: request.mesh_size_m,
+                refinement_level: request.refinement_level,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
         let (sender, receiver) = mpsc::channel();
         let revision = request.expected_revision;
+        let study = request.mesh_study;
+        // O mesmo serviço usado pelo MCP (prumo.analysis.run / mesh_study).
         let thread = thread::spawn(move || {
-            let result = service.run_linear_analysis(revision, options, &worker_cancel);
+            let result = if study {
+                service
+                    .run_mesh_study(revision, options, &worker_cancel)
+                    .map(|r| AnalysisOutcome::MeshStudy(Box::new(r)))
+            } else {
+                service
+                    .run_linear_analysis(revision, options, &worker_cancel)
+                    .map(|r| AnalysisOutcome::Linear(Box::new(r)))
+            };
             let _ = sender.send(result);
         });
         self.view.analysis.running = true;
@@ -858,36 +878,49 @@ impl Desktop {
         };
         self.analysis = None;
         self.view.analysis.running = false;
-        match result {
-            Ok(report) => {
-                let status = report.status.clone();
-                match serde_json::to_value(&report) {
-                    Ok(value) => self.view.analysis.report = Some(value),
-                    Err(error) => {
-                        self.view.report(error.to_string(), true);
-                        return;
-                    }
-                }
-                // O registro do resumo cria uma revisão sem alterar o modelo.
-                if let Some(Ok((project, hash))) =
-                    self.service.as_ref().map(ProjectService::read_with_basis)
-                {
-                    self.project = Some(project);
-                    self.project_basis_sha256 = Some(hash);
-                    self.refresh_transactions();
-                }
-                self.refresh_analysis_state();
-                self.view.report(
-                    if status == "solved" {
-                        "Análise linear concluída. Resultado em qualificação, sem dimensionamento."
-                    } else {
-                        "A análise não produziu resultado aceito. Confira os diagnósticos."
-                    },
-                    status != "solved",
-                );
+        let (status, value, study) = match result {
+            Ok(AnalysisOutcome::Linear(report)) => {
+                (report.status.clone(), serde_json::to_value(&report), false)
             }
-            Err(error) => self.view.report(error.to_string(), true),
+            Ok(AnalysisOutcome::MeshStudy(report)) => {
+                (report.status.clone(), serde_json::to_value(&report), true)
+            }
+            Err(error) => {
+                self.view.report(error.to_string(), true);
+                return;
+            }
+        };
+        match value {
+            Ok(value) if study => self.view.analysis.study = Some(value),
+            Ok(value) => self.view.analysis.report = Some(value),
+            Err(error) => {
+                self.view.report(error.to_string(), true);
+                return;
+            }
         }
+        // O registro do resumo cria uma revisão sem alterar o modelo.
+        if let Some(Ok((project, hash))) =
+            self.service.as_ref().map(ProjectService::read_with_basis)
+        {
+            self.project = Some(project);
+            self.project_basis_sha256 = Some(hash);
+            self.refresh_transactions();
+        }
+        self.refresh_analysis_state();
+        let accepted = if study {
+            status == "converged"
+        } else {
+            status == "solved"
+        };
+        self.view.report(
+            match (study, accepted) {
+                (false, true) => "Análise linear concluída. Resultado em qualificação, sem dimensionamento.",
+                (false, false) => "A análise não produziu resultado aceito. Confira os diagnósticos.",
+                (true, true) => "Estudo de malha concluído: grandezas regulares convergidas. Sem dimensionamento.",
+                (true, false) => "Estudo de malha sem convergência das grandezas regulares. Confira a classificação.",
+            },
+            !accepted,
+        );
     }
 
     fn refresh_analysis_state(&mut self) {
@@ -895,6 +928,10 @@ impl Desktop {
             self.view.analysis.current = matches!(
                 service.last_linear_analysis(),
                 Ok(Some(last)) if last.current
+            );
+            self.view.analysis.study_current = matches!(
+                service.last_mesh_study(),
+                Ok(Some((_, current))) if current
             );
         }
     }

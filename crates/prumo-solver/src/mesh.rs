@@ -20,7 +20,7 @@
 //!
 //! Every boundary node lies on the declared straight boundary segments, so the
 //! area is preserved exactly; the area check is part of the quality report.
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_TRIANGLES: usize = 60_000;
 pub const MAX_QUADS: usize = 400_000;
@@ -249,7 +249,7 @@ impl SizeField {
 struct Triangulation {
     points: Vec<[f64; 2]>,
     tris: Vec<Option<[usize; 3]>>,
-    edges: HashMap<(usize, usize), Vec<usize>>,
+    edges: BTreeMap<(usize, usize), Vec<usize>>,
 }
 
 fn key(a: usize, b: usize) -> (usize, usize) {
@@ -591,7 +591,9 @@ pub fn generate(input: &MeshInput) -> Result<Mesh2d, MeshError> {
         }
     }
     // Hard points: classify as vertex, boundary or interior.
-    let mut boundary_points: Vec<Vec<Vec<([f64; 2], Option<String>)>>> = rings
+    // Por anel, por aresta: pontos ordenados com o nome do ponto obrigatório.
+    type EdgePoints = Vec<([f64; 2], Option<String>)>;
+    let mut boundary_points: Vec<Vec<EdgePoints>> = rings
         .iter()
         .map(|ring| ring.iter().map(|p| vec![(*p, None)]).collect())
         .collect();
@@ -722,12 +724,12 @@ pub fn generate(input: &MeshInput) -> Result<Mesh2d, MeshError> {
                 points[polygon[(ci + n - 1) % n]],
                 points[polygon[(ci + 1) % n]],
             );
-            let inside_cone = if orient(prev, pv, next) >= 0.0 {
+            // Dentro do cone interno do vértice.
+            if orient(prev, pv, next) >= 0.0 {
                 orient(pv, next, pm) >= 0.0 && orient(prev, pv, pm) >= 0.0
             } else {
                 !(orient(pv, next, pm) < 0.0 && orient(prev, pv, pm) < 0.0)
-            };
-            inside_cone
+            }
         });
         let Some(ci) = visible else {
             return Err(MeshError::Triangulation(
@@ -747,7 +749,7 @@ pub fn generate(input: &MeshInput) -> Result<Mesh2d, MeshError> {
     let mut tri = Triangulation {
         points,
         tris: Vec::new(),
-        edges: HashMap::new(),
+        edges: BTreeMap::new(),
     };
     for t in triangles {
         tri.add(t);
@@ -871,7 +873,7 @@ pub fn generate(input: &MeshInput) -> Result<Mesh2d, MeshError> {
     }
     // Split triangles into quadrilaterals.
     let mut nodes = tri.points.clone();
-    let mut midpoint: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut midpoint: BTreeMap<(usize, usize), usize> = BTreeMap::new();
     let mut quads = Vec::new();
     let mut boundary_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
     for (&(a, b), owners) in &tri.edges {
@@ -1024,13 +1026,13 @@ pub fn refine_uniform(mesh: &Mesh2d) -> Result<Mesh2d, MeshError> {
     }
     let mut nodes = mesh.nodes.clone();
     let mut boundary = mesh.boundary.clone();
-    let mut edge_count: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut edge_count: BTreeMap<(usize, usize), usize> = BTreeMap::new();
     for q in &mesh.quads {
         for k in 0..4 {
             *edge_count.entry(key(q[k], q[(k + 1) % 4])).or_default() += 1;
         }
     }
-    let mut midpoint: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut midpoint: BTreeMap<(usize, usize), usize> = BTreeMap::new();
     let mut quads = Vec::with_capacity(mesh.quads.len() * 4);
     for q in &mesh.quads {
         let mut m = [0usize; 4];
