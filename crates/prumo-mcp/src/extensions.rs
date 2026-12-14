@@ -1,7 +1,7 @@
 //! Project-authorized geometry and reproducible verification tools.
 use super::{decode, definition};
 use prumo_app::{
-    AppError, ProjectService,
+    AppError, LinearAnalysisOptions, ProjectService,
     access::{AccessScope, ProjectGrant},
 };
 use prumo_domain::catalogue::{PhysicalQuantity, PhysicalValue};
@@ -75,6 +75,18 @@ struct AssemblyArgs {
     assembly: prumo_domain::assemblies::AssemblySpec,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnalysisArgs {
+    expected_revision: u64,
+    #[serde(default)]
+    formulation: Option<prumo_solver::Formulation>,
+    #[serde(default)]
+    formulation_justification: Option<String>,
+    #[serde(default)]
+    variable_section_subdivisions: Option<u32>,
+}
+
 pub(super) enum Operation {
     ViewRead,
     ViewExport,
@@ -96,6 +108,8 @@ pub(super) enum Operation {
     Catalogue,
     Section(Uuid),
     Material(Uuid, BTreeMap<PhysicalQuantity, PhysicalValue>),
+    AnalysisRun(u64, LinearAnalysisOptions),
+    AnalysisLast,
 }
 impl Operation {
     pub(super) fn parse(name: &str, args: Value) -> Option<Result<Self, ErrorData>> {
@@ -138,6 +152,20 @@ impl Operation {
             "prumo.catalogue.material" => {
                 decode::<MaterialArgs>(args).map(|a| Self::Material(a.entry_id, a.conditions))
             }
+            "prumo.analysis.run" => decode::<AnalysisArgs>(args).map(|a| {
+                let defaults = LinearAnalysisOptions::default();
+                Self::AnalysisRun(
+                    a.expected_revision,
+                    LinearAnalysisOptions {
+                        formulation: a.formulation.unwrap_or(defaults.formulation),
+                        formulation_justification: a.formulation_justification,
+                        variable_section_subdivisions: a
+                            .variable_section_subdivisions
+                            .unwrap_or(defaults.variable_section_subdivisions),
+                    },
+                )
+            }),
+            "prumo.analysis.last" => decode::<Empty>(args).map(|_| Self::AnalysisLast),
             _ => return None,
         })
     }
@@ -145,7 +173,9 @@ impl Operation {
         match self {
             Self::ViewExport => AccessScope::Model,
             Self::Preview(_) => AccessScope::Model,
-            Self::Verify | Self::Section(_) => AccessScope::Calculation,
+            Self::Verify | Self::Section(_) | Self::AnalysisRun(..) | Self::AnalysisLast => {
+                AccessScope::Calculation
+            }
             _ => AccessScope::Read,
         }
     }
@@ -187,6 +217,10 @@ impl Operation {
             Self::Material(id, conditions) => {
                 serde_json::to_value(service.catalogue_material(id, &conditions)?)?
             }
+            Self::AnalysisRun(revision, options) => {
+                serde_json::to_value(service.run_linear_analysis(revision, options, cancel)?)?
+            }
+            Self::AnalysisLast => serde_json::to_value(service.last_linear_analysis()?)?,
         })
     }
 }
@@ -326,6 +360,25 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
         result.push(definition("prumo.verification.run","Executa casos analíticos de viga, treliça e pórtico e rejeição de mecanismo. Retorna evidência SHA, unidade, plataforma, build, dependências e estado. Não calcula o projeto nem libera engenharia.",json!({}),&[],true));
     }
     if grant.allows(AccessScope::Calculation) {
+        result.push(definition(
+            "prumo.analysis.run",
+            "Executa a análise estática linear de pórticos e treliças da revisão informada num processo isolado, com o caso único 'acoes' (soma das ações nodais). Recusa vínculos rígidos, superfícies, apoios unilaterais, seções excêntricas ou não principais e barras sem enquadramento, com diagnóstico localizado. Retorna estado, deslocamentos, reações, esforços, equilíbrio, condicionamento e hash. Com escopo de modelo registra o resumo no grafo de dependências; não altera o modelo e não libera dimensionamento.",
+            json!({
+                "expected_revision":{"type":"integer","minimum":1},
+                "formulation":{"type":"string","enum":["euler_bernoulli","timoshenko"]},
+                "formulation_justification":{"oneOf":[{"type":"null"},{"type":"string","maxLength":2000}]},
+                "variable_section_subdivisions":{"type":"integer","minimum":1,"maximum":1000}
+            }),
+            &["expected_revision"],
+            false,
+        ));
+        result.push(definition(
+            "prumo.analysis.last",
+            "Consulta o último resultado de análise linear desta sessão e se ele ainda corresponde ao modelo, ao material, às seções, aos apoios e às ações atuais.",
+            json!({}),
+            &[],
+            true,
+        ));
         result.push(definition("prumo.catalogue.section","Calcula área, centroide, inércias e torção de Saint-Venant para seção homogênea isotrópica na versão atual do catálogo. Retorna método e convergência; torção sem convergência não possui valor liberado. Não dimensiona o projeto.",json!({"entry_id":id}),&["entry_id"],true));
     }
     result

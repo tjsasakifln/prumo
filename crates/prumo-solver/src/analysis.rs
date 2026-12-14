@@ -1,0 +1,1664 @@
+//! Validation, discretization, degree numbering, sparse assembly, solution,
+//! reactions, equilibrium and member force recovery.
+use crate::contract::*;
+use crate::element::{AssembledBar, BarSegment, Element, End, Kind, Props, SpanLoad, loads_before};
+use crate::sparse::{self, FactorOutcome, SymmetricTriplets};
+use nalgebra::{DMatrix, DVector, Matrix3, Vector3};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub const ENGINE_NAME: &str = "prumo-solver";
+pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const METHOD: &str = "Rigidez direta; LDLᵀ em perfil (skyline) sem pivotamento; condensação estática de liberações; forças de engastamento por flexibilidade";
+pub const ORDERING: &str = "Cuthill-McKee reverso com vértice pseudoperiférico";
+const DOF_LABELS: [&str; 6] = ["ux", "uy", "uz", "rx", "ry", "rz"];
+const MAX_SUBDIVISIONS: u32 = 1_000;
+const MAX_MODES: usize = 12;
+const UNIT_TOLERANCE: f64 = 1.0e-9;
+
+pub fn engine_identity() -> EngineIdentity {
+    EngineIdentity {
+        name: ENGINE_NAME.into(),
+        version: ENGINE_VERSION.into(),
+        method: METHOD.into(),
+        ordering: ORDERING.into(),
+        elements: vec![
+            "bar.frame.euler_bernoulli.v1".into(),
+            "bar.frame.timoshenko.v1".into(),
+            "bar.truss.v1".into(),
+        ],
+    }
+}
+
+/// SHA-256 of the canonical serialization: struct fields in declaration order,
+/// no maps, shortest round-trip floats. Identical inputs give identical hashes.
+pub fn input_sha256(input: &AnalysisInput) -> String {
+    let bytes = serde_json::to_vec(input).unwrap_or_default();
+    Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn diagnostic(severity: Severity, code: &str, message: String) -> Diagnostic {
+    Diagnostic {
+        severity,
+        code: code.into(),
+        message,
+        node: None,
+        member: None,
+        dof: None,
+        mode: Vec::new(),
+    }
+}
+fn error_member(code: &str, member: &str, message: String) -> Diagnostic {
+    Diagnostic {
+        member: Some(member.into()),
+        ..diagnostic(Severity::Error, code, message)
+    }
+}
+fn error_node(code: &str, node: &str, message: String) -> Diagnostic {
+    Diagnostic {
+        node: Some(node.into()),
+        ..diagnostic(Severity::Error, code, message)
+    }
+}
+
+fn finite3(v: &[f64; 3]) -> bool {
+    v.iter().all(|x| x.is_finite())
+}
+
+fn empty_result(input: &AnalysisInput) -> AnalysisResult {
+    AnalysisResult {
+        schema_version: SCHEMA_VERSION,
+        units: UNITS.into(),
+        engine: engine_identity(),
+        status: AnalysisStatus::Refused,
+        input_sha256: input_sha256(input),
+        settings: input.settings.clone(),
+        sign_convention: SignConvention::current(),
+        dofs: DofSummary::default(),
+        condition_estimate: None,
+        max_pivot_ratio: None,
+        diagnostics: Vec::new(),
+        cases: Vec::new(),
+        engineering_release: false,
+    }
+}
+
+pub fn analyse(input: &AnalysisInput) -> AnalysisResult {
+    analyse_with_cancel(input, &AtomicBool::new(false))
+}
+
+/// Free-equation system exactly as assembled (dense copy), for independent
+/// verification of the sparse algebra. Equations are `(node label, dof)` in the
+/// node frame (support axes when rotated).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FreeSystem {
+    pub equations: Vec<(String, usize)>,
+    pub matrix: Vec<Vec<f64>>,
+    /// Right-hand side per load case (prescribed displacements already moved).
+    pub rhs: Vec<Vec<f64>>,
+}
+
+/// Runs the analysis and also returns the assembled free system.
+pub fn analyse_capturing(input: &AnalysisInput) -> (AnalysisResult, Option<FreeSystem>) {
+    let mut capture = Some(FreeSystem::default());
+    let result = run(input, &AtomicBool::new(false), &mut capture);
+    (result, capture.filter(|c| !c.matrix.is_empty()))
+}
+
+pub fn analyse_with_cancel(input: &AnalysisInput, cancel: &AtomicBool) -> AnalysisResult {
+    run(input, cancel, &mut None)
+}
+
+fn run(
+    input: &AnalysisInput,
+    cancel: &AtomicBool,
+    capture: &mut Option<FreeSystem>,
+) -> AnalysisResult {
+    let mut result = empty_result(input);
+    let mut diagnostics = validate(input);
+    if diagnostics.iter().any(|d| d.severity == Severity::Error) {
+        diagnostics.sort_by_key(|d| d.severity);
+        result.diagnostics = diagnostics;
+        result.status = AnalysisStatus::Refused;
+        return result;
+    }
+    let outcome = solve(input, cancel, &mut diagnostics, &mut result, capture);
+    result.status = outcome;
+    if outcome != AnalysisStatus::Solved {
+        result.cases.clear();
+    }
+    diagnostics.sort_by_key(|d| d.severity);
+    result.diagnostics = diagnostics;
+    result.engineering_release = false;
+    result
+}
+
+fn check_id(id: &str, kind: &str, out: &mut Vec<Diagnostic>) {
+    if id.trim().is_empty()
+        || id.chars().count() > MAX_ID_CHARACTERS
+        || id.chars().any(char::is_control)
+    {
+        out.push(diagnostic(
+            Severity::Error,
+            "invalid_identifier",
+            format!("Identificador de {kind} vazio, com controle ou acima de {MAX_ID_CHARACTERS} caracteres."),
+        ));
+    }
+}
+
+fn axes_matrix(rows: &[[f64; 3]; 3]) -> Matrix3<f64> {
+    Matrix3::new(
+        rows[0][0], rows[0][1], rows[0][2], rows[1][0], rows[1][1], rows[1][2], rows[2][0],
+        rows[2][1], rows[2][2],
+    )
+}
+
+fn validate_props(
+    member: &str,
+    p: &SectionProperties,
+    formulation: Formulation,
+    out: &mut Vec<Diagnostic>,
+) {
+    let positive = [p.area_m2, p.iy_m4, p.iz_m4, p.torsion_j_m4];
+    if positive.iter().any(|v| !v.is_finite() || *v <= 0.0)
+        || [
+            p.shear_area_y_m2,
+            p.shear_area_z_m2,
+            p.depth_y_m,
+            p.depth_z_m,
+        ]
+        .iter()
+        .flatten()
+        .any(|v| !v.is_finite() || *v <= 0.0)
+    {
+        out.push(error_member(
+            "invalid_section",
+            member,
+            format!("Barra '{member}': área, inércias, constante de torção, áreas de cisalhamento e alturas devem ser positivas e finitas (m², m⁴, m)."),
+        ));
+    }
+    if formulation == Formulation::Timoshenko
+        && (p.shear_area_y_m2.is_none() || p.shear_area_z_m2.is_none())
+    {
+        out.push(error_member(
+            "timoshenko_without_shear_area",
+            member,
+            format!("Barra '{member}': a formulação de Timoshenko exige áreas efetivas de cisalhamento Ay e Az (κ·A) declaradas."),
+        ));
+    }
+}
+
+fn member_sections(member: &Member) -> Vec<&SectionProperties> {
+    match &member.section {
+        SectionDefinition::Constant { properties } => vec![properties],
+        SectionDefinition::Variable { stations, .. } => {
+            stations.iter().map(|s| &s.properties).collect()
+        }
+    }
+}
+
+/// Flexible-end positions of a member, or `None` if a node is unknown.
+fn flexible_ends(
+    member: &Member,
+    nodes: &BTreeMap<&str, [f64; 3]>,
+) -> Option<(Vector3<f64>, Vector3<f64>)> {
+    let a = nodes.get(member.start_node.as_str())?;
+    let b = nodes.get(member.end_node.as_str())?;
+    Some((
+        Vector3::from(*a) + Vector3::from(member.offsets_m[0]),
+        Vector3::from(*b) + Vector3::from(member.offsets_m[1]),
+    ))
+}
+
+pub fn validate(input: &AnalysisInput) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    if input.schema_version != SCHEMA_VERSION || input.units != UNITS {
+        out.push(diagnostic(
+            Severity::Error,
+            "incompatible_contract",
+            format!("Contrato de análise incompatível: versão {} e unidades '{}' (esperado {SCHEMA_VERSION} e '{UNITS}').", input.schema_version, input.units),
+        ));
+    }
+    let s = &input.settings;
+    if s.max_dofs == 0
+        || s.max_memory_bytes == 0
+        || !(s.pivot_tolerance.is_finite() && s.pivot_tolerance > 0.0 && s.pivot_tolerance < 1.0)
+        || !(s.max_condition_estimate.is_finite() && s.max_condition_estimate > 1.0)
+        || !(s.residual_tolerance.is_finite()
+            && s.residual_tolerance > 0.0
+            && s.residual_tolerance < 1.0)
+        || !(s.equilibrium_tolerance.is_finite()
+            && s.equilibrium_tolerance > 0.0
+            && s.equilibrium_tolerance < 1.0)
+        || !(2..=1001).contains(&s.stations_per_member)
+        || !(s.euler_bernoulli_min_slenderness.is_finite()
+            && s.euler_bernoulli_min_slenderness >= 0.0)
+    {
+        out.push(diagnostic(
+            Severity::Error,
+            "invalid_settings",
+            "Tolerâncias e limites devem ser positivos, finitos e menores que 1 quando relativos; estações entre 2 e 1001.".into(),
+        ));
+    }
+    let mut nodes = BTreeMap::new();
+    for node in &input.nodes {
+        check_id(&node.id, "nó", &mut out);
+        if !finite3(&node.position_m) || node.position_m.iter().any(|v| v.abs() > 1.0e9) {
+            out.push(error_node(
+                "invalid_node",
+                &node.id,
+                format!(
+                    "Nó '{}': coordenadas não finitas ou fora do domínio (|x| ≤ 1e9 m).",
+                    node.id
+                ),
+            ));
+        }
+        if nodes.insert(node.id.as_str(), node.position_m).is_some() {
+            out.push(error_node(
+                "duplicate_node",
+                &node.id,
+                format!("Nó '{}' repetido.", node.id),
+            ));
+        }
+    }
+    let mut members = BTreeMap::new();
+    for member in &input.members {
+        let id = member.id.as_str();
+        check_id(id, "barra", &mut out);
+        if members.insert(id, member).is_some() {
+            out.push(error_member(
+                "duplicate_member",
+                id,
+                format!("Barra '{id}' repetida."),
+            ));
+        }
+        for node in [&member.start_node, &member.end_node] {
+            if !nodes.contains_key(node.as_str()) {
+                out.push(error_member(
+                    "unknown_node",
+                    id,
+                    format!("Barra '{id}' referencia o nó inexistente '{node}'."),
+                ));
+            }
+        }
+        match member.behavior {
+            MemberBehavior::Frame | MemberBehavior::Truss => {}
+            other => {
+                let name = match other {
+                    MemberBehavior::TensionOnly => "somente tração",
+                    MemberBehavior::CompressionOnly => "somente compressão",
+                    _ => "cabo com pré-tensão",
+                };
+                out.push(error_member(
+                    "nonlinear_member_requires_pru_026",
+                    id,
+                    format!("Barra '{id}' ({name}) tem resposta dependente do sentido do esforço; a análise linear a recusa. Exige PRU-026 (análise não linear). Não é convertida em barra bilateral."),
+                ));
+            }
+        }
+        if member.torsion == TorsionModel::RestrainedWarping {
+            out.push(error_member(
+                "restrained_warping_not_modelled",
+                id,
+                format!("Barra '{id}': empenamento restringido (bimomento, Vlasov) não é modelado. O motor usa somente torção uniforme de Saint-Venant; escolha-a explicitamente se a hipótese for aceitável."),
+            ));
+        }
+        let m = &member.material;
+        if !(m.elastic_modulus_pa.is_finite()
+            && m.elastic_modulus_pa > 0.0
+            && m.shear_modulus_pa.is_finite()
+            && m.shear_modulus_pa > 0.0)
+            || m.thermal_expansion_per_k
+                .is_some_and(|a| !a.is_finite() || a < 0.0)
+        {
+            out.push(error_member(
+                "invalid_material",
+                id,
+                format!(
+                    "Barra '{id}': E e G devem ser positivos e finitos (Pa); α não negativo (1/K)."
+                ),
+            ));
+        }
+        for props in member_sections(member) {
+            validate_props(id, props, member.formulation, &mut out);
+        }
+        if let SectionDefinition::Variable {
+            stations,
+            subdivisions,
+            ..
+        } = &member.section
+        {
+            let fractions: Vec<f64> = stations.iter().map(|s| s.fraction).collect();
+            if stations.len() < 2
+                || fractions.first() != Some(&0.0)
+                || fractions.last() != Some(&1.0)
+                || fractions.windows(2).any(|w| w[1] <= w[0] || w[1].is_nan())
+                || !(1..=MAX_SUBDIVISIONS).contains(subdivisions)
+            {
+                out.push(error_member("invalid_variable_section", id, format!("Barra '{id}': seção variável exige estações estritamente crescentes de 0 a 1 e subdivisão declarada entre 1 e {MAX_SUBDIVISIONS}.")));
+            }
+        }
+        let kind_truss = member.behavior == MemberBehavior::Truss;
+        for (end, conditions) in member.releases.iter().enumerate() {
+            for (dof, condition) in conditions.iter().enumerate() {
+                if let EndCondition::Spring { stiffness_si } = condition
+                    && !(stiffness_si.is_finite() && *stiffness_si > 0.0 && *stiffness_si <= 1.0e20)
+                {
+                    out.push(error_member("invalid_end_spring", id, format!("Barra '{id}', extremidade {}, grau {}: rigidez de mola positiva e finita (até 1e20 SI).", end + 1, DOF_LABELS[dof])));
+                }
+            }
+            if kind_truss && conditions[0] != EndCondition::Continuous {
+                out.push(error_member(
+                    "truss_axial_release",
+                    id,
+                    format!(
+                        "Barra de treliça '{id}' com liberação axial: a barra não teria rigidez."
+                    ),
+                ));
+            }
+        }
+        if !finite3(&member.offsets_m[0]) || !finite3(&member.offsets_m[1]) {
+            out.push(error_member(
+                "invalid_offset",
+                id,
+                format!("Barra '{id}': excentricidade não finita."),
+            ));
+        } else if kind_truss && member.offsets_m.iter().flatten().any(|v| *v != 0.0) {
+            out.push(error_member("truss_offset", id, format!("Barra de treliça '{id}' com excentricidade rígida: a transferência exige rotação do nó. Modele como pórtico ou retire a excentricidade.")));
+        }
+        if !finite3(&member.local_y) {
+            out.push(error_member(
+                "invalid_local_axis",
+                id,
+                format!("Barra '{id}': eixo local y não finito."),
+            ));
+        } else if let Some((a, b)) = flexible_ends(member, &nodes) {
+            let axis = b - a;
+            let length = axis.norm();
+            let y = Vector3::from(member.local_y);
+            if length.is_nan() || length <= 1.0e-9 {
+                out.push(error_member(
+                    "degenerate_member",
+                    id,
+                    format!("Barra '{id}': comprimento flexível nulo depois das excentricidades."),
+                ));
+            } else if (y.norm() - 1.0).abs() > UNIT_TOLERANCE
+                || (axis / length).dot(&y).abs() > UNIT_TOLERANCE
+            {
+                out.push(error_member("invalid_local_axis", id, format!("Barra '{id}': local_y deve ser unitário e ortogonal ao eixo flexível (tolerância {UNIT_TOLERANCE}).")));
+            } else if member.formulation == Formulation::EulerBernoulli && !kind_truss {
+                let depth = member_sections(member)
+                    .iter()
+                    .flat_map(|p| [p.depth_y_m, p.depth_z_m])
+                    .flatten()
+                    .fold(None::<f64>, |m, v| Some(m.map_or(v, |m| m.max(v))));
+                let justified = member.formulation_justification.as_ref().is_some_and(|j| {
+                    !j.trim().is_empty() && j.chars().count() <= MAX_JUSTIFICATION_CHARACTERS
+                });
+                match depth {
+                    Some(h) if length / h < input.settings.euler_bernoulli_min_slenderness => {
+                        if justified {
+                            out.push(Diagnostic {
+                                member: Some(id.into()),
+                                ..diagnostic(Severity::Warning, "euler_bernoulli_justified", format!("Barra '{id}': L/h = {:.2} abaixo de {:.1}; Euler-Bernoulli mantido por justificativa registrada.", length / h, input.settings.euler_bernoulli_min_slenderness))
+                            });
+                        } else {
+                            out.push(error_member("formulation_outside_domain", id, format!("Barra '{id}': L/h = {:.2} abaixo de {:.1}. A deformação por cisalhamento não é desprezível; use Timoshenko ou registre justificativa para Euler-Bernoulli.", length / h, input.settings.euler_bernoulli_min_slenderness)));
+                        }
+                    }
+                    None => out.push(Diagnostic {
+                        member: Some(id.into()),
+                        ..diagnostic(Severity::Warning, "slenderness_not_checked", format!("Barra '{id}': altura da seção não informada; o domínio de Euler-Bernoulli não foi conferido."))
+                    }),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut supported = BTreeMap::new();
+    for support in &input.supports {
+        let node = support.node.as_str();
+        if !nodes.contains_key(node) {
+            out.push(error_node(
+                "unknown_node",
+                node,
+                format!("Apoio em nó inexistente '{node}'."),
+            ));
+        }
+        if supported.insert(node, support).is_some() {
+            out.push(error_node(
+                "duplicate_support",
+                node,
+                format!("Nó '{node}' com mais de um apoio."),
+            ));
+        }
+        if let Some(rows) = &support.axes {
+            let m = axes_matrix(rows);
+            let ok = rows.iter().all(finite3)
+                && (m * m.transpose() - Matrix3::identity()).amax() <= UNIT_TOLERANCE
+                && (m.determinant() - 1.0).abs() <= UNIT_TOLERANCE;
+            if !ok {
+                out.push(error_node(
+                    "invalid_support_axes",
+                    node,
+                    format!("Apoio do nó '{node}': eixos devem formar rotação própria ortonormal."),
+                ));
+            }
+        }
+        for (dof, condition) in support.conditions.iter().enumerate() {
+            match condition {
+                SupportCondition::Unilateral { .. } => out.push(Diagnostic {
+                    dof: Some(DOF_LABELS[dof].into()),
+                    ..error_node("unilateral_requires_pru_026", node, format!("Apoio unilateral no nó '{node}', grau {}: exige PRU-026 (contato não linear). A análise linear não o converte em apoio bilateral.", DOF_LABELS[dof]))
+                }),
+                SupportCondition::Spring { stiffness_si } if !(stiffness_si.is_finite() && *stiffness_si > 0.0 && *stiffness_si <= 1.0e20) => {
+                    out.push(error_node("invalid_support_spring", node, format!("Apoio do nó '{node}', grau {}: rigidez de mola positiva e finita.", DOF_LABELS[dof])));
+                }
+                _ => {}
+            }
+        }
+    }
+    if input.load_cases.is_empty() {
+        out.push(diagnostic(
+            Severity::Error,
+            "no_load_case",
+            "Informe ao menos um caso de carga.".into(),
+        ));
+    }
+    let mut case_ids = BTreeSet::new();
+    for case in &input.load_cases {
+        check_id(&case.id, "caso", &mut out);
+        if !case_ids.insert(case.id.as_str()) {
+            out.push(diagnostic(
+                Severity::Error,
+                "duplicate_case",
+                format!("Caso '{}' repetido.", case.id),
+            ));
+        }
+        let mut prescribed = BTreeSet::new();
+        for load in &case.loads {
+            validate_load(
+                input,
+                &case.id,
+                load,
+                &nodes,
+                &members,
+                &supported,
+                &mut prescribed,
+                &mut out,
+            );
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_load(
+    _input: &AnalysisInput,
+    case: &str,
+    load: &Load,
+    nodes: &BTreeMap<&str, [f64; 3]>,
+    members: &BTreeMap<&str, &Member>,
+    supports: &BTreeMap<&str, &Support>,
+    prescribed: &mut BTreeSet<(String, usize)>,
+    out: &mut Vec<Diagnostic>,
+) {
+    let member_of = |id: &str, out: &mut Vec<Diagnostic>| -> Option<&Member> {
+        let found = members.get(id).copied();
+        if found.is_none() {
+            out.push(error_member(
+                "unknown_member",
+                id,
+                format!("Caso '{case}': carga em barra inexistente '{id}'."),
+            ));
+        }
+        found
+    };
+    match load {
+        Load::Nodal {
+            node,
+            force_n,
+            moment_nm,
+        } => {
+            if !nodes.contains_key(node.as_str()) {
+                out.push(error_node(
+                    "unknown_node",
+                    node,
+                    format!("Caso '{case}': carga em nó inexistente '{node}'."),
+                ));
+            }
+            if !finite3(force_n) || !finite3(moment_nm) {
+                out.push(error_node(
+                    "invalid_load",
+                    node,
+                    format!("Caso '{case}': carga nodal não finita."),
+                ));
+            }
+        }
+        Load::Distributed {
+            member,
+            start_n_per_m,
+            end_n_per_m,
+            frame,
+        } => {
+            if !finite3(start_n_per_m) || !finite3(end_n_per_m) {
+                out.push(error_member(
+                    "invalid_load",
+                    member,
+                    format!("Caso '{case}': carga distribuída não finita."),
+                ));
+            }
+            if let Some(m) = member_of(member, out)
+                && m.behavior == MemberBehavior::Truss
+            {
+                let transverse = match frame {
+                    LoadFrame::Local => [start_n_per_m, end_n_per_m]
+                        .iter()
+                        .any(|w| w[1] != 0.0 || w[2] != 0.0),
+                    LoadFrame::Global => true,
+                };
+                if transverse {
+                    out.push(error_member("truss_transverse_load", member, format!("Caso '{case}': barra de treliça '{member}' só aceita carga distribuída axial em eixos locais; carga transversal exige pórtico.")));
+                }
+            }
+        }
+        Load::Point {
+            member,
+            fraction,
+            force_n,
+            moment_nm,
+            ..
+        } => {
+            if !finite3(force_n) || !finite3(moment_nm) || !(0.0..=1.0).contains(fraction) {
+                out.push(error_member(
+                    "invalid_load",
+                    member,
+                    format!("Caso '{case}': carga pontual não finita ou posição fora de [0, 1]."),
+                ));
+            }
+            if let Some(m) = member_of(member, out)
+                && m.behavior == MemberBehavior::Truss
+            {
+                out.push(error_member("truss_transverse_load", member, format!("Caso '{case}': barra de treliça '{member}' não recebe carga pontual no vão; aplique-a em nó.")));
+            }
+        }
+        Load::Thermal {
+            member,
+            uniform_k,
+            gradient_y_k_per_m,
+            gradient_z_k_per_m,
+        } => {
+            if ![uniform_k, gradient_y_k_per_m, gradient_z_k_per_m]
+                .iter()
+                .all(|v| v.is_finite())
+            {
+                out.push(error_member(
+                    "invalid_load",
+                    member,
+                    format!("Caso '{case}': ação térmica não finita."),
+                ));
+            }
+            if let Some(m) = member_of(member, out) {
+                if m.material.thermal_expansion_per_k.is_none() {
+                    out.push(error_member("missing_thermal_expansion", member, format!("Caso '{case}': barra '{member}' sem coeficiente de dilatação térmica declarado.")));
+                }
+                if m.behavior == MemberBehavior::Truss
+                    && (*gradient_y_k_per_m != 0.0 || *gradient_z_k_per_m != 0.0)
+                {
+                    out.push(error_member("truss_transverse_load", member, format!("Caso '{case}': gradiente térmico em barra de treliça '{member}' exige rigidez à flexão.")));
+                }
+            }
+        }
+        Load::ImposedStrain {
+            member,
+            axial_strain,
+            curvature_y_per_m,
+            curvature_z_per_m,
+        } => {
+            if ![axial_strain, curvature_y_per_m, curvature_z_per_m]
+                .iter()
+                .all(|v| v.is_finite())
+            {
+                out.push(error_member(
+                    "invalid_load",
+                    member,
+                    format!("Caso '{case}': deformação imposta não finita."),
+                ));
+            }
+            if let Some(m) = member_of(member, out)
+                && m.behavior == MemberBehavior::Truss
+                && (*curvature_y_per_m != 0.0 || *curvature_z_per_m != 0.0)
+            {
+                out.push(error_member(
+                    "truss_transverse_load",
+                    member,
+                    format!("Caso '{case}': curvatura imposta em barra de treliça '{member}'."),
+                ));
+            }
+        }
+        Load::SupportDisplacement { node, dof, value } => {
+            let fixed = supports
+                .get(node.as_str())
+                .is_some_and(|s| *dof < 6 && s.conditions[*dof] == SupportCondition::Fixed);
+            if !fixed || !value.is_finite() {
+                out.push(Diagnostic {
+                    dof: (*dof < 6).then(|| DOF_LABELS[*dof].into()),
+                    ..error_node("invalid_support_displacement", node, format!("Caso '{case}': deslocamento imposto exige grau fixo existente no apoio do nó '{node}' e valor finito."))
+                });
+            } else if !prescribed.insert((node.clone(), *dof)) {
+                out.push(error_node(
+                    "duplicate_support_displacement",
+                    node,
+                    format!(
+                        "Caso '{case}': deslocamento imposto repetido no nó '{node}', grau {}.",
+                        DOF_LABELS[*dof]
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+/// Section properties at a fraction of the flexible length.
+fn props_at(member: &Member, fraction: f64) -> SectionProperties {
+    match &member.section {
+        SectionDefinition::Constant { properties } => *properties,
+        SectionDefinition::Variable {
+            stations,
+            interpolation,
+            ..
+        } => {
+            let index = stations
+                .windows(2)
+                .position(|w| fraction <= w[1].fraction)
+                .unwrap_or(stations.len() - 2);
+            let (a, b) = (&stations[index], &stations[index + 1]);
+            match interpolation {
+                Interpolation::Stepped => a.properties,
+                Interpolation::Linear => {
+                    let t = (fraction - a.fraction) / (b.fraction - a.fraction);
+                    let lerp = |x: f64, y: f64| x + (y - x) * t;
+                    let opt = |x: Option<f64>, y: Option<f64>| match (x, y) {
+                        (Some(x), Some(y)) => Some(lerp(x, y)),
+                        _ => None,
+                    };
+                    let (p, q) = (a.properties, b.properties);
+                    SectionProperties {
+                        area_m2: lerp(p.area_m2, q.area_m2),
+                        iy_m4: lerp(p.iy_m4, q.iy_m4),
+                        iz_m4: lerp(p.iz_m4, q.iz_m4),
+                        torsion_j_m4: lerp(p.torsion_j_m4, q.torsion_j_m4),
+                        shear_area_y_m2: opt(p.shear_area_y_m2, q.shear_area_y_m2),
+                        shear_area_z_m2: opt(p.shear_area_z_m2, q.shear_area_z_m2),
+                        depth_y_m: opt(p.depth_y_m, q.depth_y_m),
+                        depth_z_m: opt(p.depth_z_m, q.depth_z_m),
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct MemberModel<'a> {
+    member: &'a Member,
+    start: Vector3<f64>,
+    rotation: Matrix3<f64>,
+    length: f64,
+    /// Element indices of its segments, in order.
+    segments: Vec<usize>,
+    /// Member-level span actions per case (local axes, whole flexible length).
+    loads: Vec<Vec<SpanLoad>>,
+}
+
+fn member_span_loads(
+    input: &AnalysisInput,
+    member: &Member,
+    rotation: &Matrix3<f64>,
+    length: f64,
+) -> Vec<Vec<SpanLoad>> {
+    input
+        .load_cases
+        .iter()
+        .map(|case| {
+            let mut loads = Vec::new();
+            for load in &case.loads {
+                match load {
+                    Load::Distributed {
+                        member: id,
+                        frame,
+                        start_n_per_m,
+                        end_n_per_m,
+                    } if *id == member.id => {
+                        let convert = |v: &[f64; 3]| match frame {
+                            LoadFrame::Local => Vector3::from(*v),
+                            LoadFrame::Global => rotation * Vector3::from(*v),
+                        };
+                        loads.push(SpanLoad::Linear {
+                            w0: convert(start_n_per_m),
+                            w1: convert(end_n_per_m),
+                        });
+                    }
+                    Load::Point {
+                        member: id,
+                        frame,
+                        fraction,
+                        force_n,
+                        moment_nm,
+                    } if *id == member.id => {
+                        let convert = |v: &[f64; 3]| match frame {
+                            LoadFrame::Local => Vector3::from(*v),
+                            LoadFrame::Global => rotation * Vector3::from(*v),
+                        };
+                        loads.push(SpanLoad::Point {
+                            at: fraction * length,
+                            force: convert(force_n),
+                            moment: convert(moment_nm),
+                        });
+                    }
+                    Load::Thermal {
+                        member: id,
+                        uniform_k,
+                        gradient_y_k_per_m,
+                        gradient_z_k_per_m,
+                    } if *id == member.id => {
+                        let alpha = member.material.thermal_expansion_per_k.unwrap_or(0.0);
+                        // ε(y,z) = α(ΔT + gy·y + gz·z); with σ = N/A − Mz y/Iz + My z/Iy
+                        // the conjugate curvatures are κy = α gz and κz = −α gy.
+                        loads.push(SpanLoad::Strain {
+                            axial: alpha * uniform_k,
+                            ky: alpha * gradient_z_k_per_m,
+                            kz: -alpha * gradient_y_k_per_m,
+                        });
+                    }
+                    Load::ImposedStrain {
+                        member: id,
+                        axial_strain,
+                        curvature_y_per_m,
+                        curvature_z_per_m,
+                    } if *id == member.id => {
+                        loads.push(SpanLoad::Strain {
+                            axial: *axial_strain,
+                            ky: *curvature_y_per_m,
+                            kz: *curvature_z_per_m,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            loads
+        })
+        .collect()
+}
+
+/// Restrict member-level loads to the sub-interval [x0, x1] (local coordinates of the segment).
+fn segment_loads(loads: &[SpanLoad], length: f64, x0: f64, x1: f64, last: bool) -> Vec<SpanLoad> {
+    loads
+        .iter()
+        .filter_map(|load| match *load {
+            SpanLoad::Linear { w0, w1 } => {
+                let at = |x: f64| w0 + (w1 - w0) * (x / length);
+                Some(SpanLoad::Linear {
+                    w0: at(x0),
+                    w1: at(x1),
+                })
+            }
+            SpanLoad::Point { at, force, moment } => {
+                let inside = at >= x0 && (at < x1 || (last && at <= x1));
+                inside.then_some(SpanLoad::Point {
+                    at: at - x0,
+                    force,
+                    moment,
+                })
+            }
+            strain @ SpanLoad::Strain { .. } => Some(strain),
+        })
+        .collect()
+}
+
+struct Discrete<'a> {
+    positions: Vec<Vector3<f64>>,
+    labels: Vec<String>,
+    user_nodes: usize,
+    elements: Vec<AssembledBar>,
+    members: Vec<MemberModel<'a>>,
+}
+
+fn discretize<'a>(
+    input: &'a AnalysisInput,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<Discrete<'a>> {
+    let index: BTreeMap<&str, usize> = input
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.as_str(), i))
+        .collect();
+    let mut positions: Vec<Vector3<f64>> = input
+        .nodes
+        .iter()
+        .map(|n| Vector3::from(n.position_m))
+        .collect();
+    let mut labels: Vec<String> = input.nodes.iter().map(|n| n.id.clone()).collect();
+    let user_nodes = positions.len();
+    let mut elements = Vec::new();
+    let mut members = Vec::new();
+    let mut failed = false;
+    for member in &input.members {
+        let (i, j) = (
+            index[member.start_node.as_str()],
+            index[member.end_node.as_str()],
+        );
+        let a = positions[i] + Vector3::from(member.offsets_m[0]);
+        let b = positions[j] + Vector3::from(member.offsets_m[1]);
+        let length = (b - a).norm();
+        let x = (b - a) / length;
+        let y = Vector3::from(member.local_y);
+        let z = x.cross(&y);
+        let rotation = Matrix3::from_rows(&[x.transpose(), y.transpose(), z.transpose()]);
+        let kind = if member.behavior == MemberBehavior::Truss {
+            Kind::Truss
+        } else {
+            Kind::Frame
+        };
+        let count = match &member.section {
+            SectionDefinition::Constant { .. } => 1,
+            SectionDefinition::Variable { subdivisions, .. } => *subdivisions as usize,
+        };
+        if let SectionDefinition::Variable { interpolation, .. } = &member.section {
+            diagnostics.push(Diagnostic {
+                member: Some(member.id.clone()),
+                ..diagnostic(Severity::Information, "variable_section_discretized", format!("Barra '{}': seção variável ({}) discretizada em {count} trechos prismáticos com propriedades no ponto médio. Resultado sujeito a erro de discretização; confira a convergência.", member.id, match interpolation { Interpolation::Stepped => "escalonada", Interpolation::Linear => "linear" }))
+            });
+        }
+        let member_loads = member_span_loads(input, member, &rotation, length);
+        let mut segment_nodes = vec![i];
+        for k in 1..count {
+            positions.push(a + (b - a) * (k as f64 / count as f64));
+            labels.push(format!("{}#{k}", member.id));
+            segment_nodes.push(positions.len() - 1);
+        }
+        segment_nodes.push(j);
+        let mut segment_ids = Vec::new();
+        let map_end = |c: &EndCondition| match c {
+            EndCondition::Continuous => End::Continuous,
+            EndCondition::Released => End::Released,
+            EndCondition::Spring { stiffness_si } => End::Spring(*stiffness_si),
+        };
+        for k in 0..count {
+            let x0 = length * k as f64 / count as f64;
+            let x1 = length * (k + 1) as f64 / count as f64;
+            let mid = (k as f64 + 0.5) / count as f64;
+            let section = props_at(member, mid);
+            let timoshenko = member.formulation == Formulation::Timoshenko;
+            let props = Props {
+                e: member.material.elastic_modulus_pa,
+                g: member.material.shear_modulus_pa,
+                area: section.area_m2,
+                iy: section.iy_m4,
+                iz: section.iz_m4,
+                j: section.torsion_j_m4,
+                shear_y: section.shear_area_y_m2.filter(|_| timoshenko),
+                shear_z: section.shear_area_z_m2.filter(|_| timoshenko),
+            };
+            let continuous = [End::Continuous; 6];
+            let ends = [
+                if k == 0 {
+                    member.releases[0].map(|c| map_end(&c))
+                } else {
+                    continuous
+                },
+                if k + 1 == count {
+                    member.releases[1].map(|c| map_end(&c))
+                } else {
+                    continuous
+                },
+            ];
+            let offsets = [
+                if k == 0 {
+                    Vector3::from(member.offsets_m[0])
+                } else {
+                    Vector3::zeros()
+                },
+                if k + 1 == count {
+                    Vector3::from(member.offsets_m[1])
+                } else {
+                    Vector3::zeros()
+                },
+            ];
+            let bar = BarSegment {
+                label: member.id.clone(),
+                nodes: [segment_nodes[k], segment_nodes[k + 1]],
+                kind,
+                props,
+                length: x1 - x0,
+                rotation,
+                offsets,
+                ends,
+                loads: member_loads
+                    .iter()
+                    .map(|l| segment_loads(l, length, x0, x1, k + 1 == count))
+                    .collect(),
+            };
+            match AssembledBar::new(bar) {
+                Ok(element) => {
+                    segment_ids.push(elements.len());
+                    elements.push(element);
+                }
+                Err(error) => {
+                    failed = true;
+                    diagnostics.push(error_member("member_mechanism", &member.id, error.0));
+                    break;
+                }
+            }
+        }
+        members.push(MemberModel {
+            member,
+            start: a,
+            rotation,
+            length,
+            segments: segment_ids,
+            loads: member_loads,
+        });
+    }
+    (!failed).then_some(Discrete {
+        positions,
+        labels,
+        user_nodes,
+        elements,
+        members,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Slot {
+    Inactive,
+    Free(usize),
+    Prescribed(usize),
+}
+
+fn solve(
+    input: &AnalysisInput,
+    cancel: &AtomicBool,
+    diagnostics: &mut Vec<Diagnostic>,
+    result: &mut AnalysisResult,
+    capture: &mut Option<FreeSystem>,
+) -> AnalysisStatus {
+    let settings = &input.settings;
+    let Some(model) = discretize(input, diagnostics) else {
+        return AnalysisStatus::Refused;
+    };
+    if cancel.load(Ordering::Acquire) {
+        return AnalysisStatus::Cancelled;
+    }
+    let node_count = model.positions.len();
+    let node_index: BTreeMap<&str, usize> = input
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.as_str(), i))
+        .collect();
+    // Node frames: support axes (rows) or identity.
+    let mut frames = vec![Matrix3::identity(); node_count];
+    let mut conditions = vec![[SupportCondition::Free; 6]; node_count];
+    for support in &input.supports {
+        let i = node_index[support.node.as_str()];
+        if let Some(rows) = &support.axes {
+            frames[i] = axes_matrix(rows);
+        }
+        conditions[i] = support.conditions;
+    }
+    // Active groups from element coupling and support springs.
+    let mut active = vec![[false; 2]; node_count];
+    for element in &model.elements {
+        for (node, coupling) in element.nodes().iter().zip(element.coupling()) {
+            active[*node][0] |= coupling[0];
+            active[*node][1] |= coupling[1];
+        }
+    }
+    for (i, condition) in conditions.iter().enumerate() {
+        for (dof, c) in condition.iter().enumerate() {
+            if let SupportCondition::Spring { .. } = c {
+                active[i][dof / 3] = true;
+            }
+        }
+    }
+    // Restraints and springs on inactive groups have no effect: warn, never activate.
+    for support in &input.supports {
+        let i = node_index[support.node.as_str()];
+        for dof in 0..6 {
+            if support.conditions[dof] == SupportCondition::Fixed && !active[i][dof / 3] {
+                diagnostics.push(Diagnostic {
+                    node: Some(support.node.clone()),
+                    dof: Some(DOF_LABELS[dof].into()),
+                    ..diagnostic(Severity::Warning, "restraint_on_inactive_dof", format!("O apoio do nó '{}' restringe {}, mas nenhum elemento usa esse grau; a restrição não tem efeito e o grau foi eliminado.", support.node, DOF_LABELS[dof]))
+                });
+            }
+        }
+    }
+    let mut slots = vec![[Slot::Inactive; 6]; node_count];
+    let (mut free, mut prescribed, mut inactive) = (0, 0, 0);
+    for i in 0..node_count {
+        for dof in 0..6 {
+            if !active[i][dof / 3] {
+                inactive += 1;
+                continue;
+            }
+            slots[i][dof] = if conditions[i][dof] == SupportCondition::Fixed {
+                prescribed += 1;
+                Slot::Prescribed(prescribed - 1)
+            } else {
+                free += 1;
+                Slot::Free(free - 1)
+            };
+        }
+    }
+    result.dofs = DofSummary {
+        nodes: model.user_nodes,
+        internal_nodes: node_count - model.user_nodes,
+        elements: model.elements.len(),
+        free,
+        prescribed,
+        inactive_eliminated: inactive,
+        profile_entries: 0,
+        estimated_memory_bytes: 0,
+    };
+    if inactive > 0 {
+        diagnostics.push(diagnostic(Severity::Information, "inactive_dofs_eliminated", format!("{inactive} graus sem elemento (por exemplo, rotações de nós só de treliça) foram eliminados da numeração, sem molas artificiais.")));
+    }
+    // Loads on inactive degrees cannot be resisted: refuse instead of dropping them.
+    let mut refused = false;
+    for case in &input.load_cases {
+        for load in &case.loads {
+            if let Load::Nodal {
+                node,
+                force_n,
+                moment_nm,
+            } = load
+            {
+                let i = node_index[node.as_str()];
+                for (group, values) in [(0, force_n), (1, moment_nm)] {
+                    if !active[i][group] && values.iter().any(|v| *v != 0.0) {
+                        refused = true;
+                        diagnostics.push(error_node("load_on_inactive_dof", node, format!("Caso '{}': {} aplicado no nó '{node}', que não tem rigidez {} (grau eliminado).", case.id, if group == 0 { "força" } else { "momento" }, if group == 0 { "translacional" } else { "rotacional" })));
+                    }
+                }
+            }
+        }
+    }
+    if refused {
+        return AnalysisStatus::Refused;
+    }
+    if free == 0 {
+        diagnostics.push(diagnostic(
+            Severity::Information,
+            "no_free_dof",
+            "Todos os graus ativos estão restringidos; as reações resultam diretamente das ações."
+                .into(),
+        ));
+    }
+    if free > settings.max_dofs {
+        diagnostics.push(diagnostic(
+            Severity::Error,
+            "dof_limit_exceeded",
+            format!(
+                "O modelo tem {free} equações livres, acima do limite de {}.",
+                settings.max_dofs
+            ),
+        ));
+        return AnalysisStatus::LimitExceeded;
+    }
+    // Assembly in node frames.
+    let total = free + prescribed;
+    let global_index = |slot: Slot| match slot {
+        Slot::Free(k) => Some(k),
+        Slot::Prescribed(k) => Some(free + k),
+        Slot::Inactive => None,
+    };
+    let mut full = SymmetricTriplets::new(total);
+    let frame_block = |nodes: &[usize]| {
+        let mut b = DMatrix::zeros(6 * nodes.len(), 6 * nodes.len());
+        for (k, node) in nodes.iter().enumerate() {
+            for g in 0..2 {
+                b.view_mut((6 * k + 3 * g, 6 * k + 3 * g), (3, 3))
+                    .copy_from(&frames[*node]);
+            }
+        }
+        b
+    };
+    let element_map = |nodes: &[usize]| -> Vec<Option<usize>> {
+        nodes
+            .iter()
+            .flat_map(|n| {
+                (0..6)
+                    .map(|d| global_index(slots[*n][d]))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    for (count, element) in model.elements.iter().enumerate() {
+        if count % 256 == 0 && cancel.load(Ordering::Acquire) {
+            return AnalysisStatus::Cancelled;
+        }
+        let b = frame_block(element.nodes());
+        let k = &b * element.stiffness() * b.transpose();
+        let map = element_map(element.nodes());
+        for (r, gr) in map.iter().enumerate() {
+            let Some(gr) = gr else { continue };
+            for (c, gc) in map.iter().enumerate() {
+                let Some(gc) = gc else { continue };
+                if gr <= gc {
+                    full.add_upper(*gr, *gc, k[(r, c)]);
+                }
+            }
+        }
+    }
+    for (i, condition) in conditions.iter().enumerate() {
+        for (dof, c) in condition.iter().enumerate() {
+            if let (SupportCondition::Spring { stiffness_si }, Some(g)) =
+                (c, global_index(slots[i][dof]))
+            {
+                full.add_upper(g, g, *stiffness_si);
+            }
+        }
+    }
+    let mut kff = SymmetricTriplets::new(free);
+    for (r, c, v) in full.entries() {
+        if r < free && c < free {
+            kff.add_upper(r, c, v);
+        }
+    }
+    // Ordering and memory estimate before allocating the profile.
+    let order = sparse::reverse_cuthill_mckee(&kff);
+    let mut inverse = vec![0; free];
+    for (new, &old) in order.iter().enumerate() {
+        inverse[old] = new;
+    }
+    let first = sparse::profile(&kff, &inverse);
+    let entries = sparse::profile_entries(&first);
+    let memory = (entries as u64) * 8
+        + (full.nonzeros() as u64) * 64
+        + (total as u64) * 8 * (8 + input.load_cases.len() as u64);
+    result.dofs.profile_entries = entries;
+    result.dofs.estimated_memory_bytes = memory;
+    if memory > settings.max_memory_bytes {
+        diagnostics.push(diagnostic(Severity::Error, "memory_limit_exceeded", format!("Memória estimada da fatoração ({memory} bytes; perfil com {entries} coeficientes) acima do limite de {} bytes.", settings.max_memory_bytes)));
+        return AnalysisStatus::LimitExceeded;
+    }
+    // Inverse map equation → (node, dof) for diagnostics.
+    let mut equation_owner = vec![(0usize, 0usize); total];
+    for (i, node_slots) in slots.iter().enumerate() {
+        for (dof, slot) in node_slots.iter().enumerate() {
+            if let Some(g) = global_index(*slot) {
+                equation_owner[g] = (i, dof);
+            }
+        }
+    }
+    if let Some(system) = capture.as_mut() {
+        system.equations = equation_owner[..free]
+            .iter()
+            .map(|(n, d)| (model.labels[*n].clone(), *d))
+            .collect();
+        let mut dense = vec![vec![0.0; free]; free];
+        for (r, c, v) in kff.entries() {
+            dense[r][c] = v;
+            dense[c][r] = v;
+        }
+        system.matrix = dense;
+    }
+    let describe = |equation: usize| {
+        let (node, dof) = equation_owner[equation];
+        let rotated = node < model.user_nodes
+            && input
+                .supports
+                .iter()
+                .any(|s| s.node == model.labels[node] && s.axes.is_some());
+        (
+            model.labels[node].clone(),
+            format!(
+                "{}{}",
+                DOF_LABELS[dof],
+                if rotated { " (eixos do apoio)" } else { "" }
+            ),
+        )
+    };
+    let factor = match sparse::factor(&kff, order, settings.pivot_tolerance, MAX_MODES, cancel) {
+        FactorOutcome::Cancelled => return AnalysisStatus::Cancelled,
+        FactorOutcome::Singular(pivots) => {
+            for pivot in pivots {
+                let (node, dof) = describe(pivot.equation);
+                let mut components: Vec<(usize, f64)> = pivot
+                    .mode
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|(_, v)| v.abs() > 1.0e-6)
+                    .collect();
+                components.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()).then(a.0.cmp(&b.0)));
+                let mode = components
+                    .into_iter()
+                    .take(12)
+                    .map(|(eq, value)| {
+                        let (node, dof) = describe(eq);
+                        ModeComponent { node, dof, value }
+                    })
+                    .collect();
+                diagnostics.push(Diagnostic {
+                    severity: Severity::Error,
+                    code: "singular_mechanism".into(),
+                    message: format!("Pivô nulo (d/K = {:.3e}) no nó '{node}', grau {dof}: a estrutura pode se mover sem resistência (mecanismo). Nenhum resultado foi produzido e nenhuma rigidez foi acrescentada.", pivot.relative_pivot),
+                    node: Some(node),
+                    member: None,
+                    dof: Some(dof),
+                    mode,
+                });
+            }
+            return AnalysisStatus::SingularMechanism;
+        }
+        FactorOutcome::Factored(factor) => factor,
+    };
+    result.max_pivot_ratio = Some(factor.max_pivot_ratio);
+    // Condition estimate of the diagonally scaled matrix (unit invariant).
+    let scale: Vec<f64> = kff
+        .diagonal()
+        .iter()
+        .map(|d| 1.0 / d.abs().sqrt())
+        .collect();
+    let condition = kff.scaled_norm_inf(&scale) * sparse::inverse_norm_estimate(&factor, &scale);
+    result.condition_estimate = (free > 0).then_some(condition);
+    if free > 0 && (!condition.is_finite() || condition > settings.max_condition_estimate) {
+        diagnostics.push(diagnostic(Severity::Error, "ill_conditioned", format!("Número de condição estimado {condition:.3e} (matriz escalada pela diagonal) acima do limite {:.1e}. Resultados não são apresentados; revise rigidezes muito discrepantes ou vínculos quase singulares.", settings.max_condition_estimate)));
+        return AnalysisStatus::IllConditioned;
+    }
+    if cancel.load(Ordering::Acquire) {
+        return AnalysisStatus::Cancelled;
+    }
+    // Load vectors and solution per case.
+    let norm_k = kff.norm_inf();
+    let mut cases = Vec::new();
+    for (case_index, case) in input.load_cases.iter().enumerate() {
+        let mut load = vec![0.0; total];
+        let mut imposed = vec![0.0; prescribed];
+        for item in &case.loads {
+            match item {
+                Load::Nodal {
+                    node,
+                    force_n,
+                    moment_nm,
+                } => {
+                    let i = node_index[node.as_str()];
+                    let local = [
+                        frames[i] * Vector3::from(*force_n),
+                        frames[i] * Vector3::from(*moment_nm),
+                    ];
+                    for dof in 0..6 {
+                        if let Some(g) = global_index(slots[i][dof]) {
+                            load[g] += local[dof / 3][dof % 3];
+                        }
+                    }
+                }
+                Load::SupportDisplacement { node, dof, value } => {
+                    let i = node_index[node.as_str()];
+                    if let Slot::Prescribed(k) = slots[i][*dof] {
+                        imposed[k] = *value;
+                    } else {
+                        diagnostics.push(Diagnostic {
+                            dof: Some(DOF_LABELS[*dof].into()),
+                            ..error_node("support_displacement_on_inactive_dof", node, format!("Caso '{}': deslocamento imposto em grau eliminado do nó '{node}'.", case.id))
+                        });
+                        return AnalysisStatus::Refused;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for element in &model.elements {
+            let b = frame_block(element.nodes());
+            let f = &b * element.fixed_end_forces(case_index);
+            for (r, g) in element_map(element.nodes()).iter().enumerate() {
+                if let Some(g) = g {
+                    load[*g] -= f[r];
+                }
+            }
+        }
+        let mut rhs: Vec<f64> = load[..free].to_vec();
+        if imposed.iter().any(|v| *v != 0.0) {
+            for (r, c, v) in full.entries() {
+                if r < free && c >= free {
+                    rhs[r] -= v * imposed[c - free];
+                }
+            }
+        }
+        if let Some(system) = capture.as_mut() {
+            system.rhs.push(rhs.clone());
+        }
+        let u = factor.solve(&rhs);
+        let ku = kff.multiply(&u);
+        let residual = ku
+            .iter()
+            .zip(&rhs)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
+        let scale = norm_k * u.iter().fold(0.0_f64, |m, v| m.max(v.abs()))
+            + rhs.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        let relative_residual = if scale > 0.0 { residual / scale } else { 0.0 };
+        if !relative_residual.is_finite()
+            || relative_residual > settings.residual_tolerance
+            || u.iter().any(|v| !v.is_finite())
+        {
+            diagnostics.push(diagnostic(
+                Severity::Error,
+                "residual_exceeded",
+                format!(
+                    "Caso '{}': resíduo relativo {relative_residual:.3e} acima de {:.1e}.",
+                    case.id, settings.residual_tolerance
+                ),
+            ));
+            return AnalysisStatus::IllConditioned;
+        }
+        let mut displacement = vec![0.0; total];
+        displacement[..free].copy_from_slice(&u);
+        displacement[free..].copy_from_slice(&imposed);
+        // Reactions at prescribed dofs: R = K u − F (node frame), springs: −k u.
+        let mut reaction_frame = vec![[0.0; 6]; node_count];
+        let mut has_reaction = vec![false; node_count];
+        {
+            let mut kv = vec![0.0; total];
+            for (r, c, v) in full.entries() {
+                if r >= free || c >= free {
+                    kv[r] += v * displacement[c];
+                    if r != c {
+                        kv[c] += v * displacement[r];
+                    }
+                }
+            }
+            for i in 0..node_count {
+                for dof in 0..6 {
+                    match (slots[i][dof], conditions[i][dof]) {
+                        (Slot::Prescribed(k), _) => {
+                            reaction_frame[i][dof] = kv[free + k] - load[free + k];
+                            has_reaction[i] = true;
+                        }
+                        (Slot::Free(k), SupportCondition::Spring { stiffness_si }) => {
+                            reaction_frame[i][dof] = -stiffness_si * u[k];
+                            has_reaction[i] = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let to_global = |i: usize, v: [f64; 6]| -> ([f64; 3], [f64; 3]) {
+            let f = frames[i].transpose() * Vector3::new(v[0], v[1], v[2]);
+            let m = frames[i].transpose() * Vector3::new(v[3], v[4], v[5]);
+            ([f.x, f.y, f.z], [m.x, m.y, m.z])
+        };
+        let node_displacement = |i: usize| -> [f64; 6] {
+            let mut v = [0.0; 6];
+            for (dof, value) in v.iter_mut().enumerate() {
+                if let Some(g) = global_index(slots[i][dof]) {
+                    *value = displacement[g];
+                }
+            }
+            let (t, r) = to_global(i, v);
+            [t[0], t[1], t[2], r[0], r[1], r[2]]
+        };
+        let displacements = (0..model.user_nodes)
+            .map(|i| {
+                let v = node_displacement(i);
+                NodeDisplacement {
+                    node: model.labels[i].clone(),
+                    translation_m: active[i][0].then_some([v[0], v[1], v[2]]),
+                    rotation_rad: active[i][1].then_some([v[3], v[4], v[5]]),
+                }
+            })
+            .collect();
+        let reactions: Vec<NodeReaction> = (0..model.user_nodes)
+            .filter(|i| has_reaction[*i])
+            .map(|i| {
+                let (force_n, moment_nm) = to_global(i, reaction_frame[i]);
+                NodeReaction {
+                    node: model.labels[i].clone(),
+                    force_n,
+                    moment_nm,
+                }
+            })
+            .collect();
+        // Member recovery.
+        let mut members = Vec::new();
+        for mm in &model.members {
+            let element_global = |e: &AssembledBar| {
+                let mut v = DVector::zeros(12);
+                for (k, node) in e.nodes().iter().enumerate() {
+                    let d = node_displacement(*node);
+                    for (dof, value) in d.iter().enumerate() {
+                        v[6 * k + dof] = *value;
+                    }
+                }
+                v
+            };
+            let first = &model.elements[mm.segments[0]];
+            let last = &model.elements[*mm.segments.last().unwrap_or(&mm.segments[0])];
+            let start_forces = first.bar.end_forces(
+                &first.condensed,
+                &first.local_node_displacements(&element_global(first)),
+                case_index,
+            );
+            let end_forces = last.bar.end_forces(
+                &last.condensed,
+                &last.local_node_displacements(&element_global(last)),
+                case_index,
+            );
+            let fs = Vector3::new(start_forces[0], start_forces[1], start_forces[2]);
+            let ms = Vector3::new(start_forces[3], start_forces[4], start_forces[5]);
+            let mut positions: Vec<f64> = (0..settings.stations_per_member)
+                .map(|k| mm.length * k as f64 / (settings.stations_per_member - 1) as f64)
+                .collect();
+            for load in &mm.loads[case_index] {
+                if let SpanLoad::Point { at, .. } = load {
+                    positions.push(*at);
+                }
+            }
+            positions.sort_by(f64::total_cmp);
+            positions.dedup();
+            let stations = positions
+                .into_iter()
+                .map(|x| {
+                    let (lf, lm) = loads_before(&mm.loads[case_index], mm.length, x);
+                    let f = -(fs + lf);
+                    let m = -(ms + (Vector3::x() * -x).cross(&fs) + lm);
+                    let truss = mm.member.behavior == MemberBehavior::Truss;
+                    StationForces {
+                        x_m: x,
+                        n_n: f.x,
+                        vy_n: if truss { 0.0 } else { f.y },
+                        vz_n: if truss { 0.0 } else { f.z },
+                        t_nm: if truss { 0.0 } else { m.x },
+                        my_nm: if truss { 0.0 } else { m.y },
+                        mz_nm: if truss { 0.0 } else { m.z },
+                    }
+                })
+                .collect();
+            let mut ends = [[0.0; 6]; 2];
+            for k in 0..6 {
+                ends[0][k] = start_forces[k];
+                ends[1][k] = end_forces[6 + k];
+            }
+            members.push(MemberResult {
+                member: mm.member.id.clone(),
+                flexible_length_m: mm.length,
+                sub_elements: mm.segments.len(),
+                end_forces_local: ends,
+                stations,
+            });
+        }
+        // Scale of the equivalent nodal actions (includes self-equilibrated
+        // thermal and imposed-strain actions, whose resultant is zero).
+        let mut equivalent = [0.0; 2];
+        for node_slots in &slots {
+            for (dof, slot) in node_slots.iter().enumerate() {
+                if let Some(g) = global_index(*slot) {
+                    equivalent[dof / 3] += load[g].abs();
+                }
+            }
+        }
+        let equilibrium = equilibrium(
+            input,
+            &model,
+            case,
+            &reactions,
+            equivalent,
+            settings.equilibrium_tolerance,
+        );
+        if !equilibrium.passed {
+            diagnostics.push(diagnostic(Severity::Error, "equilibrium_not_satisfied", format!("Caso '{}': desequilíbrio relativo de força {:.3e} e de momento {:.3e}, acima de {:.1e}.", case.id, equilibrium.relative_force_error, equilibrium.relative_moment_error, settings.equilibrium_tolerance)));
+            return AnalysisStatus::IllConditioned;
+        }
+        cases.push(CaseResult {
+            id: case.id.clone(),
+            displacements,
+            reactions,
+            members,
+            equilibrium,
+            relative_residual,
+        });
+    }
+    result.cases = cases;
+    AnalysisStatus::Solved
+}
+
+fn add(a: &mut [f64; 3], v: Vector3<f64>) {
+    a[0] += v.x;
+    a[1] += v.y;
+    a[2] += v.z;
+}
+
+/// Global equilibrium computed from the input loads (not from equivalent nodal
+/// loads), with moments about the origin.
+fn equilibrium(
+    input: &AnalysisInput,
+    model: &Discrete,
+    case: &LoadCase,
+    reactions: &[NodeReaction],
+    equivalent: [f64; 2],
+    tolerance: f64,
+) -> Equilibrium {
+    let positions: BTreeMap<&str, Vector3<f64>> = input
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), Vector3::from(n.position_m)))
+        .collect();
+    let members: BTreeMap<&str, &MemberModel> = model
+        .members
+        .iter()
+        .map(|m| (m.member.id.as_str(), m))
+        .collect();
+    let mut force = [0.0; 3];
+    let mut moment = [0.0; 3];
+    let mut force_scale = equivalent[0];
+    let mut moment_scale = equivalent[1];
+    for load in &case.loads {
+        match load {
+            Load::Nodal {
+                node,
+                force_n,
+                moment_nm,
+            } => {
+                let f = Vector3::from(*force_n);
+                let m = positions[node.as_str()].cross(&f) + Vector3::from(*moment_nm);
+                add(&mut force, f);
+                add(&mut moment, m);
+                force_scale += f.abs().sum();
+                moment_scale += m.abs().sum();
+            }
+            Load::Distributed {
+                member,
+                frame,
+                start_n_per_m,
+                end_n_per_m,
+            } => {
+                let mm = members[member.as_str()];
+                let to_global = |v: &[f64; 3]| match frame {
+                    LoadFrame::Global => Vector3::from(*v),
+                    LoadFrame::Local => mm.rotation.transpose() * Vector3::from(*v),
+                };
+                let (w0, w1) = (to_global(start_n_per_m), to_global(end_n_per_m));
+                let l = mm.length;
+                let t = mm.rotation.transpose() * Vector3::x();
+                let f = (w0 + w1) * (l / 2.0);
+                let m = mm.start.cross(&f) + t.cross(&((w0 / 6.0 + w1 / 3.0) * l * l));
+                add(&mut force, f);
+                add(&mut moment, m);
+                force_scale += f.abs().sum();
+                moment_scale += m.abs().sum();
+            }
+            Load::Point {
+                member,
+                frame,
+                fraction,
+                force_n,
+                moment_nm,
+            } => {
+                let mm = members[member.as_str()];
+                let to_global = |v: &[f64; 3]| match frame {
+                    LoadFrame::Global => Vector3::from(*v),
+                    LoadFrame::Local => mm.rotation.transpose() * Vector3::from(*v),
+                };
+                let r = mm.start + mm.rotation.transpose() * Vector3::x() * (fraction * mm.length);
+                let f = to_global(force_n);
+                let m = r.cross(&f) + to_global(moment_nm);
+                add(&mut force, f);
+                add(&mut moment, m);
+                force_scale += f.abs().sum();
+                moment_scale += m.abs().sum();
+            }
+            _ => {}
+        }
+    }
+    let mut reaction_force = [0.0; 3];
+    let mut reaction_moment = [0.0; 3];
+    for reaction in reactions {
+        let f = Vector3::from(reaction.force_n);
+        let m = positions[reaction.node.as_str()].cross(&f) + Vector3::from(reaction.moment_nm);
+        add(&mut reaction_force, f);
+        add(&mut reaction_moment, m);
+        force_scale += f.abs().sum();
+        moment_scale += m.abs().sum();
+    }
+    let residual_force = [
+        force[0] + reaction_force[0],
+        force[1] + reaction_force[1],
+        force[2] + reaction_force[2],
+    ];
+    let residual_moment = [
+        moment[0] + reaction_moment[0],
+        moment[1] + reaction_moment[1],
+        moment[2] + reaction_moment[2],
+    ];
+    let extent = input
+        .nodes
+        .iter()
+        .map(|n| Vector3::from(n.position_m).norm())
+        .fold(1.0, f64::max);
+    let relative = |residual: &[f64; 3], scale: f64| {
+        let max = residual.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        if scale > 0.0 { max / scale } else { max }
+    };
+    let relative_force_error = relative(&residual_force, force_scale);
+    let relative_moment_error = relative(&residual_moment, moment_scale + extent * force_scale);
+    Equilibrium {
+        applied_force_n: force,
+        applied_moment_nm: moment,
+        reaction_force_n: reaction_force,
+        reaction_moment_nm: reaction_moment,
+        residual_force_n: residual_force,
+        residual_moment_nm: residual_moment,
+        relative_force_error,
+        relative_moment_error,
+        tolerance,
+        passed: relative_force_error <= tolerance && relative_moment_error <= tolerance,
+    }
+}

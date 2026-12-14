@@ -1,0 +1,473 @@
+//! Immutable, serializable contract between the product and the linear engine.
+//!
+//! Every quantity is SI: metre, newton, pascal, radian, kelvin. Field names carry
+//! the unit. Identifiers are opaque strings chosen by the caller (the product uses
+//! UUIDs) so the engine never depends on the BIM model. Nothing in this module
+//! performs a calculation.
+use serde::{Deserialize, Serialize};
+
+pub const SCHEMA_VERSION: u32 = 1;
+pub const UNITS: &str = "SI";
+pub const MAX_ID_CHARACTERS: usize = 128;
+pub const MAX_JUSTIFICATION_CHARACTERS: usize = 2_000;
+// Enums carrying numbers are externally tagged (`{"spring":{"stiffness_si":1e5}}`,
+// unit variants as strings): the workspace enables serde_json arbitrary
+// precision, which internally tagged enums cannot buffer into f64.
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnalysisInput {
+    pub schema_version: u32,
+    /// Must be exactly "SI".
+    pub units: String,
+    pub label: String,
+    pub nodes: Vec<Node>,
+    pub members: Vec<Member>,
+    pub supports: Vec<Support>,
+    pub load_cases: Vec<LoadCase>,
+    pub settings: SolverSettings,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Node {
+    pub id: String,
+    pub position_m: [f64; 3],
+}
+
+/// Bar behaviour. Only `frame` and `truss` are linear; the other kinds are explicit
+/// domain types whose active solution belongs to the nonlinear procedure (PRU-026)
+/// and are refused here, never silently made bilateral.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum MemberBehavior {
+    Frame,
+    Truss,
+    TensionOnly,
+    CompressionOnly,
+    Cable { pretension_n: f64 },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Formulation {
+    /// Plane sections remain normal to the axis; shear deformation neglected.
+    EulerBernoulli,
+    /// First-order shear deformation with explicit shear areas (A·κ).
+    Timoshenko,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TorsionModel {
+    /// Uniform (Saint-Venant) torsion, free warping: T = G·J·θ'.
+    SaintVenant,
+    /// Restrained warping (Vlasov, bimoment). Not modelled; always refused.
+    RestrainedWarping,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaterialProperties {
+    pub elastic_modulus_pa: f64,
+    pub shear_modulus_pa: f64,
+    /// Required only by thermal loads.
+    pub thermal_expansion_per_k: Option<f64>,
+}
+
+/// Section properties in member local axes (y, z principal and centroidal).
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SectionProperties {
+    pub area_m2: f64,
+    /// ∫ z² dA, bending about local y (moment My, displacement uz).
+    pub iy_m4: f64,
+    /// ∫ y² dA, bending about local z (moment Mz, displacement uy).
+    pub iz_m4: f64,
+    /// Saint-Venant torsion constant.
+    pub torsion_j_m4: f64,
+    /// Effective shear area for shear force Vy (κ·A). Required by Timoshenko.
+    pub shear_area_y_m2: Option<f64>,
+    /// Effective shear area for shear force Vz (κ·A). Required by Timoshenko.
+    pub shear_area_z_m2: Option<f64>,
+    /// Section depth along local y, used by the formulation domain check.
+    pub depth_y_m: Option<f64>,
+    /// Section depth along local z, used by the formulation domain check.
+    pub depth_z_m: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Interpolation {
+    /// Each sub-element takes the properties of the station at or before its midpoint.
+    Stepped,
+    /// Every property varies linearly between stations; each sub-element takes the
+    /// value at its midpoint.
+    Linear,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SectionStation {
+    /// Position along the flexible length, 0 at the start and 1 at the end.
+    pub fraction: f64,
+    pub properties: SectionProperties,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum SectionDefinition {
+    Constant {
+        properties: SectionProperties,
+    },
+    /// Variable section discretized in `subdivisions` equal prismatic sub-elements.
+    /// The subdivision is declared by the caller and reported; it is a
+    /// discretization, not an exact solution of the tapered member.
+    Variable {
+        stations: Vec<SectionStation>,
+        interpolation: Interpolation,
+        subdivisions: u32,
+    },
+}
+
+/// Member end condition in member local axes.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum EndCondition {
+    Continuous,
+    /// The end force/moment in this local direction is zero (static condensation).
+    Released,
+    /// Spring between node and member end: N/m or N·m/rad.
+    Spring {
+        stiffness_si: f64,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Member {
+    pub id: String,
+    pub start_node: String,
+    pub end_node: String,
+    /// Unit vector of local y, orthogonal to the flexible axis (after offsets).
+    pub local_y: [f64; 3],
+    pub behavior: MemberBehavior,
+    pub formulation: Formulation,
+    /// Required to use Euler-Bernoulli below the slenderness limit.
+    pub formulation_justification: Option<String>,
+    pub torsion: TorsionModel,
+    pub material: MaterialProperties,
+    pub section: SectionDefinition,
+    /// `[start, end]`, each in local dof order ux, uy, uz, rx, ry, rz.
+    pub releases: [[EndCondition; 6]; 2],
+    /// Rigid offsets `[start, end]` from the node to the flexible end, global axes.
+    pub offsets_m: [[f64; 3]; 2],
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum SupportCondition {
+    Free,
+    Fixed,
+    Spring {
+        stiffness_si: f64,
+    },
+    /// Contact support. Refused by the linear engine (requires PRU-026).
+    Unilateral {
+        prevents_positive: bool,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Support {
+    pub node: String,
+    /// Rows are the support local x, y, z axes in global coordinates. `None` means
+    /// the global axes. The same frame applies to translations and rotations.
+    pub axes: Option<[[f64; 3]; 3]>,
+    /// ux, uy, uz, rx, ry, rz in the support axes.
+    pub conditions: [SupportCondition; 6],
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadFrame {
+    Local,
+    Global,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Load {
+    /// Force and couple at a node, global axes.
+    Nodal {
+        node: String,
+        force_n: [f64; 3],
+        moment_nm: [f64; 3],
+    },
+    /// Linearly varying load per unit flexible length (N/m) over the whole
+    /// flexible length. Uniform when start equals end. Not a projected load.
+    Distributed {
+        member: String,
+        frame: LoadFrame,
+        start_n_per_m: [f64; 3],
+        end_n_per_m: [f64; 3],
+    },
+    /// Concentrated force and couple at `fraction` of the flexible length.
+    Point {
+        member: String,
+        frame: LoadFrame,
+        fraction: f64,
+        force_n: [f64; 3],
+        moment_nm: [f64; 3],
+    },
+    /// Temperature change: uniform ΔT and linear gradients across the section.
+    Thermal {
+        member: String,
+        uniform_k: f64,
+        gradient_y_k_per_m: f64,
+        gradient_z_k_per_m: f64,
+    },
+    /// Imposed strain: axial strain and curvatures with the sign convention of
+    /// My and Mz (κy = My/EIy, κz = Mz/EIz).
+    ImposedStrain {
+        member: String,
+        axial_strain: f64,
+        curvature_y_per_m: f64,
+        curvature_z_per_m: f64,
+    },
+    /// Prescribed displacement (settlement) of a fixed support degree, in the
+    /// support axes: metres for translations, radians for rotations.
+    SupportDisplacement {
+        node: String,
+        dof: usize,
+        value: f64,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoadCase {
+    pub id: String,
+    pub loads: Vec<Load>,
+}
+
+/// Tolerances and limits fixed before the solution. They are copied into the result.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SolverSettings {
+    /// Maximum number of free equations.
+    pub max_dofs: usize,
+    /// Upper bound for the estimated working memory of the factorization.
+    pub max_memory_bytes: u64,
+    /// A pivot d_j ≤ pivot_tolerance · K_jj is a zero pivot (mechanism).
+    pub pivot_tolerance: f64,
+    /// Estimated 1-norm condition number above which the result is not accepted.
+    pub max_condition_estimate: f64,
+    /// Maximum ‖K u − F‖∞ / (‖K‖∞ ‖u‖∞ + ‖F‖∞).
+    pub residual_tolerance: f64,
+    /// Maximum relative unbalance of global force and moment equilibrium.
+    pub equilibrium_tolerance: f64,
+    /// Number of equally spaced result stations per member (≥ 2).
+    pub stations_per_member: u32,
+    /// Minimum flexible length / depth for Euler-Bernoulli without justification.
+    pub euler_bernoulli_min_slenderness: f64,
+}
+
+impl Default for SolverSettings {
+    fn default() -> Self {
+        Self {
+            max_dofs: 200_000,
+            max_memory_bytes: 1 << 30,
+            pivot_tolerance: 1.0e-13,
+            max_condition_estimate: 1.0e11,
+            residual_tolerance: 1.0e-10,
+            equilibrium_tolerance: 1.0e-8,
+            stations_per_member: 11,
+            euler_bernoulli_min_slenderness: 10.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnalysisStatus {
+    Solved,
+    SingularMechanism,
+    IllConditioned,
+    Refused,
+    Cancelled,
+    LimitExceeded,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Error,
+    Warning,
+    Information,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModeComponent {
+    pub node: String,
+    pub dof: String,
+    pub value: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Diagnostic {
+    pub severity: Severity,
+    pub code: String,
+    pub message: String,
+    pub node: Option<String>,
+    pub member: Option<String>,
+    pub dof: Option<String>,
+    /// Normalized null-space vector components (largest first) for mechanisms.
+    pub mode: Vec<ModeComponent>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineIdentity {
+    pub name: String,
+    pub version: String,
+    pub method: String,
+    pub ordering: String,
+    pub elements: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DofSummary {
+    pub nodes: usize,
+    pub internal_nodes: usize,
+    pub elements: usize,
+    pub free: usize,
+    pub prescribed: usize,
+    pub inactive_eliminated: usize,
+    pub profile_entries: usize,
+    pub estimated_memory_bytes: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignConvention {
+    pub axes: String,
+    pub displacements: String,
+    pub reactions: String,
+    pub member_local_axes: String,
+    pub internal_forces: String,
+    pub stresses: String,
+}
+
+impl SignConvention {
+    pub fn current() -> Self {
+        Self {
+            axes: "Global X, Y, Z dextrogiros; rotações e momentos como vetores pela regra da mão direita.".into(),
+            displacements: "Translações em m e rotações em rad nos eixos globais.".into(),
+            reactions: "Força e momento que o apoio exerce sobre a estrutura, eixos globais, N e N·m.".into(),
+            member_local_axes: "x do início ao fim do trecho flexível; y dado por local_y; z = x × y.".into(),
+            internal_forces: "Esforço na seção x = ação da parte posterior (x, L] sobre a anterior [0, x], eixos locais: N > 0 tração; Vy, Vz forças nos sentidos +y, +z; T, My, Mz momentos pela regra da mão direita.".into(),
+            stresses: "σ(y, z) = N/A − Mz·y/Iz + My·z/Iy; Mz > 0 comprime a fibra +y, My > 0 traciona a fibra +z.".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeDisplacement {
+    pub node: String,
+    /// `None` when the translations are inactive (isolated node).
+    pub translation_m: Option<[f64; 3]>,
+    /// `None` when the rotations are inactive (eliminated, e.g. truss-only node).
+    pub rotation_rad: Option<[f64; 3]>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeReaction {
+    pub node: String,
+    pub force_n: [f64; 3],
+    pub moment_nm: [f64; 3],
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StationForces {
+    pub x_m: f64,
+    pub n_n: f64,
+    pub vy_n: f64,
+    pub vz_n: f64,
+    pub t_nm: f64,
+    pub my_nm: f64,
+    pub mz_nm: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberResult {
+    pub member: String,
+    pub flexible_length_m: f64,
+    pub sub_elements: usize,
+    /// Forces the nodes exert on the flexible ends, member local axes, `[start, end]`.
+    pub end_forces_local: [[f64; 6]; 2],
+    pub stations: Vec<StationForces>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Equilibrium {
+    /// Moments are taken about the global origin.
+    pub applied_force_n: [f64; 3],
+    pub applied_moment_nm: [f64; 3],
+    pub reaction_force_n: [f64; 3],
+    pub reaction_moment_nm: [f64; 3],
+    pub residual_force_n: [f64; 3],
+    pub residual_moment_nm: [f64; 3],
+    pub relative_force_error: f64,
+    pub relative_moment_error: f64,
+    pub tolerance: f64,
+    pub passed: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaseResult {
+    pub id: String,
+    pub displacements: Vec<NodeDisplacement>,
+    pub reactions: Vec<NodeReaction>,
+    pub members: Vec<MemberResult>,
+    pub equilibrium: Equilibrium,
+    pub relative_residual: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnalysisResult {
+    pub schema_version: u32,
+    pub units: String,
+    pub engine: EngineIdentity,
+    pub status: AnalysisStatus,
+    /// SHA-256 of the canonical serialization of the exact input.
+    pub input_sha256: String,
+    pub settings: SolverSettings,
+    pub sign_convention: SignConvention,
+    pub dofs: DofSummary,
+    pub condition_estimate: Option<f64>,
+    /// Largest K_jj / d_j over the factorization (digits lost ≈ log10).
+    pub max_pivot_ratio: Option<f64>,
+    pub diagnostics: Vec<Diagnostic>,
+    /// Empty unless `status` is `solved`.
+    pub cases: Vec<CaseResult>,
+    /// Always false: a linear analysis never approves an engineering design.
+    pub engineering_release: bool,
+}
+
+impl AnalysisResult {
+    pub fn solved(&self) -> bool {
+        self.status == AnalysisStatus::Solved
+    }
+}

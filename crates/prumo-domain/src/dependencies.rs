@@ -104,6 +104,24 @@ pub enum InspectionPayload {
         connections: usize,
         total_length_m: f64,
     },
+    /// Summary of a linear static analysis run in the isolated worker (PRU-021).
+    /// The complete result is identified by `result_sha256`; no state approves a design.
+    LinearAnalysis {
+        result_sha256: String,
+        input_sha256: String,
+        status: String,
+        engine: String,
+        engine_version: String,
+        method: String,
+        load_cases: usize,
+        nodes: usize,
+        members: usize,
+        free_dofs: usize,
+        diagnostics: usize,
+        /// Largest relative force/moment unbalance over the cases; absent unless solved.
+        max_equilibrium_error: Option<f64>,
+        condition_estimate: Option<f64>,
+    },
     /// Metadata for future producers; no public command accepts or approves this evidence.
     ExternalEvidence {
         artifact_sha256: String,
@@ -148,6 +166,48 @@ impl InspectionPayload {
                     return Err(invalid("Contagem de inspeção inválida."));
                 }
                 Some(*total_length_m)
+            }
+            Self::LinearAnalysis {
+                result_sha256,
+                input_sha256,
+                status,
+                engine,
+                engine_version,
+                method,
+                load_cases,
+                nodes,
+                members,
+                free_dofs,
+                diagnostics,
+                max_equilibrium_error,
+                condition_estimate,
+            } => {
+                validate_hash(result_sha256)?;
+                validate_hash(input_sha256)?;
+                validate_name(engine)?;
+                validate_name(engine_version)?;
+                if ![
+                    "solved",
+                    "singular_mechanism",
+                    "ill_conditioned",
+                    "refused",
+                    "cancelled",
+                    "limit_exceeded",
+                ]
+                .contains(&status.as_str())
+                    || method.is_empty()
+                    || method.chars().count() > 1_000
+                    || [load_cases, nodes, members, free_dofs, diagnostics]
+                        .into_iter()
+                        .any(|count| *count > 10_000_000)
+                    || max_equilibrium_error
+                        .is_some_and(|e| !e.is_finite() || !(0.0..=1.0).contains(&e))
+                    || condition_estimate.is_some_and(|c| !c.is_finite() || c < 0.0)
+                    || (status != "solved" && max_equilibrium_error.is_some())
+                {
+                    return Err(invalid("Resumo de análise linear inválido."));
+                }
+                None
             }
             Self::ExternalEvidence {
                 artifact_sha256,
@@ -668,4 +728,47 @@ pub fn inspect_model(project: &mut Project) -> Result<(), DomainError> {
     graph.validate(created_revision, &index)?;
     project.dependencies = graph;
     Ok(())
+}
+
+/// Records a linear analysis summary computed from the current project, with
+/// its immutable snapshot and the exact sources it used. Any later change of a
+/// listed source marks the record stale. It is not a model edit.
+pub fn record_linear_analysis(
+    project: &mut Project,
+    name: String,
+    payload: InspectionPayload,
+    sources: &BTreeSet<SourceKey>,
+) -> Result<Uuid, DomainError> {
+    if !matches!(payload, InspectionPayload::LinearAnalysis { .. }) || sources.is_empty() {
+        return Err(invalid(
+            "Registro de análise linear sem resumo ou sem fontes.",
+        ));
+    }
+    let snapshot = model_snapshot(project)?;
+    let index = source_index_unchecked(project)?;
+    let created_revision = project
+        .revision
+        .checked_add(1)
+        .ok_or_else(|| invalid("Limite de revisão atingido."))?;
+    let mut graph = project.dependencies.clone();
+    graph
+        .snapshots
+        .entry(snapshot.sha256.clone())
+        .or_insert_with(|| snapshot.clone());
+    let dependencies = sources
+        .iter()
+        .map(|source| Dependency::source(*source, &index))
+        .collect::<Result<Vec<_>, _>>()?;
+    let id = graph.record(
+        name,
+        "prumo-solver-worker/1".into(),
+        project.revision,
+        created_revision,
+        snapshot.sha256,
+        dependencies,
+        payload,
+    )?;
+    graph.validate(created_revision, &index)?;
+    project.dependencies = graph;
+    Ok(id)
 }
