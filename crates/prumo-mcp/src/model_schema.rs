@@ -104,6 +104,11 @@ pub(super) fn edit_schema() -> Value {
             &["command"],
         ),
         edit(
+            "edit_ifc",
+            json!({"command":super::ifc_schema::ifc_edit()}),
+            &["command"],
+        ),
+        edit(
             "edit_mechanics",
             json!({"command":super::mechanics_schema::mechanics_edit()}),
             &["command"],

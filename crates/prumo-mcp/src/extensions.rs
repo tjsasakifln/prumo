@@ -75,7 +75,41 @@ struct AssemblyArgs {
     assembly: prumo_domain::assemblies::AssemblySpec,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct IfcInspectArgs {
+    #[serde(default)]
+    source_id: Option<Uuid>,
+    #[serde(default)]
+    guid: Option<prumo_domain::identity::IfcGuid>,
+    #[serde(default)]
+    offset: usize,
+    #[serde(default = "default_ifc_limit")]
+    limit: usize,
+}
+fn default_ifc_limit() -> usize {
+    100
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IfcDiffArgs {
+    #[serde(default)]
+    source_id: Option<Uuid>,
+    content: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct IfcPreviewArgs {
+    source_id: Uuid,
+    items: Vec<prumo_domain::ifc_import::PromotionItem>,
+    #[serde(default)]
+    connection: Option<prumo_domain::ifc_import::ConnectionRule>,
+}
+
 pub(super) enum Operation {
+    IfcInspect(Box<IfcInspectArgs>),
+    IfcDiff(Option<Uuid>, String),
+    IfcPreview(Box<IfcPreviewArgs>),
     ViewRead,
     ViewExport,
     View(ViewCommand),
@@ -102,6 +136,15 @@ impl Operation {
         Some(match name {
             "prumo.view.export" => decode::<Empty>(args).map(|_| Self::ViewExport),
             "prumo.mechanics.inspect" => decode::<Empty>(args).map(|_| Self::Mechanics),
+            "prumo.ifc.inspect" => {
+                decode::<IfcInspectArgs>(args).map(|a| Self::IfcInspect(Box::new(a)))
+            }
+            "prumo.ifc.diff" => {
+                decode::<IfcDiffArgs>(args).map(|a| Self::IfcDiff(a.source_id, a.content))
+            }
+            "prumo.ifc.promote_preview" => {
+                decode::<IfcPreviewArgs>(args).map(|a| Self::IfcPreview(Box::new(a)))
+            }
             "prumo.surfaces.preview" => {
                 decode::<SurfaceArgs>(args).map(|a| Self::SurfacePreview(Box::new(a.surface)))
             }
@@ -166,6 +209,14 @@ impl Operation {
             Self::ViewExport => serde_json::to_value(service.export_web_view()?)?,
             Self::SurfacePreview(spec) => service.surface_preview(&spec)?,
             Self::Mechanics => service.mechanics_report()?,
+            Self::IfcInspect(a) => {
+                service.ifc_inspect(a.source_id, a.guid.as_ref(), a.offset, a.limit)?
+            }
+            Self::IfcDiff(source_id, content) => service.ifc_diff(source_id, &content)?,
+            Self::IfcPreview(a) => {
+                let a = *a;
+                service.ifc_promotion_preview(a.source_id, a.items, a.connection)?
+            }
             Self::Assembly(id) => service.assembly_inspection(id)?,
             Self::AssemblyPreview(spec) => service.assembly_preview(&spec)?,
             Self::Framing(id) => serde_json::to_value(service.framing_inspection(id)?)?,
@@ -205,6 +256,28 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
         "vertices_m":{"type":"array","minItems":3,"maxItems":512,"items":point},"expected_normal":point
     }});
     let mut result = vec![
+        definition(
+            "prumo.ifc.inspect",
+            "Consulta os conjuntos de referência IFC importados: schema, unidade, georreferência, pavimentos, perdas conhecidas, dados ausentes, elementos por GUID (paginados) e estado das promoções. Referência arquitetônica nunca é modelo analítico validado.",
+            json!({"source_id":{"oneOf":[{"type":"null"},id]},"guid":{"oneOf":[{"type":"null"},super::ifc_schema::guid()]},
+                "offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500}}),
+            &[],
+            true,
+        ),
+        definition(
+            "prumo.ifc.diff",
+            "Lê o texto de um arquivo IFC (nunca um caminho) com os mesmos limites da importação e compara por GUID com o conjunto indicado: novos, alterados, removidos, conflitos com objetos promovidos, perdas e dados ausentes. Não altera o projeto.",
+            json!({"source_id":{"oneOf":[{"type":"null"},id]},"content":super::ifc_schema::content()}),
+            &["content"],
+            true,
+        ),
+        definition(
+            "prumo.ifc.promote_preview",
+            "Prévia da promoção controlada de elementos IFC para peças, superfícies ou níveis, com material e seção explícitos e regra de ligação opcional e justificada. Não grava; para aplicar use prumo.model.edit com edit_ifc/promote.",
+            json!({"source_id":id,"items":super::ifc_schema::items(),"connection":super::ifc_schema::connection()}),
+            &["source_id", "items"],
+            true,
+        ),
         definition(
             "prumo.mechanics.inspect",
             "Mostra, por nó, os graus de liberdade restringidos, elásticos, unilaterais ou acoplados, as liberações de extremidade e a biblioteca de hipóteses. Diagnostica mecanismos locais, como rótulas duplicadas, sem acrescentar rigidez. Não calcula esforços.",

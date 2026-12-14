@@ -244,6 +244,10 @@ pub fn source_index_unchecked(
     metadata_extensions.remove(crate::catalogue::CATALOGUE_KEY);
     metadata_extensions.remove(crate::layout::LAYOUT_KEY);
     metadata_extensions.remove(crate::mechanics::MECHANICS_KEY);
+    metadata_extensions.remove(crate::ifc_import::IFC_KEY);
+    for (id, value) in crate::ifc_import::active_values(project)? {
+        add(&mut index, SourceKind::IfcReference, id, &value)?;
+    }
     for (id, value) in crate::mechanics::active_values(project)? {
         add(&mut index, SourceKind::MechanicalHypothesis, id, &value)?;
     }
@@ -342,6 +346,12 @@ pub fn source_index_unchecked(
         .collect();
     if !mechanics_ids.is_empty() {
         membership.insert("mechanics", mechanics_ids);
+    }
+    let ifc_ids: Vec<_> = crate::ifc_import::active_values(project)?
+        .into_keys()
+        .collect();
+    if !ifc_ids.is_empty() {
+        membership.insert("ifc_references", ifc_ids);
     }
     let region_ids: Vec<_> = crate::surfaces::analytical_region_ids(project)?
         .into_iter()

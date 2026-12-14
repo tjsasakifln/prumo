@@ -61,6 +61,7 @@ impl Desktop {
         self.view.framing = Default::default();
         self.view.surfaces = Default::default();
         self.view.assemblies = Default::default();
+        self.view.ifc = Default::default();
         self.view.transactions = Default::default();
         self.view.geometry = Default::default();
         self.view.catalogue = Default::default();
@@ -138,6 +139,31 @@ impl Desktop {
         }
         if changed {
             ui.ctx().request_repaint();
+        }
+    }
+
+    /// PRU-018: reads the IFC file chosen on this computer, bounded by the
+    /// import limit, and hands only its text to the panel. Nothing is written.
+    fn load_ifc_file(&mut self, path: &str) {
+        let Some(project) = &self.project else {
+            self.view
+                .report("Abra o projeto antes de ler um arquivo IFC.", true);
+            return;
+        };
+        match read_ifc_file(std::path::Path::new(path.trim())) {
+            Ok((name, content)) => {
+                self.view.ifc.load(project, name, content);
+                if self.view.ifc.diff.is_some() {
+                    self.view.report(
+                        "Arquivo IFC lido. Confira perdas e diferenças antes de importar.",
+                        false,
+                    );
+                } else {
+                    let message = self.view.ifc.message.clone();
+                    self.view.report(message, true);
+                }
+            }
+            Err(error) => self.view.report(error, true),
         }
     }
 
@@ -320,6 +346,7 @@ impl Desktop {
                     }
                 }
             }
+            UiAction::LoadIfcFile(path) => self.load_ifc_file(&path),
             UiAction::Open(path) => self.select(PathBuf::from(path), true),
             UiAction::Refresh => {
                 if let Some(service) = &self.service {
@@ -771,4 +798,34 @@ impl eframe::App for Desktop {
     fn ui(&mut self, ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
         eframe::egui::CentralPanel::default().show(ui, |ui| self.render(ui));
     }
+}
+
+/// Reads at most `MAX_SOURCE_BYTES` + 1 bytes so an oversized file is refused
+/// without loading it whole. IFC (ISO 10303-21) text is 7-bit; other bytes
+/// are refused instead of being guessed.
+pub fn read_ifc_file(path: &std::path::Path) -> Result<(String, String), String> {
+    use std::io::Read;
+    let limit = prumo_domain::ifc_import::MAX_SOURCE_BYTES;
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("Não foi possível abrir o arquivo IFC: {error}"))?;
+    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return Err("O caminho escolhido não é um arquivo.".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Não foi possível ler o arquivo IFC: {error}"))?;
+    if bytes.len() > limit {
+        return Err(format!(
+            "Arquivo IFC recusado: maior que {} bytes, o limite de importação.",
+            limit
+        ));
+    }
+    let content = String::from_utf8(bytes)
+        .map_err(|_| "Arquivo IFC recusado: conteúdo não é texto STEP válido.".to_string())?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Arquivo IFC".into());
+    Ok((name, content))
 }

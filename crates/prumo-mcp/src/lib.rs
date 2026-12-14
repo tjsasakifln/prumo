@@ -36,6 +36,7 @@ use tokio::sync::Semaphore;
 mod authoring_schema;
 mod catalogue_schema;
 mod extensions;
+mod ifc_schema;
 mod input;
 mod legacy;
 mod mechanics_schema;

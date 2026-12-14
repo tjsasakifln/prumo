@@ -35,6 +35,7 @@ O catálogo é filtrado pelos escopos e disciplinas concedidos no lançamento e 
 | `prumo.framing.inspect` | Material, seções versionadas, linha física/analítica, comprimento, comportamento e fontes da peça paramétrica |
 | `prumo.surfaces.preview`, `prumo.surfaces.inspect` | Contornos, aberturas, regiões, bordas, apoios candidatos e quantidades por componente |
 | `prumo.assemblies.preview`, `prumo.assemblies.inspect` | Partes, regiões, apoios e continuidade declarada de paredes, núcleos, escadas e rampas |
+| `prumo.ifc.inspect`, `prumo.ifc.diff`, `prumo.ifc.promote_preview` | Conjuntos IFC de referência, diferenças por GUID e prévia de promoção; o arquivo entra como texto (até 56 KiB por MCP), nunca como caminho; importação e promoção pela variante `edit_ifc` de `prumo.model.edit` |
 
 ### Vistas e autoria das PRU-011 a PRU-015
 

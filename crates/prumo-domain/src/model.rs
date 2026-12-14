@@ -181,6 +181,9 @@ pub enum ModelEdit {
     EditMechanics {
         command: crate::mechanics::MechanicsEdit,
     },
+    EditIfc {
+        command: crate::ifc_import::IfcEdit,
+    },
     PutCatalogEntry {
         entry: crate::catalogue::CatalogEntry,
     },
