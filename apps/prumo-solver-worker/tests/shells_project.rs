@@ -411,7 +411,11 @@ fn mesh_study_shows_that_in_plane_point_connections_do_not_converge() {
         vec![ConvergenceStatus::NotConverged]
     );
     assert_eq!(study.status, "not_converged");
-    assert!(study.record_id.is_some());
+    // B5: o registro carrega o estado do estudo, não `solved`.
+    assert_eq!(
+        recorded_status(&host, study.record_id.unwrap()),
+        "mesh_study_not_converged"
+    );
     let (last, current) = host.last_mesh_study().unwrap().unwrap();
     assert_eq!(last, study);
     assert!(current);
@@ -443,4 +447,104 @@ fn mesh_study_reports_point_column_connections_as_not_converged_under_vertical_l
             .iter()
             .all(|s| *s != ConvergenceStatus::Converged)
     );
+}
+
+fn recorded_status(host: &ProjectService, record: Uuid) -> String {
+    let stored = host.read().unwrap();
+    let trace = stored
+        .dependencies
+        .results
+        .iter()
+        .find(|t| t.id == record)
+        .unwrap();
+    let prumo_domain::dependencies::InspectionPayload::LinearAnalysis { status, .. } =
+        &trace.payload
+    else {
+        panic!()
+    };
+    status.clone()
+}
+
+#[test]
+fn review_refusals_for_mesh_options_formulation_and_cancellation() {
+    let directory = tempfile::tempdir().unwrap();
+    let host = service(&directory);
+    build(&host);
+    let revision = host.read().unwrap().revision;
+    let started = std::time::Instant::now();
+    // A2: tamanho abaixo do mínimo e parâmetros degenerados recusados sem malhar.
+    for surfaces in [
+        SurfaceMeshOptions {
+            target_size_m: Some(1.0e-6),
+            ..SurfaceMeshOptions::default()
+        },
+        SurfaceMeshOptions {
+            local_refinement_factor: 1.0e-6,
+            ..SurfaceMeshOptions::default()
+        },
+        SurfaceMeshOptions {
+            grading: 1.0e-9,
+            ..SurfaceMeshOptions::default()
+        },
+        // M4: integração completa só para estudo de travamento do motor.
+        SurfaceMeshOptions {
+            formulation: prumo_solver::ShellFormulation::FullIntegrationLockingStudy,
+            ..SurfaceMeshOptions::default()
+        },
+    ] {
+        let report = host
+            .run_linear_analysis(
+                revision,
+                LinearAnalysisOptions {
+                    surfaces: surfaces.clone(),
+                    ..LinearAnalysisOptions::default()
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(report.status, "refused_by_translation", "{surfaces:?}");
+        assert!(report.record_id.is_none());
+        assert!(report.result.is_none());
+        assert!(
+            report
+                .translation_issues
+                .iter()
+                .any(|i| i.code == "invalid_mesh_options"
+                    || i.code == "locking_study_formulation_refused"),
+            "{:?}",
+            report.translation_issues
+        );
+    }
+    // A2: acima dos mínimos, mas com contagem estimada acima do limite.
+    let report = host
+        .run_linear_analysis(
+            revision,
+            LinearAnalysisOptions {
+                surfaces: SurfaceMeshOptions {
+                    target_size_m: Some(0.01),
+                    ..SurfaceMeshOptions::default()
+                },
+                ..LinearAnalysisOptions::default()
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert_eq!(report.status, "refused_by_translation");
+    assert!(
+        report
+            .translation_issues
+            .iter()
+            .any(|i| i.code == "surface_mesh_invalid")
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    // A2: cancelamento antes e durante o estudo: nada registrado.
+    assert!(
+        host.run_linear_analysis(revision, options(0), &AtomicBool::new(true))
+            .is_err()
+    );
+    assert!(
+        host.run_mesh_study(revision, options(0), &AtomicBool::new(true))
+            .is_err()
+    );
+    assert_eq!(host.read().unwrap().revision, revision);
 }

@@ -339,7 +339,7 @@ pub struct SolverSettings {
     pub nonlinear: Option<crate::nonlinear_contract::NonlinearSettings>,
 }
 
-pub const DEFAULT_SHELL_DRILLING_FACTOR: f64 = 1.0e-3;
+pub const DEFAULT_SHELL_DRILLING_FACTOR: f64 = 1.0;
 const fn default_drilling() -> f64 {
     DEFAULT_SHELL_DRILLING_FACTOR
 }
@@ -587,8 +587,12 @@ pub struct ShellNodeResult {
 pub enum SingularityKind {
     /// Boundary vertex with interior angle above 180°.
     ReentrantCorner,
-    /// Isolated restrained node (no restrained neighbour in the region).
+    /// Isolated node restrained across the surface (no neighbour of the region
+    /// restrained across the surface; in-plane restraints do not count).
     PointSupport,
+    /// End of a line of transverse restraints (wall or beam end under a slab):
+    /// a restrained node with exactly one restrained neighbour.
+    LineSupportEnd,
     /// Node of the region where a bar is attached at a single point.
     PointConnection,
     /// Concentrated nodal force or couple on the region.
