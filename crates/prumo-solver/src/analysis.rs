@@ -2,6 +2,8 @@
 //! reactions, equilibrium and member force recovery.
 use crate::contract::*;
 use crate::element::{AssembledBar, BarSegment, Element, End, Kind, Props, SpanLoad, loads_before};
+use crate::shell::ShellElement;
+use crate::shell_analysis;
 use crate::sparse::{self, FactorOutcome, SymmetricTriplets};
 use nalgebra::{DMatrix, DVector, Matrix3, Vector3};
 use sha2::{Digest, Sha256};
@@ -27,6 +29,8 @@ pub fn engine_identity() -> EngineIdentity {
             "bar.frame.euler_bernoulli.v1".into(),
             "bar.frame.timoshenko.v1".into(),
             "bar.truss.v1".into(),
+            "shell.flat.mitc4.v1".into(),
+            "shell.flat.full_integration_locking_study.v1".into(),
         ],
     }
 }
@@ -83,6 +87,7 @@ fn empty_result(input: &AnalysisInput) -> AnalysisResult {
         max_pivot_ratio: None,
         diagnostics: Vec::new(),
         cases: Vec::new(),
+        shell_mesh: None,
         engineering_release: false,
     }
 }
@@ -119,6 +124,7 @@ fn run(
     capture: &mut Option<FreeSystem>,
 ) -> AnalysisResult {
     let mut result = empty_result(input);
+    result.shell_mesh = shell_mesh_report(input);
     let mut diagnostics = validate(input);
     if diagnostics.iter().any(|d| d.severity == Severity::Error) {
         diagnostics.sort_by_key(|d| d.severity);
@@ -135,6 +141,17 @@ fn run(
     result.diagnostics = diagnostics;
     result.engineering_release = false;
     result
+}
+
+/// Mesh quality of the shells (also for refused inputs).
+pub fn shell_mesh_report(input: &AnalysisInput) -> Option<ShellMeshReport> {
+    let nodes: BTreeMap<&str, [f64; 3]> = input
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.position_m))
+        .collect();
+    let members: BTreeSet<&str> = input.members.iter().map(|m| m.id.as_str()).collect();
+    shell_analysis::validate_shells(input, &nodes, &members, &mut Vec::new())
 }
 
 fn check_id(id: &str, kind: &str, out: &mut Vec<Diagnostic>) {
@@ -462,6 +479,9 @@ pub fn validate(input: &AnalysisInput) -> Vec<Diagnostic> {
             }
         }
     }
+    let member_ids: BTreeSet<&str> = members.keys().copied().collect();
+    shell_analysis::validate_shells(input, &nodes, &member_ids, &mut out);
+    let shell_ids: BTreeSet<&str> = input.shells.iter().map(|s| s.id.as_str()).collect();
     if input.load_cases.is_empty() {
         out.push(diagnostic(
             Severity::Error,
@@ -488,6 +508,7 @@ pub fn validate(input: &AnalysisInput) -> Vec<Diagnostic> {
                 &nodes,
                 &members,
                 &supported,
+                &shell_ids,
                 &mut prescribed,
                 &mut out,
             );
@@ -504,6 +525,7 @@ fn validate_load(
     nodes: &BTreeMap<&str, [f64; 3]>,
     members: &BTreeMap<&str, &Member>,
     supports: &BTreeMap<&str, &Support>,
+    shells: &BTreeSet<&str>,
     prescribed: &mut BTreeSet<(String, usize)>,
     out: &mut Vec<Diagnostic>,
 ) {
@@ -639,6 +661,9 @@ fn validate_load(
                     format!("Caso '{case}': curvatura imposta em barra de treliça '{member}'."),
                 ));
             }
+        }
+        Load::ShellTraction { shell, traction_pa } => {
+            shell_analysis::validate_traction(case, shell, traction_pa, shells, out);
         }
         Load::SupportDisplacement { node, dof, value } => {
             let fixed = supports
@@ -824,7 +849,17 @@ struct Discrete<'a> {
     labels: Vec<String>,
     user_nodes: usize,
     elements: Vec<AssembledBar>,
+    shells: Vec<ShellElement>,
     members: Vec<MemberModel<'a>>,
+}
+
+impl Discrete<'_> {
+    fn all_elements(&self) -> impl Iterator<Item = &dyn Element> {
+        self.elements
+            .iter()
+            .map(|e| e as &dyn Element)
+            .chain(self.shells.iter().map(|e| e as &dyn Element))
+    }
 }
 
 fn discretize<'a>(
@@ -964,11 +999,26 @@ fn discretize<'a>(
             loads: member_loads,
         });
     }
+    let node_positions: BTreeMap<&str, [f64; 3]> = input
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.position_m))
+        .collect();
+    let shells = shell_analysis::build(input, &index, &node_positions);
+    if shells.len() != input.shells.len() {
+        failed = true;
+        diagnostics.push(diagnostic(
+            Severity::Error,
+            "shell_degenerate",
+            "Elemento de casca sem geometria válida.".into(),
+        ));
+    }
     (!failed).then_some(Discrete {
         positions,
         labels,
         user_nodes,
         elements,
+        shells,
         members,
     })
 }
@@ -1013,7 +1063,7 @@ fn solve(
     }
     // Active groups from element coupling and support springs.
     let mut active = vec![[false; 2]; node_count];
-    for element in &model.elements {
+    for element in model.all_elements() {
         for (node, coupling) in element.nodes().iter().zip(element.coupling()) {
             active[*node][0] |= coupling[0];
             active[*node][1] |= coupling[1];
@@ -1059,7 +1109,7 @@ fn solve(
     result.dofs = DofSummary {
         nodes: model.user_nodes,
         internal_nodes: node_count - model.user_nodes,
-        elements: model.elements.len(),
+        elements: model.elements.len() + model.shells.len(),
         free,
         prescribed,
         inactive_eliminated: inactive,
@@ -1139,7 +1189,7 @@ fn solve(
             })
             .collect()
     };
-    for (count, element) in model.elements.iter().enumerate() {
+    for (count, element) in model.all_elements().enumerate() {
         if count % 256 == 0 && cancel.load(Ordering::Acquire) {
             return AnalysisStatus::Cancelled;
         }
@@ -1315,7 +1365,7 @@ fn solve(
                 _ => {}
             }
         }
-        for element in &model.elements {
+        for element in model.all_elements() {
             let b = frame_block(element.nodes());
             let f = &b * element.fixed_end_forces(case_index);
             for (r, g) in element_map(element.nodes()).iter().enumerate() {
@@ -1511,11 +1561,47 @@ fn solve(
             case,
             &reactions,
             equivalent,
+            shell_analysis::traction_resultant(&model.shells, case_index),
             settings.equilibrium_tolerance,
         );
         if !equilibrium.passed {
             diagnostics.push(diagnostic(Severity::Error, "equilibrium_not_satisfied", format!("Caso '{}': desequilíbrio relativo de força {:.3e} e de momento {:.3e}, acima de {:.1e}.", case.id, equilibrium.relative_force_error, equilibrium.relative_moment_error, settings.equilibrium_tolerance)));
             return AnalysisStatus::IllConditioned;
+        }
+        let external_work_j = 0.5 * u.iter().zip(&rhs).map(|(a, b)| a * b).sum::<f64>();
+        let (shells, shell_nodes, shell_regions) = if model.shells.is_empty() {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            let all: Vec<[f64; 6]> = (0..node_count).map(node_displacement).collect();
+            let restrained: Vec<bool> = (0..node_count)
+                .map(|i| {
+                    (0..3).any(|d| {
+                        matches!(
+                            conditions[i][d],
+                            SupportCondition::Fixed | SupportCondition::Spring { .. }
+                        )
+                    })
+                })
+                .collect();
+            let mut bar_neighbours = vec![Vec::new(); node_count];
+            for bar in &model.elements {
+                let [a, b] = bar.bar.nodes;
+                bar_neighbours[a].push(b);
+                bar_neighbours[b].push(a);
+            }
+            let context = shell_analysis::Context {
+                input,
+                labels: &model.labels,
+                positions: &model.positions,
+                restrained: &restrained,
+                bar_neighbours: &bar_neighbours,
+            };
+            shell_analysis::recover(&context, &model.shells, &all, case_index)
+        };
+        for region in &shell_regions {
+            if region.locking_suspected {
+                diagnostics.push(diagnostic(Severity::Warning, "shear_locking_suspected", format!("Caso '{}', região '{}': energia de cisalhamento transversal {:.3e} J é {:.0} % da energia de flexão e cisalhamento numa região delgada; há indício de travamento. Resultados da região não são aceitáveis.", case.id, region.region, region.shear_energy_j, 100.0 * region.shear_energy_j / (region.bending_energy_j + region.shear_energy_j))));
+            }
         }
         cases.push(CaseResult {
             id: case.id.clone(),
@@ -1524,6 +1610,10 @@ fn solve(
             members,
             equilibrium,
             relative_residual,
+            external_work_j,
+            shells,
+            shell_nodes,
+            shell_regions,
         });
     }
     result.cases = cases;
@@ -1544,6 +1634,7 @@ fn equilibrium(
     case: &LoadCase,
     reactions: &[NodeReaction],
     equivalent: [f64; 2],
+    shell_loads: (Vector3<f64>, Vector3<f64>, f64, f64),
     tolerance: f64,
 ) -> Equilibrium {
     let positions: BTreeMap<&str, Vector3<f64>> = input
@@ -1558,8 +1649,10 @@ fn equilibrium(
         .collect();
     let mut force = [0.0; 3];
     let mut moment = [0.0; 3];
-    let mut force_scale = equivalent[0];
-    let mut moment_scale = equivalent[1];
+    let mut force_scale = equivalent[0] + shell_loads.2;
+    let mut moment_scale = equivalent[1] + shell_loads.3;
+    add(&mut force, shell_loads.0);
+    add(&mut moment, shell_loads.1);
     for load in &case.loads {
         match load {
             Load::Nodal {
@@ -1647,7 +1740,10 @@ fn equilibrium(
         let max = residual.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
         if scale > 0.0 { max / scale } else { max }
     };
-    let relative_force_error = relative(&residual_force, force_scale);
+    // Pure-couple problems (e.g. a constant curvature state) have only
+    // round-off forces: the force residual is also measured against the
+    // couples divided by the model extent.
+    let relative_force_error = relative(&residual_force, force_scale.max(moment_scale / extent));
     let relative_moment_error = relative(&residual_moment, moment_scale + extent * force_scale);
     Equilibrium {
         applied_force_n: force,

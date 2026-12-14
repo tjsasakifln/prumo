@@ -138,10 +138,10 @@ pub fn run_worker(
     if cancel.load(Ordering::Acquire) {
         return Err(WorkerError::Cancelled);
     }
-    let entities = input.nodes.len() + input.members.len();
+    let entities = input.nodes.len() + input.members.len() + input.shells.len();
     if entities > limits.max_entities {
         return Err(WorkerError::LimitExceeded(format!(
-            "{entities} nós e barras, acima de {}.",
+            "{entities} nós, barras e cascas, acima de {}.",
             limits.max_entities
         )));
     }

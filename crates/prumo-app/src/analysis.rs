@@ -468,6 +468,7 @@ pub fn translate(
             loads,
         }],
         settings: solver::SolverSettings::default(),
+        shells: Vec::new(),
     };
     Ok(Translation {
         input,
