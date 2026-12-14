@@ -184,6 +184,9 @@ pub enum ModelEdit {
     EditPatterns {
         command: crate::patterns::PatternEdit,
     },
+    EditReview {
+        command: crate::review::ReviewEdit,
+    },
     PutCatalogEntry {
         entry: crate::catalogue::CatalogEntry,
     },

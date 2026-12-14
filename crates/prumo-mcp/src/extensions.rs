@@ -87,6 +87,7 @@ pub(super) enum Operation {
     SurfacePreview(Box<prumo_domain::surfaces::SurfaceSpec>),
     Mechanics,
     Patterns,
+    Review,
     Assembly(Uuid),
     AssemblyPreview(Box<prumo_domain::assemblies::AssemblySpec>),
     Audit(GeometryFilter),
@@ -104,6 +105,7 @@ impl Operation {
             "prumo.view.export" => decode::<Empty>(args).map(|_| Self::ViewExport),
             "prumo.mechanics.inspect" => decode::<Empty>(args).map(|_| Self::Mechanics),
             "prumo.patterns.inspect" => decode::<Empty>(args).map(|_| Self::Patterns),
+            "prumo.review.inspect" => decode::<Empty>(args).map(|_| Self::Review),
             "prumo.surfaces.preview" => {
                 decode::<SurfaceArgs>(args).map(|a| Self::SurfacePreview(Box::new(a.surface)))
             }
@@ -169,6 +171,7 @@ impl Operation {
             Self::SurfacePreview(spec) => service.surface_preview(&spec)?,
             Self::Mechanics => service.mechanics_report()?,
             Self::Patterns => service.patterns_report()?,
+            Self::Review => service.review_report()?,
             Self::Assembly(id) => service.assembly_inspection(id)?,
             Self::AssemblyPreview(spec) => service.assembly_preview(&spec)?,
             Self::Framing(id) => serde_json::to_value(service.framing_inspection(id)?)?,
@@ -211,6 +214,13 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
         definition(
             "prumo.mechanics.inspect",
             "Mostra, por nó, os graus de liberdade restringidos, elásticos, unilaterais ou acoplados, as liberações de extremidade e a biblioteca de hipóteses. Diagnostica mecanismos locais, como rótulas duplicadas, sem acrescentar rigidez. Não calcula esforços.",
+            json!({}),
+            &[],
+            true,
+        ),
+        definition(
+            "prumo.review.inspect",
+            "Revisão guiada antes do cálculo, nas etapas projeto, geometria, vínculos, materiais, ações e revisão. Cada pendência traz causa, localização por nome e UUID, impacto e alternativas, ordenadas por gravidade: impedimento, confirmação justificada ou informação. Impedimentos não podem ser confirmados. Concluir a revisão não aprova cálculo; a emissão validada permanece impedida enquanto o cálculo não existir.",
             json!({}),
             &[],
             true,

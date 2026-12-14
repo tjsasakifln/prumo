@@ -109,6 +109,20 @@ pub(super) fn edit_schema() -> Value {
             &["command"],
         ),
         edit(
+            "edit_review",
+            json!({"command":{"oneOf":[
+                {"type":"object","additionalProperties":false,"required":["operation","id","fingerprint","justification"],"properties":{
+                    "operation":{"type":"string","const":"acknowledge"},
+                    "id":{"type":"string","format":"uuid"},
+                    "fingerprint":{"type":"string","pattern":"^[0-9a-f]{64}$","description":"Impressão digital da pendência de gravidade confirm, obtida em prumo.review.inspect."},
+                    "justification":{"type":"string","minLength":10,"maxLength":2000}}},
+                {"type":"object","additionalProperties":false,"required":["operation","id"],"properties":{
+                    "operation":{"type":"string","const":"withdraw"},
+                    "id":{"type":"string","format":"uuid"}}}
+            ]}}),
+            &["command"],
+        ),
+        edit(
             "edit_patterns",
             json!({"command":super::patterns_schema::patterns_edit()}),
             &["command"],

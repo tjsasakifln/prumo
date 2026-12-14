@@ -35,6 +35,7 @@ O catálogo é filtrado pelos escopos e disciplinas concedidos no lançamento e 
 | `prumo.framing.inspect` | Material, seções versionadas, linha física/analítica, comprimento, comportamento e fontes da peça paramétrica |
 | `prumo.surfaces.preview`, `prumo.surfaces.inspect` | Contornos, aberturas, regiões, bordas, apoios candidatos e quantidades por componente |
 | `prumo.mechanics.inspect` | Graus de liberdade por nó, apoios, liberações, molas, vínculos rígidos e mecanismos locais, sem acrescentar rigidez (PRU-016) |
+| `prumo.review.inspect` | Revisão guiada por etapas com causa, localização, impacto e alternativas; emissão validada sempre impedida enquanto não houver cálculo (PRU-020) |
 | `prumo.patterns.inspect` | Conjuntos repetidos, instâncias, plano de atualização pela base com exceções e modelos de partida com dados não definidos (PRU-019) |
 | `prumo.assemblies.preview`, `prumo.assemblies.inspect` | Partes, regiões, apoios e continuidade declarada de paredes, núcleos, escadas e rampas |
 
@@ -52,6 +53,7 @@ As mutações paramétricas são variantes de `prumo.model.edit`, também aceita
 | `edit_framing` | `command.operation` | `put_member`, `create_truss` |
 | `edit_surfaces` | `command.action` | `create`, `update`, `set_openings`, `set_supports` |
 | `edit_mechanics` | `command.operation` | `put_support`, `put_release`, `put_rigid_link`, `put_offset`, `remove` |
+| `edit_review` | `command.operation` | `acknowledge`, `withdraw` |
 | `edit_patterns` | `command.operation` | `copy_set`, `copy_level`, `propagate`, `set_exception`, `batch_assign`, `create_starter` |
 | `edit_assemblies` | `command.action` | `create`, `update`, `adopt`, `promote`, `set_supports`, `set_continuities` |
 

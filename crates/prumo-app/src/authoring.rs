@@ -150,6 +150,16 @@ impl ProjectService {
         )
     }
 
+    /// PRU-020: guided review with blockers, confirmations and the missing
+    /// calculation. The same report is served to the interface and to MCP.
+    pub fn review_report(&self) -> Result<serde_json::Value, AppError> {
+        let project = self.read()?;
+        report(
+            &project,
+            prumo_domain::review::report(&project).map_err(invalid_input)?,
+        )
+    }
+
     /// PRU-019: parametric groups, propagation plan and starter models.
     pub fn patterns_report(&self) -> Result<serde_json::Value, AppError> {
         let project = self.read()?;

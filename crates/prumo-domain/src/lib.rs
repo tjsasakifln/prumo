@@ -22,6 +22,7 @@ pub mod model;
 mod numeric;
 pub mod patterns;
 pub mod registry;
+pub mod review;
 pub mod storage;
 pub mod surfaces;
 pub mod transactions;
@@ -408,6 +409,7 @@ impl Project {
         assemblies::register_ids(self, &mut all_ids)?;
         mechanics::register_ids(self, &mut all_ids)?;
         patterns::register_ids(self, &mut all_ids)?;
+        review::register_ids(self, &mut all_ids)?;
         model::validate_semantics(self, metadata_revision, &mut all_ids)?;
         catalogue::validate_catalogue(self, metadata_revision, &mut all_ids)?;
         layout::validate_project(self)?;
@@ -415,7 +417,8 @@ impl Project {
         surfaces::validate_project(self)?;
         assemblies::validate_project(self)?;
         mechanics::validate_project(self)?;
-        patterns::validate_project(self)
+        patterns::validate_project(self)?;
+        review::validate_project(self)
     }
 }
 

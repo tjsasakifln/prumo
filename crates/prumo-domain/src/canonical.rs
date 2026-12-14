@@ -245,8 +245,12 @@ pub fn source_index_unchecked(
     metadata_extensions.remove(crate::layout::LAYOUT_KEY);
     metadata_extensions.remove(crate::mechanics::MECHANICS_KEY);
     metadata_extensions.remove(crate::patterns::PATTERNS_KEY);
+    metadata_extensions.remove(crate::review::REVIEW_KEY);
     for (id, value) in crate::patterns::active_values(project)? {
         add(&mut index, SourceKind::ParametricSet, id, &value)?;
+    }
+    for (id, value) in crate::review::active_values(project)? {
+        add(&mut index, SourceKind::ReviewAcknowledgement, id, &value)?;
     }
     for (id, value) in crate::mechanics::active_values(project)? {
         add(&mut index, SourceKind::MechanicalHypothesis, id, &value)?;

@@ -163,7 +163,8 @@ impl ProjectGrant {
             | ModelEdit::EditSurfaces { .. }
             | ModelEdit::EditAssemblies { .. }
             | ModelEdit::EditMechanics { .. }
-            | ModelEdit::EditPatterns { .. } => self.check_discipline(Discipline::Structure),
+            | ModelEdit::EditPatterns { .. }
+            | ModelEdit::EditReview { .. } => self.check_discipline(Discipline::Structure),
             ModelEdit::AddPhysical { discipline, .. }
             | ModelEdit::AddNetwork { discipline, .. } => self.check_discipline(*discipline),
             ModelEdit::SetPhysicalGeometry { object_id, .. }
