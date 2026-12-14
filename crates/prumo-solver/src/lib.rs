@@ -9,6 +9,7 @@
 pub mod analysis;
 pub mod contract;
 pub mod element;
+pub mod grillage;
 pub mod process;
 pub mod sparse;
 
