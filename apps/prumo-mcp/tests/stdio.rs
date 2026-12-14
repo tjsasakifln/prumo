@@ -31,6 +31,8 @@ mod mechanics_tests;
 mod model_tests;
 #[path = "stdio/modeling.rs"]
 mod modeling_tests;
+#[path = "stdio/patterns.rs"]
+mod patterns_tests;
 #[path = "stdio/storage.rs"]
 mod storage_tests;
 #[path = "stdio/transactions.rs"]
@@ -109,6 +111,7 @@ fn assert_default_tool_catalog(value: &Value, writable: bool) {
         "prumo.assemblies.inspect",
         "prumo.assemblies.preview",
         "prumo.mechanics.inspect",
+        "prumo.patterns.inspect",
         "prumo.access.read",
         "prumo.catalogue.material",
         "prumo.catalogue.read",

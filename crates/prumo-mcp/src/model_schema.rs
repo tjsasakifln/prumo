@@ -109,6 +109,11 @@ pub(super) fn edit_schema() -> Value {
             &["command"],
         ),
         edit(
+            "edit_patterns",
+            json!({"command":super::patterns_schema::patterns_edit()}),
+            &["command"],
+        ),
+        edit(
             "edit_framing",
             json!({"command":super::authoring_schema::framing_edit()}),
             &["command"],

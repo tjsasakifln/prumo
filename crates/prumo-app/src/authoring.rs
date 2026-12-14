@@ -150,6 +150,15 @@ impl ProjectService {
         )
     }
 
+    /// PRU-019: parametric groups, propagation plan and starter models.
+    pub fn patterns_report(&self) -> Result<serde_json::Value, AppError> {
+        let project = self.read()?;
+        report(
+            &project,
+            prumo_domain::patterns::report(&project).map_err(invalid_input)?,
+        )
+    }
+
     pub fn view_report(&self) -> Result<ViewReport, AppError> {
         let project = self.visible_project()?;
         let mut state = self.view_state.lock().map_err(|_| {

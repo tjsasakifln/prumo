@@ -86,6 +86,7 @@ pub(super) enum Operation {
     Surface(Uuid),
     SurfacePreview(Box<prumo_domain::surfaces::SurfaceSpec>),
     Mechanics,
+    Patterns,
     Assembly(Uuid),
     AssemblyPreview(Box<prumo_domain::assemblies::AssemblySpec>),
     Audit(GeometryFilter),
@@ -102,6 +103,7 @@ impl Operation {
         Some(match name {
             "prumo.view.export" => decode::<Empty>(args).map(|_| Self::ViewExport),
             "prumo.mechanics.inspect" => decode::<Empty>(args).map(|_| Self::Mechanics),
+            "prumo.patterns.inspect" => decode::<Empty>(args).map(|_| Self::Patterns),
             "prumo.surfaces.preview" => {
                 decode::<SurfaceArgs>(args).map(|a| Self::SurfacePreview(Box::new(a.surface)))
             }
@@ -166,6 +168,7 @@ impl Operation {
             Self::ViewExport => serde_json::to_value(service.export_web_view()?)?,
             Self::SurfacePreview(spec) => service.surface_preview(&spec)?,
             Self::Mechanics => service.mechanics_report()?,
+            Self::Patterns => service.patterns_report()?,
             Self::Assembly(id) => service.assembly_inspection(id)?,
             Self::AssemblyPreview(spec) => service.assembly_preview(&spec)?,
             Self::Framing(id) => serde_json::to_value(service.framing_inspection(id)?)?,
@@ -208,6 +211,13 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
         definition(
             "prumo.mechanics.inspect",
             "Mostra, por nó, os graus de liberdade restringidos, elásticos, unilaterais ou acoplados, as liberações de extremidade e a biblioteca de hipóteses. Diagnostica mecanismos locais, como rótulas duplicadas, sem acrescentar rigidez. Não calcula esforços.",
+            json!({}),
+            &[],
+            true,
+        ),
+        definition(
+            "prumo.patterns.inspect",
+            "Lista conjuntos repetidos, instâncias, cópias e o plano de atualização pela base: quais cópias seguem a base e quais permanecem como exceção. Lista também os modelos de partida com hipóteses e dados ainda não definidos. Os resultados invalidados por uma alteração aparecem na prévia de transação do mesmo comando. Não calcula.",
             json!({}),
             &[],
             true,

@@ -868,6 +868,27 @@ pub fn apply(
     *project = candidate;
     Ok(())
 }
+/// Replaces or creates several members in one atomic step: the project is
+/// cloned once, layout dependents are regenerated once and the result is
+/// validated once. Used by batch edits, where per-member `apply` would cost
+/// O(n²) for hundreds of pieces. Any failure leaves `project` untouched.
+pub fn put_members(
+    project: &mut Project,
+    members: Vec<(Uuid, FramingInput)>,
+    actor: &str,
+    revision: u64,
+) -> Result<(), DomainError> {
+    validate_name(actor)?;
+    let mut candidate = project.clone();
+    for (id, input) in members {
+        put_member(&mut candidate, id, input, actor, revision, None)?;
+    }
+    regenerate_layout_dependents(&mut candidate)?;
+    validate_project(&candidate)?;
+    *project = candidate;
+    Ok(())
+}
+
 fn put_member(
     project: &mut Project,
     id: Uuid,

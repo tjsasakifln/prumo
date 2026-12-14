@@ -34,6 +34,8 @@ O catálogo é filtrado pelos escopos e disciplinas concedidos no lançamento e 
 | `prumo.layout.read`, `prumo.layout.measure`, `prumo.layout.snap` | Eixos, níveis, medidas com unidade e propostas de encaixe sem conexão resistente automática |
 | `prumo.framing.inspect` | Material, seções versionadas, linha física/analítica, comprimento, comportamento e fontes da peça paramétrica |
 | `prumo.surfaces.preview`, `prumo.surfaces.inspect` | Contornos, aberturas, regiões, bordas, apoios candidatos e quantidades por componente |
+| `prumo.mechanics.inspect` | Graus de liberdade por nó, apoios, liberações, molas, vínculos rígidos e mecanismos locais, sem acrescentar rigidez (PRU-016) |
+| `prumo.patterns.inspect` | Conjuntos repetidos, instâncias, plano de atualização pela base com exceções e modelos de partida com dados não definidos (PRU-019) |
 | `prumo.assemblies.preview`, `prumo.assemblies.inspect` | Partes, regiões, apoios e continuidade declarada de paredes, núcleos, escadas e rampas |
 
 ### Vistas e autoria das PRU-011 a PRU-015
@@ -49,6 +51,8 @@ As mutações paramétricas são variantes de `prumo.model.edit`, também aceita
 | `edit_layout` | `command.operation` | `put_level`, `put_axis`, `put_frame`, `bind_object`, `unbind_object` |
 | `edit_framing` | `command.operation` | `put_member`, `create_truss` |
 | `edit_surfaces` | `command.action` | `create`, `update`, `set_openings`, `set_supports` |
+| `edit_mechanics` | `command.operation` | `put_support`, `put_release`, `put_rigid_link`, `put_offset`, `remove` |
+| `edit_patterns` | `command.operation` | `copy_set`, `copy_level`, `propagate`, `set_exception`, `batch_assign`, `create_starter` |
 | `edit_assemblies` | `command.action` | `create`, `update`, `adopt`, `promote`, `set_supports`, `set_continuities` |
 
 Ao alterar a composição de um conjunto, use `prumo.assemblies.inspect` para recuperar os IDs atuais. Envie `retained_part_ids` no comando `edit_assemblies.update`, na nova ordem das partes. Use o UUID existente para manter uma parte ou `null` para criar uma nova. Indique apoios e continuidades pelos índices da nova lista. Sem essa correspondência, atualizações ambíguas são recusadas em vez de reatribuir identidades por posição. O formato dos arquivos existentes permanece o mesmo.
