@@ -20,6 +20,7 @@ mod catalogue;
 pub use catalogue::CatalogueView;
 mod viewport;
 pub use viewport::ViewportView;
+pub mod analysis;
 pub mod assemblies;
 pub mod framing;
 pub mod ifc;
@@ -29,6 +30,7 @@ pub mod patterns;
 pub mod references;
 pub mod review;
 pub mod surfaces;
+use analysis::AnalysisPanel;
 use assemblies::AssemblyPanel;
 use framing::FramingPanel;
 use ifc::IfcPanel;
@@ -131,6 +133,8 @@ pub enum UiAction {
     AssessCapability(String),
     RunQualification,
     CancelQualification,
+    RunAnalysis(analysis::AnalysisRequest),
+    CancelAnalysis,
     Command(Box<Command>),
     /// PRU-017: the host reads the chosen local file and imports it.
     ImportReference(Box<references::ReferenceImportRequest>),
@@ -154,6 +158,7 @@ pub struct ProjectView {
     pub review: ReviewPanel,
     pub references: ReferencePanel,
     pub ifc: IfcPanel,
+    pub analysis: AnalysisPanel,
     pub transactions: TransactionView,
     pub geometry: GeometryView,
     pub catalogue: CatalogueView,
@@ -187,6 +192,7 @@ impl Default for ProjectView {
             review: ReviewPanel::default(),
             references: ReferencePanel::default(),
             ifc: IfcPanel::default(),
+            analysis: AnalysisPanel::default(),
             transactions: TransactionView::default(),
             geometry: GeometryView::default(),
             catalogue: CatalogueView::default(),
@@ -269,7 +275,7 @@ impl ProjectView {
             .inner;
         ui.label(
             RichText::new(
-                "Modelagem BIM disponível. Cálculo e dimensionamento ainda não disponíveis.",
+                "Modelagem BIM disponível. Análise linear em qualificação; dimensionamento não disponível.",
             )
             .color(Color32::from_rgb(244, 198, 105)),
         );
@@ -324,6 +330,7 @@ impl ProjectView {
                 ui.add_enabled_ui(selected, |ui| self.patterns.show(ui, project, &mut actions));
                 ui.add_enabled_ui(selected, |ui| self.review.show(ui, project, &mut actions));
                 ui.add_enabled_ui(selected, |ui| self.ifc.show(ui, project, &mut actions));
+                ui.add_enabled_ui(selected, |ui| self.analysis.show(ui, project, &mut actions));
                 ui.add_enabled_ui(selected, |ui| self.model.show(ui, project, &mut actions));
                 ui.separator();
                 ui.heading("Objetos do projeto");

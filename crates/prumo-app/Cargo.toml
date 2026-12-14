@@ -11,6 +11,7 @@ prumo-registry = { path = "../prumo-registry" }
 prumo-components.workspace = true
 prumo-storage.workspace = true
 prumo-verification.workspace = true
+prumo-solver.workspace = true
 sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true

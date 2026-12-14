@@ -7,8 +7,8 @@
 //! - `confirm`: may be legitimate; it needs a justified acknowledgement;
 //! - `information`: shown, never blocks.
 //!
-//! Finishing the review never approves a calculation: while no calculation
-//! exists, `calculation_unavailable` stays a blocker and validated emission is
+//! Finishing the review never approves a calculation: while no resistance
+//! verification exists, `design_unavailable` stays a blocker and validated emission is
 //! never allowed. The review never changes the model; acknowledgements are
 //! traceable sources stored under `prumo.review.v1`.
 use crate::framing::{self, MemberKind};
@@ -923,15 +923,15 @@ pub fn report(project: &Project) -> Result<ReviewReport, DomainError> {
         }
     }
     b.push(
-        "calculation_unavailable",
+        "design_unavailable",
         Severity::Blocker,
         Step::Review,
-        "Cálculo ainda não disponível".into(),
-        "Esta versão do Prumo ainda não executa a análise estrutural do modelo.".into(),
+        "Verificação e dimensionamento ainda não disponíveis".into(),
+        "Esta versão executa a análise linear de barras em qualificação, mas ainda não verifica resistência, não dimensiona e não combina ações por norma.".into(),
         vec![],
         "",
-        "Concluir a revisão não aprova o modelo nem substitui o cálculo; a emissão validada continua impedida.",
-        &["Use a revisão para preparar o modelo; o cálculo será liberado na etapa própria."],
+        "Concluir a revisão não aprova o modelo; resultados de análise em qualificação não autorizam emissão validada.",
+        &["Use a revisão para preparar o modelo; verificação e dimensionamento serão liberados nas etapas próprias."],
     );
 
     // Acknowledgements.
@@ -990,7 +990,7 @@ pub fn report(project: &Project) -> Result<ReviewReport, DomainError> {
         .map_or(Step::Review, |s| s.step);
     let ready_for_calculation = findings
         .iter()
-        .all(|f| !f.blocks() || f.code == "calculation_unavailable");
+        .all(|f| !f.blocks() || f.code == "design_unavailable");
     Ok(ReviewReport {
         project_id: project.id,
         revision: project.revision,

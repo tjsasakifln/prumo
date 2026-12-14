@@ -197,8 +197,10 @@ Somente protocolo sai em stdout. Os testes usam o SDK oficial em processo filho 
 | `prumo.catalogue.read` | leitura | Entradas atuais e histórico do catálogo, com revisão e snapshot do projeto |
 | `prumo.catalogue.material` | leitura | Estado único do material nas condições declaradas, fonte e valores preservados |
 | `prumo.catalogue.section` | cálculo | Área, centroide, inércias e torção da seção, método e estado de convergência |
+| `prumo.analysis.run` | cálculo | Análise estática linear de pórticos e treliças da revisão informada, num processo isolado; recusas localizadas, deslocamentos, reações, esforços, equilíbrio, condicionamento e hash. Com escopo de modelo registra o resumo no grafo de dependências, sem alterar o modelo (PRU-021/022) |
+| `prumo.analysis.last` | cálculo | Último resultado da sessão e se ainda corresponde ao modelo, material, seções, apoios e ações atuais |
 
-Essas operações exigem concessão para todas as disciplinas, pois retornam entradas ou evidências comuns ao projeto. O escopo `calculation` habilita somente os ensaios e propriedades implementados; ele não libera solver do projeto, dimensionamento ou emissão técnica.
+Essas operações exigem concessão para todas as disciplinas, pois retornam entradas ou evidências comuns ao projeto. O escopo `calculation` habilita os ensaios, as propriedades e a análise linear em qualificação; ele não libera dimensionamento nem emissão técnica. `prumo.analysis.run` não recebe caminho de executável: o motor é escolhido pelo hospedeiro.
 
 `geometry.audit` recebe `filter` opcional com `discipline`, `network_id` e `environment_id`. `geometry.face` recebe `face`, com `vertices_m` e `expected_normal`. `geometry.preview` recebe uma lista `repairs`: `snap_endpoint` declara `object_id`, `endpoint` (`start`/`end`), `target_m` e `reason`; `connect_ports` declara `network_id`, `from_port`, `to_port` e `reason`. Aplicar usa a variante `apply_geometry_repair` de `model.edit`, com `plan_hash` e a mesma lista. Mudanças no projeto, no ator ou na lista invalidam a prévia. Contato visual nunca cria uma ligação.
 

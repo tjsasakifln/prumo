@@ -53,7 +53,7 @@ async fn mcp_review_matches_the_ui_and_only_confirmations_can_be_acknowledged() 
         "missing_material",
         "no_supports",
         "duplicate_action",
-        "calculation_unavailable",
+        "design_unavailable",
     ] {
         assert!(
             codes.iter().any(|c| c == expected),

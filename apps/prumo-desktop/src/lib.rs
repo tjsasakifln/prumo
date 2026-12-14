@@ -30,12 +30,28 @@ impl Drop for QualificationJob {
     }
 }
 
+struct AnalysisJob {
+    cancel: Arc<AtomicBool>,
+    receiver: mpsc::Receiver<Result<prumo_app::LinearAnalysisReport, prumo_app::AppError>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for AnalysisJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 pub struct Desktop {
     pub view: ProjectView,
     pub project: Option<Project>,
     project_basis_sha256: Option<String>,
     service: Option<ProjectService>,
     qualification: Option<QualificationJob>,
+    analysis: Option<AnalysisJob>,
 }
 
 impl Desktop {
@@ -50,6 +66,7 @@ impl Desktop {
             project_basis_sha256: None,
             service: None,
             qualification: None,
+            analysis: None,
         };
         app.select(path, false);
         app
@@ -67,6 +84,8 @@ impl Desktop {
         self.view.geometry = Default::default();
         self.view.catalogue = Default::default();
         self.qualification = None;
+        self.analysis = None;
+        self.view.analysis = Default::default();
         self.view.components = Default::default();
         self.view.registry = Default::default();
         self.view.model = Default::default();
@@ -129,7 +148,8 @@ impl Desktop {
 
     pub fn render(&mut self, ui: &mut eframe::egui::Ui) {
         self.poll_qualification();
-        if self.qualification.is_some() {
+        self.poll_analysis();
+        if self.qualification.is_some() || self.analysis.is_some() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
@@ -330,6 +350,12 @@ impl Desktop {
                     Err(error) => self.view.report(error.to_string(), true),
                 }
             }
+            UiAction::RunAnalysis(request) => self.start_analysis(request),
+            UiAction::CancelAnalysis => {
+                if let Some(job) = &self.analysis {
+                    job.cancel.store(true, Ordering::Release);
+                }
+            }
             UiAction::CancelQualification => {
                 if let Some(job) = &self.qualification {
                     job.cancel.store(true, Ordering::Release);
@@ -405,6 +431,7 @@ impl Desktop {
                             self.refresh_registry();
                             self.refresh_storage();
                             self.refresh_transactions();
+                            self.refresh_analysis_state();
                         }
                         Err(prumo_app::AppError::PermissionDenied) => {
                             // Reopening is an explicit host action. A replaced
@@ -525,6 +552,7 @@ impl Desktop {
                 self.view.geometry.clear_evidence();
                 self.view.catalogue.clear_evidence();
                 self.refresh_transactions();
+                self.refresh_analysis_state();
                 return true;
             }
             Some(Ok(_)) => "O arquivo mudou depois da operação. Reabra para conferir o projeto atual antes de editar.".into(),
@@ -766,6 +794,109 @@ impl Desktop {
             receiver,
             thread: Some(thread),
         });
+    }
+
+    fn start_analysis(&mut self, request: prumo_ui::analysis::AnalysisRequest) {
+        if self.analysis.is_some() {
+            return;
+        }
+        if self.view.path != self.view.selected_path {
+            self.view.report(
+                "Abra o arquivo selecionado antes de iniciar a análise.",
+                true,
+            );
+            return;
+        }
+        let service = match self.editor_service() {
+            Ok(service) => service,
+            Err(error) => {
+                self.view.report(error.to_string(), true);
+                return;
+            }
+        };
+        let options = prumo_app::LinearAnalysisOptions {
+            formulation: if request.timoshenko {
+                prumo_solver::Formulation::Timoshenko
+            } else {
+                prumo_solver::Formulation::EulerBernoulli
+            },
+            formulation_justification: request.justification,
+            ..Default::default()
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let (sender, receiver) = mpsc::channel();
+        let revision = request.expected_revision;
+        let thread = thread::spawn(move || {
+            let result = service.run_linear_analysis(revision, options, &worker_cancel);
+            let _ = sender.send(result);
+        });
+        self.view.analysis.running = true;
+        self.analysis = Some(AnalysisJob {
+            cancel,
+            receiver,
+            thread: Some(thread),
+        });
+    }
+
+    /// Recebe o resultado do processo de cálculo sem bloquear a interface.
+    pub fn poll_analysis(&mut self) {
+        let result = self
+            .analysis
+            .as_ref()
+            .and_then(|job| match job.receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(prumo_app::AppError::InvalidInput(
+                        "A análise foi encerrada sem resposta.".into(),
+                    )))
+                }
+            });
+        let Some(result) = result else {
+            return;
+        };
+        self.analysis = None;
+        self.view.analysis.running = false;
+        match result {
+            Ok(report) => {
+                let status = report.status.clone();
+                match serde_json::to_value(&report) {
+                    Ok(value) => self.view.analysis.report = Some(value),
+                    Err(error) => {
+                        self.view.report(error.to_string(), true);
+                        return;
+                    }
+                }
+                // O registro do resumo cria uma revisão sem alterar o modelo.
+                if let Some(Ok((project, hash))) =
+                    self.service.as_ref().map(ProjectService::read_with_basis)
+                {
+                    self.project = Some(project);
+                    self.project_basis_sha256 = Some(hash);
+                    self.refresh_transactions();
+                }
+                self.refresh_analysis_state();
+                self.view.report(
+                    if status == "solved" {
+                        "Análise linear concluída. Resultado em qualificação, sem dimensionamento."
+                    } else {
+                        "A análise não produziu resultado aceito. Confira os diagnósticos."
+                    },
+                    status != "solved",
+                );
+            }
+            Err(error) => self.view.report(error.to_string(), true),
+        }
+    }
+
+    fn refresh_analysis_state(&mut self) {
+        if let Some(service) = &self.service {
+            self.view.analysis.current = matches!(
+                service.last_linear_analysis(),
+                Ok(Some(last)) if last.current
+            );
+        }
     }
 
     fn clear_qualification(&mut self) {

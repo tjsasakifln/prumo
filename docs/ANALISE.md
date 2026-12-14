@@ -1,0 +1,57 @@
+# Análise estática linear (PRU-021 e PRU-022)
+
+Este documento descreve o contrato do motor `prumo-solver`, a convenção de sinais e os limites do que está implementado. A análise está **em qualificação**: não dimensiona, não verifica normas, não libera emissão e todo resultado traz `engineering_release: false`.
+
+## Arquitetura
+
+1. `prumo-app::analysis::translate` lê o projeto numa revisão e produz o `AnalysisInput` em SI, com nós e barras identificados pelo UUID do domínio. A tradução recusa, com código e entidades, o que o motor linear não representa (lista abaixo). Nada é aproximado por rigidez elevada.
+2. O cliente `prumo_solver::process::run_worker` envia o pedido ao executável `prumo-solver-worker` por stdin/stdout, com limites de tamanho de mensagem e de entidades, prazo, cancelamento por encerramento do processo e conferência da resposta (protocolo, identificador do pedido, hash da entrada, unidades, motor, configuração e coerência entre estado e casos). Worker morto, mudo, com saída inválida ou acima do limite gera erro e nenhum resultado.
+3. Com escopo de modelo, o resumo (`InspectionPayload::LinearAnalysis`) é registrado no grafo de dependências numa nova revisão sem efeitos no modelo, ligado às fontes usadas: pertença, coordenadas, nós, barras, objetos físicos (enquadramento), materiais, entradas de catálogo, hipóteses mecânicas e ações. Qualquer alteração dessas fontes torna o registro obsoleto. Revisão alterada durante o cálculo gera conflito e nada é gravado. O resultado completo fica no serviço da sessão (`last_linear_analysis`); persistir resultados completos é escopo posterior.
+
+Interface (painel "Análise linear"), CLI do serviço e MCP (`prumo.analysis.run`, `prumo.analysis.last`) usam o mesmo `ProjectService::run_linear_analysis`.
+
+## Método
+
+- Rigidez direta, pórtico espacial de 12 graus por barra. Euler-Bernoulli ou Timoshenko (φ = 12EI/(G·As·L²)); treliça só com rigidez axial; torção uniforme de Saint-Venant (T = G·J·θ').
+- Liberações e molas de extremidade por condensação estática; extremidade com mecanismo interno é recusada (`member_mechanism`).
+- Offsets rígidos por transformação cinemática T = [[I, −[o]×], [0, I]].
+- Cargas de vão (distribuída linear, pontual, deformação imposta e térmica) por forças de engastamento perfeito obtidas por flexibilidade com integração de Gauss de 4 pontos por trecho, com quebra nas cargas pontuais.
+- Seção variável discretizada em subelementos prismáticos declarados (estudo de convergência registrado em `docs/evidencias/PRU-022.md`).
+- Graus de liberdade ativados por grupo (translações, rotações) conforme o acoplamento dos elementos e molas; grupos sem rigidez são eliminados com diagnóstico, e carga ou recalque em grau inativo é recusado.
+- Ordenação Cuthill-McKee reverso (vértice pseudoperiférico), fatoração LDLᵀ em perfil (skyline) sem pivotamento.
+- Pivô d ≤ 1e-13·K_jj declara singularidade; o modo de mecanismo x = L⁻ᵀeⱼ é devolvido por nó e grau (até 12 modos).
+- Condicionamento: estimativa de Hager-Higham da norma da inversa da matriz escalada pela diagonal (invariante à unidade); acima de 1e11 o estado é `ill_conditioned`.
+- Resíduo relativo ‖Ku − f‖/‖f‖ ≤ 1e-10 e equilíbrio global (forças e momentos em relação à origem, a partir das cargas de entrada) ≤ 1e-8. Falha em qualquer conferência impede `solved`.
+
+## Convenção de sinais
+
+- Unidades SI: m, N, N·m, Pa, rad, K. O contrato recusa outro rótulo de unidade.
+- Eixos globais: os do referencial de engenharia do projeto. Eixo local x do nó inicial ao final (trecho flexível, após offsets); y local declarado e ortogonalizado; z = x × y.
+- Seção do catálogo: x da seção ao longo do y local e y da seção ao longo do z local; portanto Iy = ∫y_s² dA (`ixx`) e Iz = ∫x_s² dA (`iyy`).
+- Deslocamentos e reações nos eixos globais. Reação é a força que o apoio exerce sobre a estrutura.
+- Esforço na seção x é a ação da parte (x, L] sobre [0, x], nos eixos locais. N > 0 é tração. σ = N/A − Mz·y/Iz + My·z/Iy.
+- Gradientes térmicos: κy = α·gz e κz = −α·gy.
+- `SignConvention::current()` acompanha cada resultado com estes textos.
+
+## Recusas da tradução
+
+| Código | Motivo |
+|---|---|
+| `member_without_framing` | Barra sem material e seção do enquadramento; o motor não presume propriedades |
+| `rigid_link_requires_pru_024` | Vínculo rígido exige restrições multiponto |
+| `analytical_regions_require_pru_023` | Placas e cascas |
+| `unilateral_requires_pru_026` | Apoio unilateral (contato) |
+| `eccentric_member`, `eccentric_section` | Centroide fora da linha analítica; exige offsets explícitos |
+| `non_principal_section` | Produto de inércia não nulo (flexão oblíqua acoplada) |
+| `torsion_constant_not_converged` | Constante de torção sem convergência |
+| `variable_section_on_split_member` | Seção variável repartida em vários trechos analíticos |
+| `mechanics_*` | Erros do diagnóstico de hipóteses mecânicas (PRU-016) |
+
+O motor recusa ainda barras só tração, só compressão e cabos (`nonlinear_member_requires_pru_026`), empenamento restringido (`restrained_warping_not_modelled`), Euler-Bernoulli fora do domínio de esbeltez sem justificativa (`formulation_outside_domain`) e Timoshenko sem área de cisalhamento. Áreas de cisalhamento só são fornecidas pela tradução para retângulo (5/6·A) e círculo (0,9·A).
+
+## Limites conhecidos
+
+- Um único caso de carga ("acoes"): a soma das ações nodais. Combinações, cargas de vão vindas do modelo e ações térmicas do modelo ainda não são traduzidas, embora o motor as aceite pelo contrato.
+- Sem não linearidade geométrica ou material, sem dinâmica, sem empenamento.
+- O resultado completo não é persistido no projeto; apenas o resumo com hash.
+- Contraprovas automatizadas não substituem revisão por profissional habilitado.

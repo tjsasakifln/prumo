@@ -1,0 +1,20 @@
+#![forbid(unsafe_code)]
+//! Prumo linear static engine (PRU-021 and PRU-022).
+//!
+//! Pure Rust, independent of the BIM model: the product translates an immutable
+//! project snapshot into [`AnalysisInput`] and receives an [`AnalysisResult`]
+//! whose status is explicit. Singular, ill-conditioned, refused, cancelled or
+//! limited analyses never carry results, and no result approves a design
+//! (`engineering_release` is always false).
+pub mod analysis;
+pub mod contract;
+pub mod element;
+pub mod grillage;
+pub mod process;
+pub mod sparse;
+
+pub use analysis::{
+    ENGINE_NAME, ENGINE_VERSION, FreeSystem, analyse, analyse_capturing, analyse_with_cancel,
+    engine_identity, input_sha256, validate,
+};
+pub use contract::*;

@@ -366,11 +366,7 @@ fn a_complete_model_is_only_waiting_for_the_calculation_which_is_never_approved(
     readable(&report);
     assert_eq!(
         codes(&report),
-        vec![(
-            "calculation_unavailable".into(),
-            Severity::Blocker,
-            Step::Review
-        )],
+        vec![("design_unavailable".into(), Severity::Blocker, Step::Review)],
         "{:#?}",
         report.findings
     );
@@ -629,7 +625,7 @@ fn validated_emission_gate_lists_every_blocker_and_refuses_even_a_complete_model
         .unwrap_err()
         .to_string();
     assert!(
-        error.contains("Revisão: Cálculo ainda não disponível"),
+        error.contains("Revisão: Verificação e dimensionamento ainda não disponíveis"),
         "{error}"
     );
     let mut broken = base;

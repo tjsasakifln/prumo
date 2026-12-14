@@ -23,6 +23,8 @@ const BINARY: &str = env!("CARGO_BIN_EXE_prumo-mcp");
 
 #[path = "stdio/access.rs"]
 mod access_tests;
+#[path = "stdio/analysis.rs"]
+mod analysis_tests;
 #[path = "stdio/authoring.rs"]
 mod authoring_tests;
 #[path = "stdio/ifc.rs"]

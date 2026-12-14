@@ -1,0 +1,760 @@
+//! PRU-021/PRU-022: análise estática linear de pórticos e treliças.
+//!
+//! O projeto é lido numa revisão, traduzido para o contrato SI do motor
+//! (`prumo-solver`) e calculado num processo isolado. A tradução recusa, com
+//! diagnóstico localizado, tudo o que o motor linear não representa: vínculos
+//! rígidos (PRU-024), regiões de superfície (PRU-023), apoios unilaterais e
+//! barras não lineares (PRU-026), seções excêntricas ou com eixos não
+//! principais. Nenhuma rigidez é acrescentada para obter solução.
+//!
+//! A análise não altera o modelo. Com escopo de modelo, um resumo do resultado
+//! é registrado no grafo de dependências, ligado às fontes usadas; qualquer
+//! alteração posterior dessas fontes torna o registro obsoleto.
+use crate::{AccessMode, AccessScope, AppError, ProjectService, invalid_input};
+use prumo_domain::Project;
+use prumo_domain::canonical::{hash_bytes, model_snapshot};
+use prumo_domain::catalogue::{
+    CatalogPayload, ProjectCatalogue, SectionShape, analyse_section, project_catalogue,
+};
+use prumo_domain::dependencies::{
+    InspectionPayload, ResultState, SourceKey, SourceKind, record_linear_analysis,
+};
+use prumo_domain::framing::{self, FramingRecord, MemberBehavior, SectionVariation};
+use prumo_domain::mechanics::{self, ContactSense, MemberEnd, RestraintFrame, Severity};
+use prumo_domain::model::force_and_couple_in_engineering;
+use prumo_solver as solver;
+use prumo_solver::process::{WorkerError, WorkerLimits, installed_worker, run_worker};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use uuid::Uuid;
+
+/// Identificador do único caso de carga produzido pela tradução atual: a soma
+/// das ações nodais do modelo. Combinações pertencem a issues posteriores.
+pub const ACTIONS_CASE_ID: &str = "acoes";
+pub const DEFAULT_VARIABLE_SUBDIVISIONS: u32 = 16;
+/// Tolerância relativa de forma: abaixo dela o produto de inércia e o centroide
+/// são tratados como nulos (arredondamento da integração poligonal).
+const SECTION_SHAPE_TOLERANCE: f64 = 1.0e-9;
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinearAnalysisOptions {
+    pub formulation: solver::Formulation,
+    /// Justificativa registrada para Euler-Bernoulli fora do domínio de esbeltez.
+    #[serde(default)]
+    pub formulation_justification: Option<String>,
+    /// Subelementos de uma barra de seção variável (estudo de convergência).
+    #[serde(default = "default_subdivisions")]
+    pub variable_section_subdivisions: u32,
+}
+
+const fn default_subdivisions() -> u32 {
+    DEFAULT_VARIABLE_SUBDIVISIONS
+}
+
+impl Default for LinearAnalysisOptions {
+    fn default() -> Self {
+        Self {
+            formulation: solver::Formulation::EulerBernoulli,
+            formulation_justification: None,
+            variable_section_subdivisions: DEFAULT_VARIABLE_SUBDIVISIONS,
+        }
+    }
+}
+
+/// Motivo pelo qual o modelo não pôde ser traduzido para o motor linear.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranslationIssue {
+    pub code: String,
+    pub message: String,
+    pub entity_ids: Vec<Uuid>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Translation {
+    pub input: solver::AnalysisInput,
+    pub sources: BTreeSet<SourceKey>,
+    /// Recusas da tradução. Se não estiver vazia, o motor não é executado.
+    pub issues: Vec<TranslationIssue>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinearAnalysisReport {
+    pub project_id: Uuid,
+    pub project_revision: u64,
+    pub snapshot_sha256: String,
+    pub options: LinearAnalysisOptions,
+    /// `refused_by_translation` ou o estado do motor (`solved`, `singular_mechanism`...).
+    pub status: String,
+    pub translation_issues: Vec<TranslationIssue>,
+    pub result: Option<solver::AnalysisResult>,
+    pub result_sha256: Option<String>,
+    /// Registro no grafo de dependências, quando a sessão tem escopo de modelo.
+    pub record_id: Option<Uuid>,
+    pub recorded_revision: Option<u64>,
+    pub record_note: Option<String>,
+    /// Sempre falso: análise linear não libera dimensionamento nem emissão.
+    pub engineering_release: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LastLinearAnalysis {
+    pub report: LinearAnalysisReport,
+    /// Falso quando o modelo, o material, a seção, um apoio ou uma ação usados
+    /// mudaram depois do cálculo.
+    pub current: bool,
+    pub project_revision: u64,
+}
+
+fn issue(code: &str, message: impl Into<String>, ids: &[Uuid]) -> TranslationIssue {
+    TranslationIssue {
+        code: code.into(),
+        message: message.into(),
+        entity_ids: ids.to_vec(),
+    }
+}
+
+fn status_name(status: solver::AnalysisStatus) -> String {
+    serde_json::to_value(status)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".into())
+}
+
+struct MemberSource<'a> {
+    object_id: Uuid,
+    record: &'a FramingRecord,
+}
+
+/// Traduz o projeto lido (imutável) para o contrato do motor.
+pub fn translate(
+    project: &Project,
+    options: &LinearAnalysisOptions,
+) -> Result<Translation, AppError> {
+    let mut issues = Vec::new();
+    let mut sources = BTreeSet::new();
+    let key = |kind, id| SourceKey { kind, id };
+    sources.insert(key(SourceKind::Membership, project.id));
+    sources.insert(key(SourceKind::Coordinates, project.id));
+
+    if options.variable_section_subdivisions == 0 || options.variable_section_subdivisions > 1_000 {
+        issues.push(issue(
+            "invalid_subdivisions",
+            "Informe de 1 a 1000 subelementos para barras de seção variável.",
+            &[],
+        ));
+    }
+    let regions = prumo_domain::surfaces::analytical_region_ids(project).map_err(invalid_input)?;
+    if !regions.is_empty() {
+        issues.push(issue(
+            "analytical_regions_require_pru_023",
+            "O modelo tem regiões analíticas de superfície; placas e cascas exigem PRU-023 e não entram na análise de barras.",
+            &regions.into_iter().collect::<Vec<_>>(),
+        ));
+    }
+    let state = mechanics::state(project).map_err(invalid_input)?;
+    for link in &state.links {
+        issues.push(issue(
+            "rigid_link_requires_pru_024",
+            format!(
+                "O vínculo rígido '{}' exige restrições multiponto (PRU-024); não é aproximado por rigidez elevada.",
+                link.spec.name
+            ),
+            &[link.id],
+        ));
+    }
+    let report = mechanics::analyse(project).map_err(invalid_input)?;
+    for diagnostic in report
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+    {
+        issues.push(issue(
+            &format!("mechanics_{}", diagnostic.code),
+            diagnostic.message.clone(),
+            &diagnostic.entity_ids,
+        ));
+    }
+    for id in mechanics::active_values(project)
+        .map_err(invalid_input)?
+        .into_keys()
+    {
+        sources.insert(key(SourceKind::MechanicalHypothesis, id));
+    }
+
+    let nodes: Vec<solver::Node> = project
+        .model
+        .analytical_nodes
+        .iter()
+        .map(|node| {
+            sources.insert(key(SourceKind::AnalyticalNode, node.id));
+            solver::Node {
+                id: node.id.to_string(),
+                position_m: node.position_m.as_array(),
+            }
+        })
+        .collect();
+    let positions: BTreeMap<Uuid, [f64; 3]> = project
+        .model
+        .analytical_nodes
+        .iter()
+        .map(|node| (node.id, node.position_m.as_array()))
+        .collect();
+
+    let records = project
+        .objects
+        .iter()
+        .map(|object| Ok((object.id, framing::metadata(object)?)))
+        .collect::<Result<Vec<_>, prumo_domain::DomainError>>()
+        .map_err(invalid_input)?;
+    let mut owners: BTreeMap<Uuid, MemberSource<'_>> = BTreeMap::new();
+    for (object_id, record) in &records {
+        if let Some(record) = record {
+            for member_id in &record.member_ids {
+                owners.insert(
+                    *member_id,
+                    MemberSource {
+                        object_id: *object_id,
+                        record,
+                    },
+                );
+            }
+        }
+    }
+    let catalogue = project_catalogue(project).map_err(invalid_input)?;
+    let mut members = Vec::new();
+    for member in &project.model.analytical_members {
+        sources.insert(key(SourceKind::AnalyticalMember, member.id));
+        let Some(owner) = owners.get(&member.id) else {
+            issues.push(issue(
+                "member_without_framing",
+                format!(
+                    "A barra '{}' não tem material e seção definidos pelo enquadramento; a análise não presume propriedades.",
+                    member.name
+                ),
+                &[member.id],
+            ));
+            continue;
+        };
+        sources.insert(key(SourceKind::Physical, owner.object_id));
+        let record = owner.record;
+        let input = &record.input;
+        let Some(material) = project
+            .model
+            .materials
+            .iter()
+            .find(|material| material.id == input.material_id)
+        else {
+            issues.push(issue(
+                "unknown_material",
+                format!("A barra '{}' cita um material inexistente.", member.name),
+                &[member.id, input.material_id],
+            ));
+            continue;
+        };
+        sources.insert(key(SourceKind::Material, material.id));
+        let eccentricity = input.eccentricity.to_si().map_err(invalid_input)?;
+        if eccentricity.as_array().iter().any(|value| *value != 0.0) {
+            issues.push(issue(
+                "eccentric_member",
+                format!(
+                    "A barra '{}' tem excentricidade entre a linha analítica e o centroide; registre offsets rígidos explícitos em vez de presumir a transferência.",
+                    member.name
+                ),
+                &[member.id, owner.object_id],
+            ));
+            continue;
+        }
+        let behavior = record.behavior;
+        let check_centroid = input.alignment == framing::SectionAlignment::SectionOrigin;
+        let mut station_properties = Vec::new();
+        let mut failed = false;
+        for station in &input.sections {
+            sources.insert(key(SourceKind::CatalogEntry, station.section_id));
+            match section_properties(
+                &catalogue,
+                station.section_id,
+                options.formulation,
+                check_centroid,
+            ) {
+                Ok(properties) => station_properties.push((station.fraction, properties)),
+                Err((code, message)) => {
+                    issues.push(issue(
+                        code,
+                        format!("Barra '{}': {message}", member.name),
+                        &[member.id, station.section_id],
+                    ));
+                    failed = true;
+                }
+            }
+        }
+        if failed || station_properties.is_empty() {
+            if station_properties.is_empty() && !failed {
+                issues.push(issue(
+                    "missing_section",
+                    format!("A barra '{}' não tem seção.", member.name),
+                    &[member.id],
+                ));
+            }
+            continue;
+        }
+        let uniform = station_properties
+            .windows(2)
+            .all(|pair| pair[0].1 == pair[1].1);
+        let section = if input.variation == SectionVariation::Constant || uniform {
+            solver::SectionDefinition::Constant {
+                properties: station_properties[0].1,
+            }
+        } else if record.member_ids.len() == 1 {
+            solver::SectionDefinition::Variable {
+                stations: station_properties
+                    .iter()
+                    .map(|(fraction, properties)| solver::SectionStation {
+                        fraction: *fraction,
+                        properties: *properties,
+                    })
+                    .collect(),
+                interpolation: if input.variation == SectionVariation::Linear {
+                    solver::Interpolation::Linear
+                } else {
+                    solver::Interpolation::Stepped
+                },
+                subdivisions: options.variable_section_subdivisions,
+            }
+        } else {
+            issues.push(issue(
+                "variable_section_on_split_member",
+                format!(
+                    "A barra '{}' tem seção variável distribuída por vários trechos analíticos; a repartição das estações por trecho ainda não é suportada.",
+                    member.name
+                ),
+                &[member.id, owner.object_id],
+            ));
+            continue;
+        };
+        let mut releases = [[solver::EndCondition::Continuous; 6]; 2];
+        for release in state
+            .releases
+            .iter()
+            .filter(|release| release.spec.member_id == member.id)
+        {
+            let end = usize::from(release.spec.end == MemberEnd::End);
+            for (dof, condition) in release.spec.conditions.iter().enumerate() {
+                releases[end][dof] = match condition {
+                    mechanics::EndCondition::Continuous {} => solver::EndCondition::Continuous,
+                    mechanics::EndCondition::Released {} => solver::EndCondition::Released,
+                    mechanics::EndCondition::Spring { stiffness } => solver::EndCondition::Spring {
+                        stiffness_si: stiffness.si(),
+                    },
+                };
+            }
+        }
+        let mut offsets_m = [[0.0; 3]; 2];
+        if let Some(offset) = state
+            .offsets
+            .iter()
+            .find(|offset| offset.member_id == member.id)
+        {
+            offsets_m = [offset.start_m.as_array(), offset.end_m.as_array()];
+        }
+        let (Some(start), Some(end)) = (
+            positions.get(&member.start_node_id),
+            positions.get(&member.end_node_id),
+        ) else {
+            issues.push(issue(
+                "unknown_node",
+                format!("A barra '{}' cita nó inexistente.", member.name),
+                &[member.id],
+            ));
+            continue;
+        };
+        let Some(local_y) = flexible_local_y(*start, *end, offsets_m, member.local_y) else {
+            issues.push(issue(
+                "invalid_local_axis",
+                format!(
+                    "O eixo local y da barra '{}' é paralelo ao trecho flexível definido pelos offsets.",
+                    member.name
+                ),
+                &[member.id],
+            ));
+            continue;
+        };
+        let elastic = material.elastic_modulus.si();
+        members.push(solver::Member {
+            id: member.id.to_string(),
+            start_node: member.start_node_id.to_string(),
+            end_node: member.end_node_id.to_string(),
+            local_y,
+            behavior: match behavior {
+                MemberBehavior::Frame => solver::MemberBehavior::Frame,
+                MemberBehavior::AxialOnly => solver::MemberBehavior::Truss,
+            },
+            formulation: options.formulation,
+            formulation_justification: options.formulation_justification.clone(),
+            torsion: solver::TorsionModel::SaintVenant,
+            material: solver::MaterialProperties {
+                elastic_modulus_pa: elastic,
+                shear_modulus_pa: elastic / (2.0 * (1.0 + material.poisson_ratio)),
+                thermal_expansion_per_k: None,
+            },
+            section,
+            releases,
+            offsets_m,
+        });
+    }
+
+    let mut supports = Vec::new();
+    for support in &state.supports {
+        let conditions = support.spec.conditions.map(|condition| match condition {
+            mechanics::SupportCondition::Free {} => solver::SupportCondition::Free,
+            mechanics::SupportCondition::Fixed {} => solver::SupportCondition::Fixed,
+            mechanics::SupportCondition::Spring { stiffness } => solver::SupportCondition::Spring {
+                stiffness_si: stiffness.si(),
+            },
+            mechanics::SupportCondition::Unilateral { prevents, .. } => {
+                solver::SupportCondition::Unilateral {
+                    prevents_positive: prevents == ContactSense::Positive,
+                }
+            }
+        });
+        if conditions
+            .iter()
+            .any(|condition| matches!(condition, solver::SupportCondition::Unilateral { .. }))
+        {
+            issues.push(issue(
+                "unilateral_requires_pru_026",
+                format!(
+                    "O apoio '{}' é unilateral; contato exige a análise não linear da PRU-026.",
+                    support.spec.name
+                ),
+                &[support.id],
+            ));
+        }
+        supports.push(solver::Support {
+            node: support.spec.node_id.to_string(),
+            axes: match support.spec.frame {
+                RestraintFrame::Engineering {} => None,
+                RestraintFrame::Rotated { rows } => Some(rows),
+            },
+            conditions,
+        });
+    }
+
+    let mut loads = Vec::new();
+    for action in &project.model.actions {
+        sources.insert(key(SourceKind::Action, action.id));
+        let (force_n, moment_nm) =
+            force_and_couple_in_engineering(project, action).map_err(invalid_input)?;
+        loads.push(solver::Load::Nodal {
+            node: action.application_node_id.to_string(),
+            force_n,
+            moment_nm,
+        });
+    }
+    let input = solver::AnalysisInput {
+        schema_version: solver::SCHEMA_VERSION,
+        units: solver::UNITS.into(),
+        label: format!("{}@{}", project.id, project.revision),
+        nodes,
+        members,
+        supports,
+        load_cases: vec![solver::LoadCase {
+            id: ACTIONS_CASE_ID.into(),
+            loads,
+        }],
+        settings: solver::SolverSettings::default(),
+    };
+    Ok(Translation {
+        input,
+        sources,
+        issues,
+    })
+}
+
+/// O eixo y declarado projetado no plano normal ao trecho flexível (com offsets).
+fn flexible_local_y(
+    start: [f64; 3],
+    end: [f64; 3],
+    offsets: [[f64; 3]; 2],
+    local_y: [f64; 3],
+) -> Option<[f64; 3]> {
+    let axis: [f64; 3] = std::array::from_fn(|i| end[i] + offsets[1][i] - start[i] - offsets[0][i]);
+    let length = axis.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if length == 0.0 || !length.is_finite() {
+        return None;
+    }
+    let x = axis.map(|value| value / length);
+    let dot: f64 = (0..3).map(|i| x[i] * local_y[i]).sum();
+    let y: [f64; 3] = std::array::from_fn(|i| local_y[i] - dot * x[i]);
+    let norm = y.iter().map(|v| v * v).sum::<f64>().sqrt();
+    // Mesmo critério do motor: abaixo de 1e-6 o eixo é considerado paralelo.
+    (norm > 1.0e-6).then(|| y.map(|value| value / norm))
+}
+
+/// Propriedades de seção nos eixos locais: x da seção corresponde ao y local e
+/// y da seção ao z local; portanto Iy = ∫y_s² = `ixx` e Iz = ∫x_s² = `iyy`.
+fn section_properties(
+    catalogue: &ProjectCatalogue,
+    section_id: Uuid,
+    formulation: solver::Formulation,
+    check_centroid: bool,
+) -> Result<solver::SectionProperties, (&'static str, String)> {
+    let entry = catalogue
+        .latest(section_id)
+        .map_err(|_| ("unknown_section", "seção inexistente no catálogo.".into()))?;
+    let CatalogPayload::Section { shape } = &entry.payload else {
+        return Err((
+            "catalog_entry_not_section",
+            "o item de catálogo não é uma seção.".into(),
+        ));
+    };
+    let analysis = analyse_section(shape).map_err(|e| ("invalid_section", e.to_string()))?;
+    let geometry = analysis.geometry;
+    let scale = (geometry.ixx_m4 * geometry.iyy_m4).sqrt();
+    if geometry.ixy_m4.abs() > SECTION_SHAPE_TOLERANCE * scale {
+        return Err((
+            "non_principal_section",
+            "os eixos da seção não são principais (produto de inércia não nulo); flexão oblíqua acoplada não é presumida.".into(),
+        ));
+    }
+    if check_centroid
+        && geometry
+            .centroid_m
+            .iter()
+            .any(|value| value.abs() > SECTION_SHAPE_TOLERANCE * geometry.area_m2.sqrt())
+    {
+        return Err((
+            "eccentric_section",
+            "o centroide da seção não coincide com a linha analítica; registre offsets rígidos explícitos.".into(),
+        ));
+    }
+    let Some(torsion_j_m4) = analysis.torsion.j_m4 else {
+        return Err((
+            "torsion_constant_not_converged",
+            "a constante de torção da seção não convergiu; o motor não usa estimativa.".into(),
+        ));
+    };
+    let area = geometry.area_m2;
+    // Fatores de cisalhamento clássicos apenas para seções maciças; demais
+    // formas exigem área efetiva própria e Timoshenko é recusado sem ela.
+    let shear = match (formulation, shape) {
+        (solver::Formulation::Timoshenko, SectionShape::Rectangle { .. }) => Some(5.0 / 6.0 * area),
+        (solver::Formulation::Timoshenko, SectionShape::Circle { .. }) => Some(0.9 * area),
+        _ => None,
+    };
+    let (depth_y_m, depth_z_m) = match shape {
+        SectionShape::Rectangle { width_m, height_m }
+        | SectionShape::ISection {
+            width_m, height_m, ..
+        }
+        | SectionShape::Box {
+            width_m, height_m, ..
+        } => (Some(*width_m), Some(*height_m)),
+        SectionShape::Circle { diameter_m } => (Some(*diameter_m), Some(*diameter_m)),
+        SectionShape::Polygon { .. } | SectionShape::Compound { .. } => (None, None),
+    };
+    Ok(solver::SectionProperties {
+        area_m2: area,
+        iy_m4: geometry.ixx_m4,
+        iz_m4: geometry.iyy_m4,
+        torsion_j_m4,
+        shear_area_y_m2: shear,
+        shear_area_z_m2: shear,
+        depth_y_m,
+        depth_z_m,
+    })
+}
+
+fn summary(
+    result: &solver::AnalysisResult,
+    result_sha256: &str,
+    input: &solver::AnalysisInput,
+) -> InspectionPayload {
+    let solved = result.status == solver::AnalysisStatus::Solved;
+    InspectionPayload::LinearAnalysis {
+        result_sha256: result_sha256.into(),
+        input_sha256: result.input_sha256.clone(),
+        status: status_name(result.status),
+        engine: result.engine.name.clone(),
+        engine_version: result.engine.version.clone(),
+        method: result.engine.method.clone(),
+        load_cases: input.load_cases.len(),
+        nodes: input.nodes.len(),
+        members: input.members.len(),
+        free_dofs: result.dofs.free,
+        diagnostics: result.diagnostics.len(),
+        max_equilibrium_error: solved.then(|| {
+            result
+                .cases
+                .iter()
+                .map(|case| {
+                    case.equilibrium
+                        .relative_force_error
+                        .max(case.equilibrium.relative_moment_error)
+                })
+                .fold(0.0_f64, f64::max)
+                .min(1.0)
+        }),
+        condition_estimate: result.condition_estimate,
+    }
+}
+
+impl ProjectService {
+    /// Executável do motor escolhido pelo hospedeiro confiável. Nunca é parâmetro
+    /// de CLI remota ou de ferramenta MCP.
+    pub fn with_solver_worker(&self, path: impl Into<PathBuf>) -> Self {
+        let mut scoped = self.clone();
+        scoped.solver_worker = Some(path.into());
+        scoped
+    }
+
+    pub fn with_solver_limits(&self, limits: WorkerLimits) -> Self {
+        let mut scoped = self.clone();
+        scoped.solver_limits = limits;
+        scoped
+    }
+
+    /// Tradução sem cálculo, para inspeção do contrato enviado ao motor.
+    pub fn linear_analysis_input(
+        &self,
+        options: &LinearAnalysisOptions,
+    ) -> Result<Translation, AppError> {
+        self.grant.check_scope(AccessScope::Calculation)?;
+        translate(&self.read()?, options)
+    }
+
+    /// Executa a análise linear sobre a revisão informada, num processo isolado.
+    /// O modelo não é alterado; com escopo de modelo o resumo é registrado.
+    pub fn run_linear_analysis(
+        &self,
+        expected_revision: u64,
+        options: LinearAnalysisOptions,
+        cancel: &AtomicBool,
+    ) -> Result<LinearAnalysisReport, AppError> {
+        self.grant.check_scope(AccessScope::Read)?;
+        self.grant.check_scope(AccessScope::Calculation)?;
+        let project = self.read()?;
+        if project.revision != expected_revision {
+            return Err(AppError::Conflict {
+                expected: expected_revision,
+                actual: project.revision,
+            });
+        }
+        let snapshot_sha256 = model_snapshot(&project).map_err(invalid_input)?.sha256;
+        let translation = translate(&project, &options)?;
+        let mut report = LinearAnalysisReport {
+            project_id: project.id,
+            project_revision: project.revision,
+            snapshot_sha256,
+            options,
+            status: "refused_by_translation".into(),
+            translation_issues: translation.issues.clone(),
+            result: None,
+            result_sha256: None,
+            record_id: None,
+            recorded_revision: None,
+            record_note: None,
+            engineering_release: false,
+        };
+        if !translation.issues.is_empty() {
+            report.record_note =
+                Some("O modelo foi recusado antes do cálculo; nada foi registrado.".into());
+            self.store_last(&report);
+            return Ok(report);
+        }
+        let worker = match &self.solver_worker {
+            Some(path) => path.clone(),
+            None => installed_worker()?,
+        };
+        let result = run_worker(&worker, &translation.input, cancel, self.solver_limits)?;
+        let result_sha256 = hash_bytes(&serde_json::to_vec(&result)?);
+        report.status = status_name(result.status);
+        if self.grant.allows(AccessScope::Model) && self.access == AccessMode::ReadWrite {
+            let payload = summary(&result, &result_sha256, &translation.input);
+            let request = serde_json::json!({
+                "operation": "analysis.linear",
+                "input_sha256": result.input_sha256,
+                "result_sha256": result_sha256,
+            });
+            let (after, id) = self.commit_derived_result(
+                expected_revision,
+                "analysis.linear",
+                request,
+                |project| {
+                    record_linear_analysis(
+                        project,
+                        format!("Análise linear {}", report.status),
+                        payload,
+                        &translation.sources,
+                    )
+                    .map_err(invalid_input)
+                },
+            )?;
+            report.record_id = Some(id);
+            report.recorded_revision = Some(after.revision);
+        } else {
+            report.record_note = Some(
+                "Sessão sem escopo de modelo: o resumo não foi registrado no grafo de dependências; a atualidade é conferida pelo snapshot.".into(),
+            );
+        }
+        report.result_sha256 = Some(result_sha256);
+        report.result = Some(result);
+        self.store_last(&report);
+        Ok(report)
+    }
+
+    /// Último resultado calculado nesta sessão, com a indicação de atualidade
+    /// conferida contra o projeto lido agora.
+    pub fn last_linear_analysis(&self) -> Result<Option<LastLinearAnalysis>, AppError> {
+        self.grant.check_scope(AccessScope::Read)?;
+        self.grant.check_scope(AccessScope::Calculation)?;
+        let Some(report) = self
+            .last_analysis
+            .lock()
+            .map_err(|_| AppError::InvalidInput("Estado da análise indisponível.".into()))?
+            .clone()
+        else {
+            return Ok(None);
+        };
+        let project = self.read()?;
+        if project.id != report.project_id {
+            return Ok(None);
+        }
+        let current = match report.record_id {
+            Some(id) => project
+                .dependencies
+                .results
+                .iter()
+                .find(|trace| trace.id == id)
+                .is_some_and(|trace| trace.state == ResultState::Current),
+            None => {
+                report.result.is_some()
+                    && model_snapshot(&project).map_err(invalid_input)?.sha256
+                        == report.snapshot_sha256
+                    && project.revision == report.project_revision
+            }
+        };
+        Ok(Some(LastLinearAnalysis {
+            report,
+            current,
+            project_revision: project.revision,
+        }))
+    }
+
+    fn store_last(&self, report: &LinearAnalysisReport) {
+        if let Ok(mut last) = self.last_analysis.lock() {
+            *last = Some(report.clone());
+        }
+    }
+}
+
+impl From<WorkerError> for AppError {
+    fn from(error: WorkerError) -> Self {
+        AppError::Analysis(error)
+    }
+}
