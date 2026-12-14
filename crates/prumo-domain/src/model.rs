@@ -190,6 +190,9 @@ pub enum ModelEdit {
     EditReferences {
         command: crate::references::ReferenceEdit,
     },
+    EditIfc {
+        command: crate::ifc_import::IfcEdit,
+    },
     PutCatalogEntry {
         entry: crate::catalogue::CatalogEntry,
     },

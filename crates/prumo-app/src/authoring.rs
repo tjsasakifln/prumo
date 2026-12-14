@@ -231,6 +231,52 @@ impl ProjectService {
         )
     }
 
+    /// PRU-018: IFC reference sets, one source page or one element in full.
+    pub fn ifc_inspect(
+        &self,
+        source_id: Option<uuid::Uuid>,
+        guid: Option<&prumo_domain::identity::IfcGuid>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<serde_json::Value, AppError> {
+        let project = self.read()?;
+        report(
+            &project,
+            prumo_domain::ifc_import::inspect(&project, source_id, guid, offset, limit)
+                .map_err(invalid_input)?,
+        )
+    }
+
+    /// PRU-018: read-only comparison of file text with a stored reference
+    /// (or with nothing, for a first import). Same reader as the import edit.
+    pub fn ifc_diff(
+        &self,
+        source_id: Option<uuid::Uuid>,
+        content: &str,
+    ) -> Result<serde_json::Value, AppError> {
+        let project = self.read()?;
+        report(
+            &project,
+            prumo_domain::ifc_import::diff_text(&project, source_id, content)
+                .map_err(invalid_input)?,
+        )
+    }
+
+    /// PRU-018: dry run of a promotion; the project is not written.
+    pub fn ifc_promotion_preview(
+        &self,
+        source_id: uuid::Uuid,
+        items: Vec<prumo_domain::ifc_import::PromotionItem>,
+        connection: Option<prumo_domain::ifc_import::ConnectionRule>,
+    ) -> Result<serde_json::Value, AppError> {
+        let project = self.read()?;
+        report(
+            &project,
+            prumo_domain::ifc_import::preview_promotion(&project, source_id, items, connection)
+                .map_err(invalid_input)?,
+        )
+    }
+
     pub fn view_report(&self) -> Result<ViewReport, AppError> {
         let project = self.visible_project()?;
         let mut state = self.view_state.lock().map_err(|_| {

@@ -112,6 +112,7 @@ fn active_values(project: &Project) -> Result<BTreeMap<Uuid, serde_json::Value>,
     values.extend(crate::patterns::active_values(project)?);
     values.extend(crate::review::active_values(project)?);
     values.extend(crate::references::active_values(project)?);
+    values.extend(crate::ifc_import::active_values(project)?);
     for (id, versions) in crate::catalogue::project_catalogue(project)?.entries {
         if let Some(version) = versions.last() {
             values.insert(
@@ -192,6 +193,9 @@ fn edit_inner(
         }
         ModelEdit::EditReferences { command } => {
             crate::references::apply(project, command, actor, revision)?;
+        }
+        ModelEdit::EditIfc { command } => {
+            crate::ifc_import::apply(project, command, actor, revision)?;
         }
         ModelEdit::PutCatalogEntry { entry } => {
             crate::catalogue::put_entry(project, entry, actor, revision)?;

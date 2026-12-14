@@ -170,6 +170,11 @@ impl ProjectGrant {
             } => self.check_discipline(Discipline::Structure),
             // References are shared context for every discipline.
             ModelEdit::EditReferences { .. } => self.check_all_disciplines(),
+            // A reference set may carry every discipline; promotion creates structure only.
+            ModelEdit::EditIfc {
+                command: prumo_domain::ifc_import::IfcEdit::Promote { .. },
+            } => self.check_discipline(Discipline::Structure),
+            ModelEdit::EditIfc { .. } => self.check_all_disciplines(),
             ModelEdit::AddPhysical { discipline, .. }
             | ModelEdit::AddNetwork { discipline, .. } => self.check_discipline(*discipline),
             ModelEdit::SetPhysicalGeometry { object_id, .. }

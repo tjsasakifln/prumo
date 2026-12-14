@@ -22,6 +22,7 @@ mod viewport;
 pub use viewport::ViewportView;
 pub mod assemblies;
 pub mod framing;
+pub mod ifc;
 pub mod layout;
 pub mod mechanics;
 pub mod patterns;
@@ -30,6 +31,7 @@ pub mod review;
 pub mod surfaces;
 use assemblies::AssemblyPanel;
 use framing::FramingPanel;
+use ifc::IfcPanel;
 use layout::LayoutPanel;
 use mechanics::MechanicsPanel;
 use patterns::PatternsPanel;
@@ -119,6 +121,8 @@ pub enum UiAction {
             prumo_domain::catalogue::PhysicalValue,
         >,
     ),
+    /// Host reads the IFC file chosen on the local computer (PRU-018).
+    LoadIfcFile(String),
     Open(String),
     Refresh,
     RefreshRegistry,
@@ -149,6 +153,7 @@ pub struct ProjectView {
     pub patterns: PatternsPanel,
     pub review: ReviewPanel,
     pub references: ReferencePanel,
+    pub ifc: IfcPanel,
     pub transactions: TransactionView,
     pub geometry: GeometryView,
     pub catalogue: CatalogueView,
@@ -181,6 +186,7 @@ impl Default for ProjectView {
             patterns: PatternsPanel::default(),
             review: ReviewPanel::default(),
             references: ReferencePanel::default(),
+            ifc: IfcPanel::default(),
             transactions: TransactionView::default(),
             geometry: GeometryView::default(),
             catalogue: CatalogueView::default(),
@@ -317,6 +323,7 @@ impl ProjectView {
                 ui.add_enabled_ui(selected, |ui| self.mechanics.show(ui, project, &mut actions));
                 ui.add_enabled_ui(selected, |ui| self.patterns.show(ui, project, &mut actions));
                 ui.add_enabled_ui(selected, |ui| self.review.show(ui, project, &mut actions));
+                ui.add_enabled_ui(selected, |ui| self.ifc.show(ui, project, &mut actions));
                 ui.add_enabled_ui(selected, |ui| self.model.show(ui, project, &mut actions));
                 ui.separator();
                 ui.heading("Objetos do projeto");

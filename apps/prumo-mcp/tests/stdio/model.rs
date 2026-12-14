@@ -191,6 +191,7 @@ async fn ui_visual_object_then_real_mcp_typed_model_links_actions_and_restart() 
             "disconnect_ports",
             "edit_assemblies",
             "edit_framing",
+            "edit_ifc",
             "edit_layout",
             "edit_mechanics",
             "edit_patterns",

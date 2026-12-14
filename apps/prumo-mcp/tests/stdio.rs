@@ -25,6 +25,8 @@ const BINARY: &str = env!("CARGO_BIN_EXE_prumo-mcp");
 mod access_tests;
 #[path = "stdio/authoring.rs"]
 mod authoring_tests;
+#[path = "stdio/ifc.rs"]
+mod ifc_tests;
 #[path = "stdio/mechanics.rs"]
 mod mechanics_tests;
 #[path = "stdio/model.rs"]
@@ -121,6 +123,9 @@ fn assert_default_tool_catalog(value: &Value, writable: bool) {
         "prumo.mechanics.inspect",
         "prumo.patterns.inspect",
         "prumo.review.inspect",
+        "prumo.ifc.inspect",
+        "prumo.ifc.diff",
+        "prumo.ifc.promote_preview",
         "prumo.access.read",
         "prumo.catalogue.material",
         "prumo.catalogue.read",

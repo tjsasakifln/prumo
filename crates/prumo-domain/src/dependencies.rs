@@ -39,6 +39,7 @@ pub enum SourceKind {
     ParametricSet,
     ReviewAcknowledgement,
     DrawingReference,
+    IfcReference,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
