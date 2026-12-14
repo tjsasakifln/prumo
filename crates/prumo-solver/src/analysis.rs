@@ -1,6 +1,7 @@
 //! Validation, discretization, degree numbering, sparse assembly, solution,
 //! reactions, equilibrium and member force recovery.
 use crate::contract::*;
+use crate::coupling::{ConstraintForce, CouplingReport, DofRef, SubstructureReport};
 use crate::element::{AssembledBar, BarSegment, Element, End, Kind, Props, SpanLoad, loads_before};
 use crate::shell::ShellElement;
 use crate::shell_analysis;
@@ -29,6 +30,8 @@ pub fn engine_identity() -> EngineIdentity {
             "bar.frame.euler_bernoulli.v1".into(),
             "bar.frame.timoshenko.v1".into(),
             "bar.truss.v1".into(),
+            "constraint.master_slave.exact.v1".into(),
+            "condensation.static.v1".into(),
             "shell.flat.mitc4.v1".into(),
             "shell.flat.full_integration_locking_study.v1".into(),
         ],
@@ -53,6 +56,7 @@ fn diagnostic(severity: Severity, code: &str, message: String) -> Diagnostic {
         node: None,
         member: None,
         dof: None,
+        constraint: None,
         mode: Vec::new(),
     }
 }
@@ -87,6 +91,7 @@ fn empty_result(input: &AnalysisInput) -> AnalysisResult {
         max_pivot_ratio: None,
         diagnostics: Vec::new(),
         cases: Vec::new(),
+        coupling: None,
         shell_mesh: None,
         engineering_release: false,
     }
@@ -551,6 +556,7 @@ pub fn validate(input: &AnalysisInput) -> Vec<Diagnostic> {
             );
         }
     }
+    crate::constraints::validate(input, &mut out);
     out
 }
 
@@ -1071,6 +1077,8 @@ enum Slot {
     Inactive,
     Free(usize),
     Prescribed(usize),
+    /// Eliminated by a multipoint constraint (PRU-024).
+    Dependent(usize),
 }
 
 fn solve(
@@ -1119,11 +1127,38 @@ fn solve(
             }
         }
     }
+    // Multipoint constraints (PRU-024): checked before numbering; dependent
+    // degrees and the degrees they reference are activated one by one.
+    let plan = if input.coupling.is_empty() {
+        crate::constraints::Plan::default()
+    } else {
+        match crate::constraints::plan(input, &node_index, diagnostics) {
+            Some(plan) => plan,
+            None => return AnalysisStatus::Refused,
+        }
+    };
+    let mut dof_active: Vec<[bool; 6]> = active
+        .iter()
+        .map(|groups| std::array::from_fn(|dof| groups[dof / 3]))
+        .collect();
+    for ((node, dof), (_, terms)) in &plan.dependents {
+        dof_active[*node][*dof] = true;
+        for ((master, component), _) in terms {
+            if frames[*master] == Matrix3::identity() {
+                dof_active[*master][*component] = true;
+            } else {
+                let group = component / 3;
+                for k in 0..3 {
+                    dof_active[*master][3 * group + k] = true;
+                }
+            }
+        }
+    }
     // Restraints and springs on inactive groups have no effect: warn, never activate.
     for support in &input.supports {
         let i = node_index[support.node.as_str()];
         for dof in 0..6 {
-            if support.conditions[dof] == SupportCondition::Fixed && !active[i][dof / 3] {
+            if support.conditions[dof] == SupportCondition::Fixed && !dof_active[i][dof] {
                 diagnostics.push(Diagnostic {
                     node: Some(support.node.clone()),
                     dof: Some(DOF_LABELS[dof].into()),
@@ -1133,14 +1168,17 @@ fn solve(
         }
     }
     let mut slots = vec![[Slot::Inactive; 6]; node_count];
-    let (mut free, mut prescribed, mut inactive) = (0, 0, 0);
+    let (mut free, mut prescribed, mut inactive, mut dependent) = (0, 0, 0, 0);
     for i in 0..node_count {
         for dof in 0..6 {
-            if !active[i][dof / 3] {
+            if !dof_active[i][dof] {
                 inactive += 1;
                 continue;
             }
-            slots[i][dof] = if conditions[i][dof] == SupportCondition::Fixed {
+            slots[i][dof] = if plan.dependents.contains_key(&(i, dof)) {
+                dependent += 1;
+                Slot::Dependent(dependent - 1)
+            } else if conditions[i][dof] == SupportCondition::Fixed {
                 prescribed += 1;
                 Slot::Prescribed(prescribed - 1)
             } else {
@@ -1159,6 +1197,24 @@ fn solve(
         profile_entries: 0,
         estimated_memory_bytes: 0,
     };
+    if dependent > 0 {
+        diagnostics.push(diagnostic(Severity::Information, "constraints_applied", format!("{dependent} graus dependentes eliminados por vínculos multiponto (transformação exata mestre–escravo, sem penalidade).")));
+    }
+    for (i, groups) in dof_active.iter().enumerate().take(model.user_nodes) {
+        for (g, name) in [(0, "translações"), (1, "rotações")] {
+            let part = &groups[3 * g..3 * g + 3];
+            if part.iter().any(|a| *a) && !part.iter().all(|a| *a) {
+                let missing: Vec<&str> = (0..3)
+                    .filter(|k| !part[*k])
+                    .map(|k| DOF_LABELS[3 * g + k])
+                    .collect();
+                diagnostics.push(Diagnostic {
+                    node: Some(model.labels[i].clone()),
+                    ..diagnostic(Severity::Information, "partially_active_dofs", format!("Nó '{}': só parte das {name} participa do modelo (por vínculo); {} não pertence(m) ao modelo e é(são) informado(s) como zero, sem valor calculado.", model.labels[i], missing.join(", ")))
+                });
+            }
+        }
+    }
     if inactive > 0 {
         diagnostics.push(diagnostic(Severity::Information, "inactive_dofs_eliminated", format!("{inactive} graus sem elemento (por exemplo, rotações de nós só de treliça) foram eliminados da numeração, sem molas artificiais.")));
     }
@@ -1174,7 +1230,8 @@ fn solve(
             {
                 let i = node_index[node.as_str()];
                 for (group, values) in [(0, force_n), (1, moment_nm)] {
-                    if !active[i][group] && values.iter().any(|v| *v != 0.0) {
+                    let local = frames[i] * Vector3::from(*values);
+                    if (0..3).any(|k| !dof_active[i][3 * group + k] && local[k] != 0.0) {
                         refused = true;
                         diagnostics.push(error_node("load_on_inactive_dof", node, format!("Caso '{}': {} aplicado no nó '{node}', que não tem rigidez {} (grau eliminado).", case.id, if group == 0 { "força" } else { "momento" }, if group == 0 { "translacional" } else { "rotacional" })));
                     }
@@ -1209,9 +1266,41 @@ fn solve(
     let global_index = |slot: Slot| match slot {
         Slot::Free(k) => Some(k),
         Slot::Prescribed(k) => Some(free + k),
+        Slot::Dependent(k) => Some(total + k),
         Slot::Inactive => None,
     };
-    let mut full = SymmetricTriplets::new(total);
+    // Rows of T for the dependent equations, on independent equations.
+    let transformation = crate::constraints::Transformation {
+        independent: total,
+        dependent: {
+            let mut rows = vec![Vec::new(); dependent];
+            for ((node, dof), (_, terms)) in &plan.dependents {
+                let Slot::Dependent(k) = slots[*node][*dof] else {
+                    continue;
+                };
+                let mut row: BTreeMap<usize, f64> = BTreeMap::new();
+                for ((master, component), c) in terms {
+                    // Global component e of the master from its frame dofs: u_e = Σ_k B[k][e]·q_k.
+                    let group = component / 3;
+                    for k in 0..3 {
+                        let b = frames[*master][(k, component % 3)];
+                        if b == 0.0 {
+                            continue;
+                        }
+                        if let Some(g) =
+                            global_index(slots[*master][3 * group + k]).filter(|g| *g < total)
+                        {
+                            *row.entry(g).or_insert(0.0) += c * b;
+                        }
+                    }
+                }
+                row.retain(|_, c| *c != 0.0);
+                rows[k] = row.into_iter().collect();
+            }
+            rows
+        },
+    };
+    let mut full = SymmetricTriplets::new(total + dependent);
     let frame_block = |nodes: &[usize]| {
         let mut b = DMatrix::zeros(6 * nodes.len(), 6 * nodes.len());
         for (k, node) in nodes.iter().enumerate() {
@@ -1258,6 +1347,14 @@ fn solve(
             }
         }
     }
+    // Exact elimination K* = Tᵀ·K·T; `full_ext` keeps the extended matrix for
+    // the constraint forces and the strain energy.
+    let full_ext = full;
+    let full = if dependent > 0 {
+        transformation.matrix(&full_ext)
+    } else {
+        full_ext.clone()
+    };
     let mut kff = SymmetricTriplets::new(free);
     for (r, c, v) in full.entries() {
         if r < free && c < free {
@@ -1285,7 +1382,7 @@ fn solve(
     let mut equation_owner = vec![(0usize, 0usize); total];
     for (i, node_slots) in slots.iter().enumerate() {
         for (dof, slot) in node_slots.iter().enumerate() {
-            if let Some(g) = global_index(*slot) {
+            if let Some(g) = global_index(*slot).filter(|g| *g < total) {
                 equation_owner[g] = (i, dof);
             }
         }
@@ -1346,6 +1443,7 @@ fn solve(
                     node: Some(node),
                     member: None,
                     dof: Some(dof),
+                    constraint: None,
                     mode,
                 });
             }
@@ -1369,11 +1467,161 @@ fn solve(
     if cancel.load(Ordering::Acquire) {
         return AnalysisStatus::Cancelled;
     }
+    // Diaphragm reports: flexibility of the master in (ux, uy, rz).
+    if !input.coupling.is_empty() {
+        let reports = plan
+            .diaphragms
+            .iter()
+            .map(|d| {
+                let m = d.master;
+                let equations: Option<Vec<usize>> = (frames[m] == Matrix3::identity())
+                    .then(|| {
+                        [0, 1, 5]
+                            .iter()
+                            .map(|dof| match slots[m][*dof] {
+                                Slot::Free(k) => Some(k),
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                    .flatten();
+                let flexibility = equations.map(|eqs| {
+                    let mut f = [[0.0; 3]; 3];
+                    for (j, eq) in eqs.iter().enumerate() {
+                        let mut unit = vec![0.0; free];
+                        unit[*eq] = 1.0;
+                        let u = factor.solve(&unit);
+                        for (i, row) in eqs.iter().enumerate() {
+                            f[i][j] = u[*row];
+                        }
+                    }
+                    f
+                });
+                crate::constraints::report_diaphragm(
+                    d,
+                    model.positions[m],
+                    flexibility,
+                    diagnostics,
+                )
+            })
+            .collect();
+        result.coupling = Some(CouplingReport {
+            method: "Eliminação mestre–escravo exata: u = T·q, K* = Tᵀ·K·T, F* = Tᵀ·F; sem penalidade nem rigidez artificial.".into(),
+            dependent_dofs: dependent,
+            diaphragms: reports,
+            substructures: Vec::new(),
+            retained_equations: None,
+        });
+    }
+    // Static condensation of subsystems (superelements), when declared.
+    let condensed = if input.coupling.substructures.is_empty() {
+        None
+    } else {
+        let mut groups = Vec::new();
+        for sub in &input.coupling.substructures {
+            let group: Vec<usize> = sub
+                .internal_nodes
+                .iter()
+                .flat_map(|n| slots[node_index[n.as_str()]])
+                .filter_map(|slot| match slot {
+                    Slot::Free(k) => Some(k),
+                    _ => None,
+                })
+                .collect();
+            if group.is_empty() {
+                diagnostics.push(Diagnostic {
+                    constraint: Some(sub.id.clone()),
+                    ..diagnostic(
+                        Severity::Error,
+                        "substructure_without_free_equations",
+                        format!(
+                            "Subsistema '{}': os nós internos não têm equações livres a condensar.",
+                            sub.id
+                        ),
+                    )
+                });
+                return AnalysisStatus::Refused;
+            }
+            groups.push(group);
+        }
+        match crate::condensation::Condensed::new(
+            &kff,
+            &groups,
+            settings.pivot_tolerance,
+            settings.max_memory_bytes,
+            cancel,
+        ) {
+            Ok(condensed) => {
+                let boundaries = condensed.boundaries();
+                if let Some(report) = result.coupling.as_mut() {
+                    report.retained_equations = Some(condensed.retained.len());
+                    report.substructures = input
+                        .coupling
+                        .substructures
+                        .iter()
+                        .zip(&groups)
+                        .zip(boundaries)
+                        .map(|((sub, group), boundary)| SubstructureReport {
+                            id: sub.id.clone(),
+                            internal_equations: group.len(),
+                            boundary: boundary
+                                .iter()
+                                .map(|eq| {
+                                    let (node, dof) = describe(*eq);
+                                    DofRef { node, dof }
+                                })
+                                .collect(),
+                        })
+                        .collect();
+                }
+                diagnostics.push(diagnostic(Severity::Information, "static_condensation", format!("{} subsistema(s) condensado(s) sobre {} equações de contorno; deslocamentos internos recuperados e resíduo conferido no sistema completo.", groups.len(), condensed.retained.len())));
+                Some(condensed)
+            }
+            Err(crate::condensation::CondensationError::Cancelled) => {
+                return AnalysisStatus::Cancelled;
+            }
+            Err(crate::condensation::CondensationError::Memory(bytes)) => {
+                diagnostics.push(diagnostic(
+                    Severity::Error,
+                    "memory_limit_exceeded",
+                    format!(
+                        "A condensação exige cerca de {bytes} bytes, acima do limite de {} bytes.",
+                        settings.max_memory_bytes
+                    ),
+                ));
+                return AnalysisStatus::LimitExceeded;
+            }
+            Err(crate::condensation::CondensationError::Coupled { a, b, equations }) => {
+                let (node_a, dof_a) = describe(equations.0);
+                let (node_b, _) = describe(equations.1);
+                diagnostics.push(Diagnostic {
+                    node: Some(node_a.clone()),
+                    dof: Some(dof_a),
+                    constraint: Some(input.coupling.substructures[a].id.clone()),
+                    ..diagnostic(Severity::Error, "substructures_coupled", format!("Os subsistemas '{}' e '{}' estão ligados diretamente (nós '{node_a}' e '{node_b}'); declare-os como um só subsistema ou mantenha o nó de ligação no contorno.", input.coupling.substructures[a].id, input.coupling.substructures[b].id))
+                });
+                return AnalysisStatus::Refused;
+            }
+            Err(crate::condensation::CondensationError::Singular {
+                subsystem,
+                equation,
+            }) => {
+                let (node, dof) = describe(equation);
+                diagnostics.push(Diagnostic {
+                    node: Some(node.clone()),
+                    dof: Some(dof.clone()),
+                    constraint: subsystem.map(|s| input.coupling.substructures[s].id.clone()),
+                    ..diagnostic(Severity::Error, "substructure_singular", format!("Pivô nulo na condensação, nó '{node}', grau {dof}; nenhum resultado foi produzido."))
+                });
+                return AnalysisStatus::SingularMechanism;
+            }
+        }
+    };
     // Load vectors and solution per case.
     let norm_k = kff.norm_inf();
     let mut cases = Vec::new();
     for (case_index, case) in input.load_cases.iter().enumerate() {
-        let mut load = vec![0.0; total];
+        let mut load = vec![0.0; total + dependent];
         let mut imposed = vec![0.0; prescribed];
         for item in &case.loads {
             match item {
@@ -1417,6 +1665,10 @@ fn solve(
                 }
             }
         }
+        // Loads on dependent degrees are transferred to the independent ones
+        // (force and moment equivalent): F* = Tᵀ·F.
+        let load_ext = load;
+        let load = transformation.vector(&load_ext);
         let mut rhs: Vec<f64> = load[..free].to_vec();
         if imposed.iter().any(|v| *v != 0.0) {
             for (r, c, v) in full.entries() {
@@ -1428,7 +1680,15 @@ fn solve(
         if let Some(system) = capture.as_mut() {
             system.rhs.push(rhs.clone());
         }
-        let u = factor.solve(&rhs);
+        let mut condensed_work = None;
+        let u = match &condensed {
+            Some(condensed) => {
+                let solution = condensed.solve(&rhs);
+                condensed_work = Some(solution.work);
+                solution.displacement
+            }
+            None => factor.solve(&rhs),
+        };
         let ku = kff.multiply(&u);
         let residual = ku
             .iter()
@@ -1452,9 +1712,10 @@ fn solve(
             ));
             return AnalysisStatus::IllConditioned;
         }
-        let mut displacement = vec![0.0; total];
-        displacement[..free].copy_from_slice(&u);
-        displacement[free..].copy_from_slice(&imposed);
+        let mut independent = vec![0.0; total];
+        independent[..free].copy_from_slice(&u);
+        independent[free..].copy_from_slice(&imposed);
+        let displacement = transformation.expand(&independent);
         // Reactions at prescribed dofs: R = K u − F (node frame), springs: −k u.
         let mut reaction_frame = vec![[0.0; 6]; node_count];
         let mut has_reaction = vec![false; node_count];
@@ -1477,6 +1738,10 @@ fn solve(
                         }
                         (Slot::Free(k), SupportCondition::Spring { stiffness_si }) => {
                             reaction_frame[i][dof] = -stiffness_si * u[k];
+                            has_reaction[i] = true;
+                        }
+                        (Slot::Dependent(k), SupportCondition::Spring { stiffness_si }) => {
+                            reaction_frame[i][dof] = -stiffness_si * displacement[total + k];
                             has_reaction[i] = true;
                         }
                         _ => {}
@@ -1504,8 +1769,14 @@ fn solve(
                 let v = node_displacement(i);
                 NodeDisplacement {
                     node: model.labels[i].clone(),
-                    translation_m: active[i][0].then_some([v[0], v[1], v[2]]),
-                    rotation_rad: active[i][1].then_some([v[3], v[4], v[5]]),
+                    translation_m: dof_active[i][..3]
+                        .iter()
+                        .any(|a| *a)
+                        .then_some([v[0], v[1], v[2]]),
+                    rotation_rad: dof_active[i][3..]
+                        .iter()
+                        .any(|a| *a)
+                        .then_some([v[3], v[4], v[5]]),
                 }
             })
             .collect();
@@ -1594,7 +1865,7 @@ fn solve(
         for node_slots in &slots {
             for (dof, slot) in node_slots.iter().enumerate() {
                 if let Some(g) = global_index(*slot) {
-                    equivalent[dof / 3] += load[g].abs();
+                    equivalent[dof / 3] += load_ext[g].abs();
                 }
             }
         }
@@ -1609,6 +1880,25 @@ fn solve(
         if !equilibrium.passed {
             diagnostics.push(diagnostic(Severity::Error, "equilibrium_not_satisfied", format!("Caso '{}': desequilíbrio relativo de força {:.3e} e de momento {:.3e}, acima de {:.1e}.", case.id, equilibrium.relative_force_error, equilibrium.relative_moment_error, settings.equilibrium_tolerance)));
             return AnalysisStatus::IllConditioned;
+        }
+        // Internal forces of the constraints, r = K·u − F at the dependent
+        // equations (global axes: dependent nodes have no rotated support), and
+        // the strain energy ½·uᵀ·K·u of the extended system.
+        let k_ext_u = full_ext.multiply(&displacement);
+        let strain_energy = 0.5
+            * k_ext_u
+                .iter()
+                .zip(&displacement)
+                .map(|(a, b)| a * b)
+                .sum::<f64>();
+        let mut constraint_forces: BTreeMap<(String, usize), [f64; 6]> = BTreeMap::new();
+        for ((node, dof), (constraint, _)) in &plan.dependents {
+            if let Slot::Dependent(k) = slots[*node][*dof] {
+                let g = total + k;
+                constraint_forces
+                    .entry((constraint.clone(), *node))
+                    .or_insert([0.0; 6])[*dof] = k_ext_u[g] - load_ext[g];
+            }
         }
         let external_work_j = 0.5 * u.iter().zip(&rhs).map(|(a, b)| a * b).sum::<f64>();
         let (shells, shell_nodes, shell_regions) = if model.shells.is_empty() {
@@ -1627,6 +1917,62 @@ fn solve(
                 diagnostics.push(diagnostic(Severity::Warning, "shear_locking_suspected", format!("Caso '{}', região '{}': energia de cisalhamento transversal {:.3e} J é {:.0} % da energia de flexão e cisalhamento numa região delgada; há indício de travamento. Resultados da região não são aceitáveis.", case.id, region.region, region.shear_energy_j, 100.0 * region.shear_energy_j / (region.bending_energy_j + region.shear_energy_j))));
             }
         }
+        // Flexible and semi-rigid floors: distortion relative to the rigid motion.
+        for (k, d) in plan.diaphragms.iter().enumerate() {
+            if d.kind == crate::coupling::DiaphragmKind::Rigid {
+                continue;
+            }
+            let points: Vec<Vector3<f64>> =
+                d.node_indices.iter().map(|i| model.positions[*i]).collect();
+            let moved: Vec<[f64; 2]> = d
+                .node_indices
+                .iter()
+                .map(|i| {
+                    let v = node_displacement(*i);
+                    [v[0], v[1]]
+                })
+                .collect();
+            let distortion = crate::constraints::in_plane_distortion(&case.id, &points, &moved);
+            let limit = d
+                .in_plane
+                .as_ref()
+                .map_or(crate::constraints::DEFAULT_DISTORTION_LIMIT, |p| {
+                    p.max_deformation_ratio
+                });
+            let (severity, code) = if distortion.ratio > limit {
+                (Severity::Warning, "rigid_hypothesis_would_hide_deformation")
+            } else {
+                (Severity::Information, "in_plane_distortion")
+            };
+            let mut message = diagnostic(
+                severity,
+                code,
+                format!(
+                    "Caso '{}', diafragma '{}': deslocamento no plano até {:.3e} m e afastamento máximo {:.3e} m do melhor movimento rígido (razão {:.3}, limite {:.3}).{}",
+                    case.id,
+                    d.id,
+                    distortion.max_in_plane_displacement_m,
+                    distortion.max_deviation_from_rigid_m,
+                    distortion.ratio,
+                    limit,
+                    if distortion.ratio > limit {
+                        " Um diafragma rígido eliminaria essa deformação."
+                    } else {
+                        ""
+                    }
+                ),
+            );
+            message.constraint = Some(d.id.clone());
+            message.node = Some(d.master_label.clone());
+            diagnostics.push(message);
+            if let Some(report) = result
+                .coupling
+                .as_mut()
+                .and_then(|c| c.diaphragms.get_mut(k))
+            {
+                report.in_plane_distortion.push(distortion);
+            }
+        }
         cases.push(CaseResult {
             id: case.id.clone(),
             displacements,
@@ -1634,6 +1980,17 @@ fn solve(
             members,
             equilibrium,
             relative_residual,
+            strain_energy_j: Some(strain_energy),
+            condensed_work_j: condensed_work,
+            constraint_forces: constraint_forces
+                .into_iter()
+                .map(|((constraint, node), v)| ConstraintForce {
+                    constraint,
+                    node: model.labels[node].clone(),
+                    force_n: [v[0], v[1], v[2]],
+                    moment_nm: [v[3], v[4], v[5]],
+                })
+                .collect(),
             external_work_j,
             shells,
             shell_nodes,

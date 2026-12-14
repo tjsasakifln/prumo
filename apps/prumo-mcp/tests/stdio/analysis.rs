@@ -15,7 +15,7 @@ fn material(modulus_gpa: f64) -> Value {
 }
 
 /// Balanço de 4 m, seção 0,2 x 0,4 m, carga de 10 kN na ponta.
-fn cantilever(path: &Path) -> (ProjectService, Uuid, Uuid) {
+pub(crate) fn cantilever(path: &Path) -> (ProjectService, Uuid, Uuid) {
     let host = ProjectService::open(path, AccessMode::ReadWrite, "ui").unwrap();
     let project = host.create("Balanço MCP", LengthUnit::Metre).unwrap();
     let project = edit(
@@ -190,7 +190,7 @@ async fn analysis_tools_require_calculation_and_match_the_ui_service() {
 
 /// PRU-023: laje 4 x 4 m, 0,20 m, sobre quatro pilares 0,3 x 0,3 m de 3 m
 /// engastados na base, com 10 kN verticais no topo do pilar da origem.
-fn slab_on_columns(path: &Path) -> (ProjectService, Uuid) {
+pub(crate) fn slab_on_columns(path: &Path) -> (ProjectService, Uuid) {
     let host = ProjectService::open(path, AccessMode::ReadWrite, "ui").unwrap();
     let project = host.create("Laje MCP", LengthUnit::Metre).unwrap();
     let project = edit(
@@ -444,7 +444,7 @@ async fn shell_analysis_and_mesh_study_run_through_mcp_like_the_ui_service() {
 }
 
 /// Folhas do JSON com a chave de campo (sem índices): número ou texto.
-fn flatten(key: &str, value: &Value, out: &mut Vec<(String, Result<f64, String>)>) {
+pub(crate) fn flatten(key: &str, value: &Value, out: &mut Vec<(String, Result<f64, String>)>) {
     match value {
         Value::Object(map) => {
             for (name, item) in map {

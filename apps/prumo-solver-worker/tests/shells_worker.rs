@@ -90,6 +90,7 @@ fn plate() -> AnalysisInput {
         }],
         settings: SolverSettings::default(),
         shells,
+        coupling: Default::default(),
     }
 }
 

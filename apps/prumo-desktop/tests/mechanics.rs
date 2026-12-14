@@ -143,3 +143,67 @@ fn support_template_release_and_duplicate_hinge_are_visible_in_the_form() {
         mechanics::state(&project).unwrap()
     );
 }
+
+/// PRU-024: diafragma pelo formulário real, gravado pelo serviço, listado e
+/// retirado; a hipótese persiste ao reabrir o projeto.
+#[test]
+fn diaphragm_form_applies_lists_persists_and_removes_the_floor() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("diaphragm.prumo");
+    setup(&path);
+    let mut ui = harness(path.clone());
+    click(&mut ui, "Apoios, liberações e molas");
+    click(&mut ui, "Nó do apoio");
+    click(&mut ui, "B1");
+    click(&mut ui, "Modelo engaste");
+    text(&mut ui, "Nome do apoio", "Engaste B1");
+    text(&mut ui, "Justificativa do apoio", "Bloco rígido.");
+    click(&mut ui, "Aplicar apoio");
+    assert!(!ui.state().view.is_error, "{}", ui.state().view.notice);
+    // Sem mestre: o formulário explica e nada é gravado.
+    let before = ui.state().project.as_ref().unwrap().revision;
+    click(&mut ui, "Aplicar diafragma");
+    assert_eq!(ui.state().project.as_ref().unwrap().revision, before);
+    assert!(
+        ui.query_by_label("Selecione o nó mestre do diafragma.")
+            .is_some()
+    );
+    click(&mut ui, "Rígido");
+    text(&mut ui, "Nome do diafragma", "Piso 1");
+    click(&mut ui, "Nó mestre do diafragma");
+    click(&mut ui, "T1");
+    text(
+        &mut ui,
+        "Justificativa do diafragma",
+        "Laje maciça contínua sem aberturas.",
+    );
+    click(&mut ui, "Aplicar diafragma");
+    assert!(!ui.state().view.is_error, "{}", ui.state().view.notice);
+    let project = ui.state().project.clone().unwrap();
+    let state = mechanics::state(&project).unwrap();
+    assert_eq!(state.diaphragms.len(), 1);
+    let floor = &state.diaphragms[0].spec;
+    assert_eq!(floor.kind, mechanics::DiaphragmKind::Rigid);
+    // T2 é o único outro nó na cota do mestre.
+    let t2 = project
+        .model
+        .analytical_nodes
+        .iter()
+        .find(|n| n.name == "T2")
+        .unwrap()
+        .id;
+    assert_eq!(floor.node_ids, vec![t2]);
+    assert!(
+        ui.query_by_label("Diafragma Piso 1 (rígido, 1 nós): Laje maciça contínua sem aberturas.")
+            .is_some()
+    );
+    // Reaberto por outro processo: a hipótese persiste com a justificativa.
+    let reopened = ProjectService::open(&path, AccessMode::ReadOnly, "auditor")
+        .unwrap()
+        .read()
+        .unwrap();
+    assert_eq!(mechanics::state(&reopened).unwrap().diaphragms.len(), 1);
+    click(&mut ui, "Retirar diafragma Piso 1");
+    let project = ui.state().project.clone().unwrap();
+    assert!(mechanics::state(&project).unwrap().diaphragms.is_empty());
+}

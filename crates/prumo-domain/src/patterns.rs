@@ -1061,6 +1061,35 @@ fn copy_set(
             ));
         }
     }
+    // Floor diaphragms and multipoint equations are not copied: a copied level
+    // needs its own master node and justification (PRU-024).
+    for diaphragm in &hypotheses.diaphragms {
+        if diaphragm
+            .spec
+            .node_ids
+            .iter()
+            .chain([&diaphragm.spec.master_node_id])
+            .any(|n| transform.node_map.contains_key(n))
+        {
+            notes.push(format!(
+                "Diafragma '{}' não copiado: registre o diafragma do nível copiado com seu próprio mestre.",
+                diaphragm.spec.name
+            ));
+        }
+    }
+    for equation in &hypotheses.equations {
+        if equation
+            .spec
+            .terms
+            .iter()
+            .any(|t| transform.node_map.contains_key(&t.node_id))
+        {
+            notes.push(format!(
+                "Equação de vínculo '{}' não copiada: registre-a no elemento copiado.",
+                equation.spec.name
+            ));
+        }
+    }
     for offset in &hypotheses.offsets {
         if let Some(member) = member_map.get(&offset.member_id) {
             let metres = |p: Point3| PointInput {
@@ -1086,7 +1115,9 @@ fn copy_set(
             MechanicsEdit::PutSupport { id, .. }
             | MechanicsEdit::PutRelease { id, .. }
             | MechanicsEdit::PutRigidLink { id, .. }
-            | MechanicsEdit::PutOffset { id, .. } => *id,
+            | MechanicsEdit::PutOffset { id, .. }
+            | MechanicsEdit::PutDiaphragm { id, .. }
+            | MechanicsEdit::PutConstraintEquation { id, .. } => *id,
             MechanicsEdit::Remove { .. } => unreachable!(),
         };
         mechanics::apply(project, edit, actor, revision)?;
