@@ -468,6 +468,7 @@ pub fn translate(
             loads,
         }],
         settings: solver::SolverSettings::default(),
+        coupling: Default::default(),
     };
     Ok(Translation {
         input,

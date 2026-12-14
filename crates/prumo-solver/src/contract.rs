@@ -26,6 +26,9 @@ pub struct AnalysisInput {
     pub supports: Vec<Support>,
     pub load_cases: Vec<LoadCase>,
     pub settings: SolverSettings,
+    /// Constraints, diaphragms and substructures (PRU-024).
+    #[serde(default, skip_serializing_if = "crate::coupling::Coupling::is_empty")]
+    pub coupling: crate::coupling::Coupling,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -325,6 +328,9 @@ pub struct Diagnostic {
     pub node: Option<String>,
     pub member: Option<String>,
     pub dof: Option<String>,
+    /// Constraint, diaphragm or substructure concerned (PRU-024).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constraint: Option<String>,
     /// Normalized null-space vector components (largest first) for mechanisms.
     pub mode: Vec<ModeComponent>,
 }
@@ -445,6 +451,14 @@ pub struct CaseResult {
     pub members: Vec<MemberResult>,
     pub equilibrium: Equilibrium,
     pub relative_residual: f64,
+    /// ½·uᵀ·K·u of the nodal displacement field, elements and springs (J).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strain_energy_j: Option<f64>,
+    /// ½·(u_bᵀ·f*_b + Σ f_iᵀ·K_ii⁻¹·f_i) computed from the condensed system (J).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condensed_work_j: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constraint_forces: Vec<crate::coupling::ConstraintForce>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -465,6 +479,8 @@ pub struct AnalysisResult {
     pub diagnostics: Vec<Diagnostic>,
     /// Empty unless `status` is `solved`.
     pub cases: Vec<CaseResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coupling: Option<crate::coupling::CouplingReport>,
     /// Always false: a linear analysis never approves an engineering design.
     pub engineering_release: bool,
 }

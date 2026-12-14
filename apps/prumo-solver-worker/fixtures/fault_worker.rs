@@ -17,8 +17,9 @@ fn main() {
     }
     if name.starts_with("tamper") {
         // Runs the real worker, then alters its valid answer: another engine
-        // version, or an extra reaction that breaks global equilibrium while
-        // the declared `passed` flag stays true.
+        // version, an extra reaction that breaks global equilibrium, or a
+        // displacement that violates a constraint, while the declared
+        // `passed` flag stays true.
         // The test writes the real worker path next to this fixture.
         let real = std::fs::read_to_string(path.with_file_name("real_worker_path")).unwrap();
         let mut child = std::process::Command::new(real)
@@ -34,6 +35,13 @@ fn main() {
             let engine = out.find("\"engine\":{").unwrap();
             let at = engine + out[engine..].find("\"version\":\"").unwrap() + 11;
             out.insert(at, '9');
+        } else if name.starts_with("tamper_kinematics") {
+            // Moves one dependent node of a rigid diaphragm (first ux of T2)
+            // without touching reactions: equilibrium still closes.
+            let key = "\"node\":\"T2\",\"translation_m\":[";
+            let start = out.find(key).unwrap() + key.len();
+            let end = start + out[start..].find(',').unwrap();
+            out.replace_range(start..end, "1.0e-2");
         } else {
             out = out.replacen(
                 "\"reactions\":[{",
