@@ -181,6 +181,15 @@ pub fn translate(
     project: &Project,
     options: &LinearAnalysisOptions,
 ) -> Result<Translation, AppError> {
+    translate_with_cancel(project, options, &AtomicBool::new(false))
+}
+
+/// Como [`translate`], consultando o cancelamento durante a geração de malha.
+pub fn translate_with_cancel(
+    project: &Project,
+    options: &LinearAnalysisOptions,
+    cancel: &AtomicBool,
+) -> Result<Translation, AppError> {
     let mut issues = Vec::new();
     let mut sources = BTreeSet::new();
     let key = |kind, id| SourceKey { kind, id };
@@ -194,7 +203,7 @@ pub fn translate(
             &[],
         ));
     }
-    crate::shells::validate_options(&options.surfaces, &mut issues);
+    let _ = crate::shells::validate_options(&options.surfaces, &mut issues);
     let surface_translation = crate::shells::translate_surfaces(
         project,
         options,
@@ -204,6 +213,7 @@ pub fn translate(
             .min(crate::shells::MAX_REFINEMENT_LEVEL),
         &mut sources,
         &mut issues,
+        cancel,
     )?;
     let state = mechanics::state(project).map_err(invalid_input)?;
     let mut coupling = translate_coupling(project, &state, options, &mut sources, &mut issues)?;
@@ -802,7 +812,7 @@ impl ProjectService {
             });
         }
         let snapshot_sha256 = model_snapshot(&project).map_err(invalid_input)?.sha256;
-        let translation = translate(&project, &options)?;
+        let translation = translate_with_cancel(&project, &options, cancel)?;
         let mut report = LinearAnalysisReport {
             project_id: project.id,
             project_revision: project.revision,

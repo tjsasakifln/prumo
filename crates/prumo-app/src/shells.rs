@@ -13,7 +13,7 @@ use crate::{AccessMode, AccessScope, AppError, ProjectService, invalid_input};
 use prumo_domain::Project;
 use prumo_domain::canonical::{hash_bytes, model_snapshot};
 use prumo_domain::catalogue::{CatalogPayload, ProjectCatalogue, SectionShape, project_catalogue};
-use prumo_domain::dependencies::{SourceKey, record_linear_analysis};
+use prumo_domain::dependencies::{InspectionPayload, SourceKey, record_linear_analysis};
 use prumo_domain::surfaces::{self, EdgeBehavior, LocalPoint, SurfaceKind};
 use prumo_solver as solver;
 use prumo_solver::convergence::{self, Assessment, ConvergenceStatus};
@@ -21,7 +21,7 @@ use prumo_solver::mesh::{self, HardPoint, LocalRefinement, MeshInput};
 use prumo_solver::process::{installed_worker, run_worker};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 
 /// Distância máxima entre o ponto de apoio declarado e o nó analítico da peça.
@@ -164,20 +164,37 @@ fn issue(code: &str, message: impl Into<String>, ids: &[Uuid]) -> TranslationIss
     }
 }
 
-pub(crate) fn validate_options(options: &SurfaceMeshOptions, issues: &mut Vec<TranslationIssue>) {
+fn mesh_cancelled() -> AppError {
+    AppError::InvalidInput(
+        "Análise cancelada durante a geração da malha; nada foi registrado.".into(),
+    )
+}
+
+/// Verdadeiro quando as opções são aceitas; senão registra a recusa.
+pub(crate) fn validate_options(
+    options: &SurfaceMeshOptions,
+    issues: &mut Vec<TranslationIssue>,
+) -> bool {
     if options.refinement_level > MAX_REFINEMENT_LEVEL
         || options
             .target_size_m
-            .is_some_and(|h| !(h.is_finite() && h > 0.0))
+            .is_some_and(|h| !(h.is_finite() && h >= mesh::MIN_TARGET_SIZE_M))
         || !(options.local_refinement_factor.is_finite()
-            && options.local_refinement_factor > 0.0
+            && options.local_refinement_factor >= mesh::MIN_REFINEMENT_FACTOR
             && options.local_refinement_factor <= 1.0)
-        || !(options.grading.is_finite() && options.grading > 0.0)
+        || !(options.grading.is_finite()
+            && (mesh::MIN_GRADING..=mesh::MAX_GRADING).contains(&options.grading))
         || !(options.drilling_factor.is_finite()
             && (1.0e-8..=1.0).contains(&options.drilling_factor))
     {
-        issues.push(issue("invalid_mesh_options", format!("Opções de malha inválidas: nível de refinamento de 0 a {MAX_REFINEMENT_LEVEL}, tamanho positivo, fator de refinamento local em (0, 1], gradação positiva e fator de giro entre 1e-8 e 1."), &[]));
+        issues.push(issue("invalid_mesh_options", format!("Opções de malha inválidas: nível de refinamento de 0 a {MAX_REFINEMENT_LEVEL}, tamanho de pelo menos {} m, fator de refinamento local de {} a 1, gradação de {} a {} e fator de giro entre 1e-8 e 1.", mesh::MIN_TARGET_SIZE_M, mesh::MIN_REFINEMENT_FACTOR, mesh::MIN_GRADING, mesh::MAX_GRADING), &[]));
+        return false;
     }
+    if options.formulation != solver::ShellFormulation::Mitc4 {
+        issues.push(issue("locking_study_formulation_refused", "A integração completa do cisalhamento existe só para o estudo de travamento do motor (testes); trava em placas finas e não é aceita na análise do projeto nem registrada como resultado.", &[]));
+        return false;
+    }
+    true
 }
 
 /// Malha as superfícies analíticas do projeto no nível pedido.
@@ -187,6 +204,7 @@ pub(crate) fn translate_surfaces(
     level: u32,
     sources: &mut BTreeSet<SourceKey>,
     issues: &mut Vec<TranslationIssue>,
+    cancel: &AtomicBool,
 ) -> Result<SurfaceTranslation, AppError> {
     let mesh_options = &options.surfaces;
     let mut out = SurfaceTranslation {
@@ -196,6 +214,10 @@ pub(crate) fn translate_surfaces(
         summaries: Vec::new(),
         singular_radius_m: None,
     };
+    // Opções recusadas: nenhuma malha é gerada.
+    if !validate_options(mesh_options, &mut Vec::new()) {
+        return Ok(out);
+    }
     let catalogue = if mesh_options.support_connection == SupportConnection::Section {
         Some(project_catalogue(project).map_err(invalid_input)?)
     } else {
@@ -350,18 +372,22 @@ pub(crate) fn translate_surfaces(
         let target = mesh_options
             .target_size_m
             .unwrap_or(preview.net_area_m2.sqrt() / AUTOMATIC_SIZE_DIVISOR);
-        let generated = mesh::generate(&MeshInput {
-            outline,
-            holes,
-            target_size_m: target,
-            hard_points,
-            refinement: LocalRefinement {
-                factor: mesh_options.local_refinement_factor,
-                grading: mesh_options.grading,
+        let generated = mesh::generate_with_cancel(
+            &MeshInput {
+                outline,
+                holes,
+                target_size_m: target,
+                hard_points,
+                refinement: LocalRefinement {
+                    factor: mesh_options.local_refinement_factor,
+                    grading: mesh_options.grading,
+                },
             },
-        });
+            cancel,
+        );
         let mut m = match generated {
             Ok(m) => m,
+            Err(mesh::MeshError::Cancelled) => return Err(mesh_cancelled()),
             Err(error) => {
                 issues.push(issue(
                     "surface_mesh_invalid",
@@ -387,6 +413,22 @@ pub(crate) fn translate_surfaces(
             };
         }
         if refused {
+            continue;
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(mesh_cancelled());
+        }
+        // Limite global, antes de criar nós e cascas de mais uma superfície.
+        if out.shells.len() + m.quads.len() > mesh::MAX_QUADS {
+            issues.push(issue(
+                "surface_mesh_invalid",
+                format!(
+                    "Superfície '{}': o total de cascas excederia {}.",
+                    spec.name,
+                    mesh::MAX_QUADS
+                ),
+                &ids,
+            ));
             continue;
         }
         let hard: BTreeMap<usize, String> = m
@@ -901,7 +943,11 @@ impl ProjectService {
         for level in base..=base + 2 {
             let mut level_options = options.clone();
             level_options.surfaces.refinement_level = level;
-            let translation = crate::analysis::translate(&project, &level_options)?;
+            if cancel.load(Ordering::Acquire) {
+                return Err(mesh_cancelled());
+            }
+            let translation =
+                crate::analysis::translate_with_cancel(&project, &level_options, cancel)?;
             if !translation.issues.is_empty() {
                 report.translation_issues = translation.issues;
                 return Ok(report);
@@ -982,7 +1028,12 @@ impl ProjectService {
                 .last()
                 .and_then(|l| l.result_sha256.clone())
                 .unwrap_or_default();
-            let payload = crate::analysis::summary(finest, &result_sha256, &translation.input);
+            let mut payload = crate::analysis::summary(finest, &result_sha256, &translation.input);
+            // O registro carrega o estado do estudo (convergido ou não), não o
+            // `solved` do nível mais fino.
+            if let InspectionPayload::LinearAnalysis { status, .. } = &mut payload {
+                *status = format!("mesh_study_{}", report.status);
+            }
             let request = serde_json::json!({
                 "operation": "analysis.mesh_study",
                 "input_sha256": finest.input_sha256,

@@ -201,6 +201,10 @@ impl InspectionPayload {
                     "refused",
                     "cancelled",
                     "limit_exceeded",
+                    // Estudo de malha (PRU-023): o estado do estudo, não o do
+                    // nível mais fino, para não parecer resultado aprovado.
+                    "mesh_study_converged",
+                    "mesh_study_not_converged",
                 ]
                 .contains(&status.as_str())
                     || method.is_empty()
@@ -218,7 +222,10 @@ impl InspectionPayload {
                     || max_equilibrium_error
                         .is_some_and(|e| !e.is_finite() || !(0.0..=1.0).contains(&e))
                     || condition_estimate.is_some_and(|c| !c.is_finite() || c < 0.0)
-                    || (status != "solved" && max_equilibrium_error.is_some())
+                    || (!matches!(
+                        status.as_str(),
+                        "solved" | "mesh_study_converged" | "mesh_study_not_converged"
+                    ) && max_equilibrium_error.is_some())
                 {
                     return Err(invalid("Resumo de análise linear inválido."));
                 }

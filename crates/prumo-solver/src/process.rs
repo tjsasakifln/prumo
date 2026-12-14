@@ -347,6 +347,13 @@ fn verify(
         crate::constraints::recheck_kinematics(input, result).map_err(|e| {
             WorkerError::Protocol(format!("Vínculos do resultado não conferem: {e}."))
         })?;
+        // Shell resultants, singular zones and peaks are recomputed here from
+        // the returned displacements; the worker is not trusted for them.
+        crate::analysis::recheck_shells(input, result).map_err(|e| {
+            WorkerError::Protocol(format!(
+                "Recuperação de esforços das cascas não confere: {e}."
+            ))
+        })?;
     }
     Ok(())
 }
