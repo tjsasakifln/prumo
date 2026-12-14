@@ -111,7 +111,9 @@ pub enum MeshError {
     InvalidPolygon(String),
     #[error("A abertura {0} não está inteiramente dentro do contorno ou toca outra abertura.")]
     InvalidHole(usize),
-    #[error("O ponto '{0}' está fora do material da superfície (fora do contorno ou numa abertura).")]
+    #[error(
+        "O ponto '{0}' está fora do material da superfície (fora do contorno ou numa abertura)."
+    )]
     PointOutside(String),
     #[error("Tamanho de elemento ou parâmetros de refinamento inválidos.")]
     InvalidSize,
@@ -193,19 +195,31 @@ fn distance_to_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> (f64, f64) {
 
 fn validate_ring(ring: &[[f64; 2]], eps: f64, what: &str) -> Result<(), MeshError> {
     if ring.len() < 3 || ring.iter().flatten().any(|v| !v.is_finite()) {
-        return Err(MeshError::InvalidPolygon(format!("{what}: ao menos 3 vértices finitos.")));
+        return Err(MeshError::InvalidPolygon(format!(
+            "{what}: ao menos 3 vértices finitos."
+        )));
     }
     let n = ring.len();
     for i in 0..n {
         if dist(ring[i], ring[(i + 1) % n]) <= eps {
-            return Err(MeshError::InvalidPolygon(format!("{what}: vértices repetidos.")));
+            return Err(MeshError::InvalidPolygon(format!(
+                "{what}: vértices repetidos."
+            )));
         }
         for j in i + 1..n {
             if j == i + 1 || (i == 0 && j == n - 1) {
                 continue;
             }
-            if segments_intersect(ring[i], ring[(i + 1) % n], ring[j], ring[(j + 1) % n], eps * eps) {
-                return Err(MeshError::InvalidPolygon(format!("{what}: autointersecção.")));
+            if segments_intersect(
+                ring[i],
+                ring[(i + 1) % n],
+                ring[j],
+                ring[(j + 1) % n],
+                eps * eps,
+            ) {
+                return Err(MeshError::InvalidPolygon(format!(
+                    "{what}: autointersecção."
+                )));
             }
         }
     }
@@ -247,7 +261,10 @@ impl Triangulation {
         let id = self.tris.len();
         self.tris.push(Some(t));
         for k in 0..3 {
-            self.edges.entry(key(t[k], t[(k + 1) % 3])).or_default().push(id);
+            self.edges
+                .entry(key(t[k], t[(k + 1) % 3]))
+                .or_default()
+                .push(id);
         }
         id
     }
@@ -264,7 +281,9 @@ impl Triangulation {
         self.edges.get(&key(a, b)).cloned().unwrap_or_default()
     }
     fn alive(&self) -> Vec<usize> {
-        (0..self.tris.len()).filter(|i| self.tris[*i].is_some()).collect()
+        (0..self.tris.len())
+            .filter(|i| self.tris[*i].is_some())
+            .collect()
     }
     fn p(&self, i: usize) -> [f64; 2] {
         self.points[i]
@@ -386,14 +405,18 @@ fn incircle(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> f64 {
     let (adx, ady) = (a[0] - d[0], a[1] - d[1]);
     let (bdx, bdy) = (b[0] - d[0], b[1] - d[1]);
     let (cdx, cdy) = (c[0] - d[0], c[1] - d[1]);
-    (adx * adx + ady * ady) * (bdx * cdy - cdx * bdy) - (bdx * bdx + bdy * bdy) * (adx * cdy - cdx * ady)
+    (adx * adx + ady * ady) * (bdx * cdy - cdx * bdy)
+        - (bdx * bdx + bdy * bdy) * (adx * cdy - cdx * ady)
         + (cdx * cdx + cdy * cdy) * (adx * bdy - bdx * ady)
 }
 
 fn triangle_min_angle(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
     let angle = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| {
         let (u, v) = (sub(q, p), sub(r, p));
-        cross(u, v).abs().atan2(u[0] * v[0] + u[1] * v[1]).to_degrees()
+        cross(u, v)
+            .abs()
+            .atan2(u[0] * v[0] + u[1] * v[1])
+            .to_degrees()
     };
     angle(a, b, c).min(angle(b, c, a)).min(angle(c, a, b))
 }
@@ -407,7 +430,9 @@ fn ear_clip(points: &[[f64; 2]], polygon: Vec<usize>) -> Result<Vec<[usize; 3]>,
     while poly.len() > 3 {
         guard += 1;
         if guard > 10 * points.len() * points.len() + 100 {
-            return Err(MeshError::Triangulation("recorte de orelhas não convergiu".into()));
+            return Err(MeshError::Triangulation(
+                "recorte de orelhas não convergiu".into(),
+            ));
         }
         let n = poly.len();
         let mut clipped = false;
@@ -473,7 +498,13 @@ fn sample_segment(a: [f64; 2], b: [f64; 2], size: &SizeField) -> Vec<[f64; 2]> {
         let level = total * k as f64 / n as f64;
         let j = cumulative.partition_point(|c| *c < level).clamp(1, SAMPLES);
         let (c0, c1) = (cumulative[j - 1], cumulative[j]);
-        let s = ((j - 1) as f64 + if c1 > c0 { (level - c0) / (c1 - c0) } else { 0.0 }) / SAMPLES as f64;
+        let s = ((j - 1) as f64
+            + if c1 > c0 {
+                (level - c0) / (c1 - c0)
+            } else {
+                0.0
+            })
+            / SAMPLES as f64;
         out.push([a[0] + (b[0] - a[0]) * s, a[1] + (b[1] - a[1]) * s]);
     }
     out
@@ -519,7 +550,13 @@ pub fn generate(input: &MeshInput) -> Result<Mesh2d, MeshError> {
             let (ri, rj) = (rings[i], rings[j]);
             for a in 0..ri.len() {
                 for b in 0..rj.len() {
-                    if segments_intersect(ri[a], ri[(a + 1) % ri.len()], rj[b], rj[(b + 1) % rj.len()], eps * eps) {
+                    if segments_intersect(
+                        ri[a],
+                        ri[(a + 1) % ri.len()],
+                        rj[b],
+                        rj[(b + 1) % rj.len()],
+                        eps * eps,
+                    ) {
                         return Err(MeshError::InvalidHole(j));
                     }
                 }
@@ -535,7 +572,10 @@ pub fn generate(input: &MeshInput) -> Result<Mesh2d, MeshError> {
     let n = outer.len();
     for i in 0..n {
         if orient(outer[(i + n - 1) % n], outer[i], outer[(i + 1) % n]) < -eps * eps {
-            features.push(Feature { kind: FeatureKind::ReentrantCorner, position: outer[i] });
+            features.push(Feature {
+                kind: FeatureKind::ReentrantCorner,
+                position: outer[i],
+            });
         }
     }
     for hole in &holes {
@@ -543,7 +583,10 @@ pub fn generate(input: &MeshInput) -> Result<Mesh2d, MeshError> {
         for i in 0..m {
             // A hole is clockwise: a convex hole vertex is reentrant for the material.
             if orient(hole[(i + m - 1) % m], hole[i], hole[(i + 1) % m]) < -eps * eps {
-                features.push(Feature { kind: FeatureKind::OpeningCorner, position: hole[i] });
+                features.push(Feature {
+                    kind: FeatureKind::OpeningCorner,
+                    position: hole[i],
+                });
             }
         }
     }
@@ -559,7 +602,10 @@ pub fn generate(input: &MeshInput) -> Result<Mesh2d, MeshError> {
             return Err(MeshError::PointOutside(hp.id.clone()));
         }
         if hp.refine {
-            features.push(Feature { kind: FeatureKind::HardPoint, position: p });
+            features.push(Feature {
+                kind: FeatureKind::HardPoint,
+                position: p,
+            });
         }
         let mut placed = false;
         'rings: for (ri, ring) in rings.iter().enumerate() {
@@ -606,7 +652,11 @@ pub fn generate(input: &MeshInput) -> Result<Mesh2d, MeshError> {
             let end = ring[(k + 1) % ring.len()];
             for s in 0..stations.len() {
                 let (p, id) = &stations[s];
-                let q = if s + 1 < stations.len() { stations[s + 1].0 } else { end };
+                let q = if s + 1 < stations.len() {
+                    stations[s + 1].0
+                } else {
+                    end
+                };
                 let samples = sample_segment(*p, q, &size);
                 for (j, sp) in samples.into_iter().enumerate() {
                     if j == 0
@@ -651,7 +701,9 @@ pub fn generate(input: &MeshInput) -> Result<Mesh2d, MeshError> {
             .ok_or_else(|| MeshError::Triangulation("abertura vazia".into()))?;
         let segments = all_segments(&polygon, &order[pos..]);
         let mut candidates: Vec<usize> = (0..polygon.len()).collect();
-        candidates.sort_by(|a, b| dist(points[polygon[*a]], points[m]).total_cmp(&dist(points[polygon[*b]], points[m])));
+        candidates.sort_by(|a, b| {
+            dist(points[polygon[*a]], points[m]).total_cmp(&dist(points[polygon[*b]], points[m]))
+        });
         let visible = candidates.into_iter().find(|&ci| {
             let v = polygon[ci];
             let (pv, pm) = (points[v], points[m]);
@@ -666,7 +718,10 @@ pub fn generate(input: &MeshInput) -> Result<Mesh2d, MeshError> {
             }
             // The bridge must leave v into the polygon interior.
             let n = polygon.len();
-            let (prev, next) = (points[polygon[(ci + n - 1) % n]], points[polygon[(ci + 1) % n]]);
+            let (prev, next) = (
+                points[polygon[(ci + n - 1) % n]],
+                points[polygon[(ci + 1) % n]],
+            );
             let inside_cone = if orient(prev, pv, next) >= 0.0 {
                 orient(pv, next, pm) >= 0.0 && orient(prev, pv, pm) >= 0.0
             } else {
@@ -675,7 +730,9 @@ pub fn generate(input: &MeshInput) -> Result<Mesh2d, MeshError> {
             inside_cone
         });
         let Some(ci) = visible else {
-            return Err(MeshError::Triangulation("abertura sem ponte visível".into()));
+            return Err(MeshError::Triangulation(
+                "abertura sem ponte visível".into(),
+            ));
         };
         let v = polygon[ci];
         let mut merged = polygon[..=ci].to_vec();
@@ -703,20 +760,25 @@ pub fn generate(input: &MeshInput) -> Result<Mesh2d, MeshError> {
         let owner = tri.alive().into_iter().find(|&t| {
             let [a, b, c] = tri.tris[t].unwrap_or([0; 3]);
             let (pa, pb, pc) = (tri.p(a), tri.p(b), tri.p(c));
-            orient(pa, pb, p) >= -eps * eps && orient(pb, pc, p) >= -eps * eps && orient(pc, pa, p) >= -eps * eps
+            orient(pa, pb, p) >= -eps * eps
+                && orient(pb, pc, p) >= -eps * eps
+                && orient(pc, pa, p) >= -eps * eps
         });
         let Some(t) = owner else {
             return Err(MeshError::PointOutside(hp.id.clone()));
         };
         let [a, b, c] = tri.tris[t].unwrap_or([0; 3]);
-        if let Some(existing) = [a, b, c].into_iter().find(|v| dist(tri.p(*v), p) <= 1.0e-7 * extent) {
+        if let Some(existing) = [a, b, c]
+            .into_iter()
+            .find(|v| dist(tri.p(*v), p) <= 1.0e-7 * extent)
+        {
             hard_nodes.push((hp.id.clone(), existing));
             fixed.insert(existing);
             continue;
         }
-        let on_edge = [(a, b), (b, c), (c, a)].into_iter().find(|(u, v)| {
-            distance_to_segment(p, tri.p(*u), tri.p(*v)).0 <= 1.0e-7 * extent
-        });
+        let on_edge = [(a, b), (b, c), (c, a)]
+            .into_iter()
+            .find(|(u, v)| distance_to_segment(p, tri.p(*u), tri.p(*v)).0 <= 1.0e-7 * extent);
         let index = if let Some((u, v)) = on_edge {
             let m = tri.bisect(u, v);
             tri.points[m] = p;
@@ -782,7 +844,10 @@ pub fn generate(input: &MeshInput) -> Result<Mesh2d, MeshError> {
                 .filter(|x| *x != v)
                 .collect();
             let target = ring.iter().fold([0.0, 0.0], |acc, i| {
-                [acc[0] + tri.p(*i)[0] / ring.len() as f64, acc[1] + tri.p(*i)[1] / ring.len() as f64]
+                [
+                    acc[0] + tri.p(*i)[0] / ring.len() as f64,
+                    acc[1] + tri.p(*i)[1] / ring.len() as f64,
+                ]
             });
             let worst = |tri: &Triangulation| {
                 ts.iter()
@@ -822,7 +887,11 @@ pub fn generate(input: &MeshInput) -> Result<Mesh2d, MeshError> {
                 nodes.len() - 1
             })
         };
-        let (mab, mbc, mca) = (m(a, b, &mut nodes), m(b, c, &mut nodes), m(c, a, &mut nodes));
+        let (mab, mbc, mca) = (
+            m(a, b, &mut nodes),
+            m(b, c, &mut nodes),
+            m(c, a, &mut nodes),
+        );
         let g = nodes.len();
         nodes.push([
             (nodes[a][0] + nodes[b][0] + nodes[c][0]) / 3.0,
@@ -854,7 +923,13 @@ pub fn generate(input: &MeshInput) -> Result<Mesh2d, MeshError> {
     };
     compact(&mut mesh);
     mesh.quality = quality(&mesh);
-    Ok(mesh)
+    if mesh.quality.inverted_elements > 0 || mesh.quality.area_error > 1.0e-9 {
+        return Err(MeshError::Triangulation(format!(
+            "{} elemento(s) invertido(s), erro de área {:.3e}",
+            mesh.quality.inverted_elements, mesh.quality.area_error
+        )));
+    }
+    Ok(mesh.finish())
 }
 
 /// Removes nodes not used by any quadrilateral and renumbers.
@@ -925,14 +1000,19 @@ pub fn quality(mesh: &Mesh2d) -> MeshQuality {
         if min_det <= 0.0 || area <= 0.0 {
             q.inverted_elements += 1;
         }
-        q.min_jacobian_ratio = q.min_jacobian_ratio.min(if max_det > 0.0 { min_det / max_det } else { -1.0 });
+        q.min_jacobian_ratio = q.min_jacobian_ratio.min(if max_det > 0.0 {
+            min_det / max_det
+        } else {
+            -1.0
+        });
         let longest = edges.iter().copied().fold(0.0, f64::max);
         let shortest = edges.iter().copied().fold(f64::MAX, f64::min);
         q.max_aspect_ratio = q.max_aspect_ratio.max(longest / shortest);
         q.min_size_m = q.min_size_m.min(longest);
         q.max_size_m = q.max_size_m.max(longest);
     }
-    q.area_error = (q.area_m2 - mesh.polygon_area).abs() / mesh.polygon_area.abs().max(f64::MIN_POSITIVE);
+    q.area_error =
+        (q.area_m2 - mesh.polygon_area).abs() / mesh.polygon_area.abs().max(f64::MIN_POSITIVE);
     q
 }
 

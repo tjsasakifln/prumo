@@ -11,6 +11,7 @@ pub mod contract;
 pub mod convergence;
 pub mod element;
 pub mod grillage;
+pub mod mesh;
 pub mod process;
 pub mod shell;
 pub mod shell_analysis;
