@@ -35,6 +35,7 @@ pub enum SourceKind {
     CatalogEntry,
     Layout,
     AnalyticalRegion,
+    MechanicalHypothesis,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]

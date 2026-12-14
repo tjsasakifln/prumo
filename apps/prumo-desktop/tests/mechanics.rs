@@ -1,0 +1,145 @@
+//! PRU-016 by real widgets: templates, visible degrees, refusal and mechanism.
+use egui_kittest::{Harness, kittest::Queryable};
+use prumo_app::{AccessMode, ProjectService};
+use prumo_desktop::Desktop;
+use prumo_domain::{LengthUnit, mechanics, model::ModelEdit};
+use serde_json::json;
+
+fn click(ui: &mut Harness<'_, Desktop>, label: &str) {
+    ui.get_by_label(label).scroll_to_me();
+    ui.run();
+    ui.get_by_label(label).click();
+    ui.run();
+}
+fn text(ui: &mut Harness<'_, Desktop>, label: &str, value: &str) {
+    ui.get_by_label(label).scroll_to_me();
+    ui.run();
+    ui.get_by_label(label).click();
+    ui.run();
+    ui.key_press_modifiers(
+        eframe::egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        },
+        eframe::egui::Key::A,
+    );
+    ui.run();
+    ui.get_by_label(label).type_text(value);
+    ui.run();
+}
+fn harness(path: std::path::PathBuf) -> Harness<'static, Desktop> {
+    Harness::builder()
+        .with_size(eframe::egui::vec2(1500., 5200.))
+        .build_ui_state(
+            |ui, desktop: &mut Desktop| desktop.render(ui),
+            Desktop::new(path),
+        )
+}
+fn setup(path: &std::path::Path) {
+    let host = ProjectService::open(path, AccessMode::ReadWrite, "fixture").unwrap();
+    let mut project = host
+        .create("Pórtico por formulário", LengthUnit::Metre)
+        .unwrap();
+    let mut nodes = vec![];
+    for (name, at) in [
+        ("B1", [0., 0., 0.]),
+        ("T1", [0., 0., 3.]),
+        ("T2", [6., 0., 3.]),
+    ] {
+        let edit: ModelEdit = serde_json::from_value(json!({"edit":"add_analytical_node","name":name,"position":{"values":at,"unit":"metre"}})).unwrap();
+        project = host.edit_model(project.revision, edit).unwrap();
+        nodes.push(project.model.analytical_nodes.last().unwrap().id);
+    }
+    for (name, a, b) in [("Pilar", 0, 1), ("Viga", 1, 2)] {
+        let edit: ModelEdit = serde_json::from_value(json!({"edit":"add_analytical_member","name":name,"start_node_id":nodes[a],"end_node_id":nodes[b],"local_y":[0,1,0]})).unwrap();
+        project = host.edit_model(project.revision, edit).unwrap();
+    }
+}
+
+#[test]
+fn support_template_release_and_duplicate_hinge_are_visible_in_the_form() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("mechanics.prumo");
+    setup(&path);
+    let mut ui = harness(path.clone());
+    click(&mut ui, "Apoios, liberações e molas");
+    click(&mut ui, "Nó do apoio");
+    click(&mut ui, "B1");
+    click(&mut ui, "Modelo engaste");
+    text(&mut ui, "Nome do apoio", "Engaste B1");
+    text(
+        &mut ui,
+        "Justificativa do apoio",
+        "Bloco rígido sobre estacas.",
+    );
+    click(&mut ui, "Aplicar apoio");
+    assert!(!ui.state().view.is_error, "{}", ui.state().view.notice);
+    let project = ui.state().project.clone().unwrap();
+    let report = mechanics::analyse(&project).unwrap();
+    assert_eq!(report.counts.restrained, 6);
+    assert_eq!(
+        ui.query_all_by_label("fixo").count(),
+        6,
+        "seis graus fixos visíveis"
+    );
+
+    // A rotational spring with a linear unit is impossible in the form: the unit
+    // follows the degree. Zero stiffness is refused by the domain with location.
+    click(&mut ui, "Apoio ry");
+    click(&mut ui, "Mola");
+    text(&mut ui, "Rigidez apoio ry (kN·m/rad)", "0");
+    click(&mut ui, "Aplicar apoio");
+    assert!(ui.state().view.is_error);
+    assert!(
+        ui.state().view.notice.contains("ry"),
+        "{}",
+        ui.state().view.notice
+    );
+    assert_eq!(
+        ui.state().project.as_ref().unwrap().revision,
+        project.revision
+    );
+
+    // Two hinges at T1 (column end and beam start) are diagnosed, not stabilised.
+    for (member, end) in [
+        ("Pilar", "Extremidade final"),
+        ("Viga", "Extremidade inicial"),
+    ] {
+        click(&mut ui, "Barra liberada");
+        click(&mut ui, member);
+        click(&mut ui, end);
+        text(&mut ui, "Justificativa da liberação", "Ligação articulada.");
+        click(&mut ui, "Aplicar liberação");
+        assert!(!ui.state().view.is_error, "{}", ui.state().view.notice);
+    }
+    let project = ui.state().project.clone().unwrap();
+    let report = mechanics::analyse(&project).unwrap();
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "duplicate_hinge_mechanism")
+    );
+    let shown = report
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "duplicate_hinge_mechanism")
+        .unwrap();
+    assert!(
+        ui.query_by_label(&format!(
+            "Impedimento: {} {}",
+            shown.message, shown.suggestion
+        ))
+        .is_some()
+    );
+    // Reopen: hypotheses persist with their justification.
+    let reopened = ProjectService::open(&path, AccessMode::ReadOnly, "auditor")
+        .unwrap()
+        .read()
+        .unwrap();
+    assert_eq!(
+        mechanics::state(&reopened).unwrap(),
+        mechanics::state(&project).unwrap()
+    );
+}

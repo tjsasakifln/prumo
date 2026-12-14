@@ -38,6 +38,7 @@ mod catalogue_schema;
 mod extensions;
 mod input;
 mod legacy;
+mod mechanics_schema;
 mod model_schema;
 mod resources;
 mod surface_assembly_schema;

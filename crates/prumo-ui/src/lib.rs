@@ -23,10 +23,12 @@ pub use viewport::ViewportView;
 pub mod assemblies;
 pub mod framing;
 pub mod layout;
+pub mod mechanics;
 pub mod surfaces;
 use assemblies::AssemblyPanel;
 use framing::FramingPanel;
 use layout::LayoutPanel;
+use mechanics::MechanicsPanel;
 use surfaces::SurfacePanel;
 
 fn keyboard_reveal_active(ui: &egui::Ui) -> bool {
@@ -135,6 +137,7 @@ pub struct ProjectView {
     pub framing: FramingPanel,
     pub surfaces: SurfacePanel,
     pub assemblies: AssemblyPanel,
+    pub mechanics: MechanicsPanel,
     pub transactions: TransactionView,
     pub geometry: GeometryView,
     pub catalogue: CatalogueView,
@@ -163,6 +166,7 @@ impl Default for ProjectView {
             framing: FramingPanel::default(),
             surfaces: SurfacePanel::default(),
             assemblies: AssemblyPanel::default(),
+            mechanics: MechanicsPanel::default(),
             transactions: TransactionView::default(),
             geometry: GeometryView::default(),
             catalogue: CatalogueView::default(),
@@ -295,6 +299,7 @@ impl ProjectView {
                 ui.add_enabled_ui(selected, |ui| self.framing.show(ui, project, &mut actions));
                 ui.add_enabled_ui(selected, |ui| self.surfaces.show(ui, project, &mut actions));
                 ui.add_enabled_ui(selected, |ui| self.assemblies.show(ui, project, &mut actions));
+                ui.add_enabled_ui(selected, |ui| self.mechanics.show(ui, project, &mut actions));
                 ui.add_enabled_ui(selected, |ui| self.model.show(ui, project, &mut actions));
                 ui.separator();
                 ui.heading("Objetos do projeto");

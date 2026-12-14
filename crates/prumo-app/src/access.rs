@@ -161,7 +161,8 @@ impl ProjectGrant {
             ModelEdit::EditLayout { .. } => self.check_all_disciplines(),
             ModelEdit::EditFraming { .. }
             | ModelEdit::EditSurfaces { .. }
-            | ModelEdit::EditAssemblies { .. } => self.check_discipline(Discipline::Structure),
+            | ModelEdit::EditAssemblies { .. }
+            | ModelEdit::EditMechanics { .. } => self.check_discipline(Discipline::Structure),
             ModelEdit::AddPhysical { discipline, .. }
             | ModelEdit::AddNetwork { discipline, .. } => self.check_discipline(*discipline),
             ModelEdit::SetPhysicalGeometry { object_id, .. }

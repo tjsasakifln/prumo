@@ -85,6 +85,7 @@ pub(super) enum Operation {
     Framing(Uuid),
     Surface(Uuid),
     SurfacePreview(Box<prumo_domain::surfaces::SurfaceSpec>),
+    Mechanics,
     Assembly(Uuid),
     AssemblyPreview(Box<prumo_domain::assemblies::AssemblySpec>),
     Audit(GeometryFilter),
@@ -100,6 +101,7 @@ impl Operation {
     pub(super) fn parse(name: &str, args: Value) -> Option<Result<Self, ErrorData>> {
         Some(match name {
             "prumo.view.export" => decode::<Empty>(args).map(|_| Self::ViewExport),
+            "prumo.mechanics.inspect" => decode::<Empty>(args).map(|_| Self::Mechanics),
             "prumo.surfaces.preview" => {
                 decode::<SurfaceArgs>(args).map(|a| Self::SurfacePreview(Box::new(a.surface)))
             }
@@ -163,6 +165,7 @@ impl Operation {
         Ok(match self {
             Self::ViewExport => serde_json::to_value(service.export_web_view()?)?,
             Self::SurfacePreview(spec) => service.surface_preview(&spec)?,
+            Self::Mechanics => service.mechanics_report()?,
             Self::Assembly(id) => service.assembly_inspection(id)?,
             Self::AssemblyPreview(spec) => service.assembly_preview(&spec)?,
             Self::Framing(id) => serde_json::to_value(service.framing_inspection(id)?)?,
@@ -202,6 +205,13 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
         "vertices_m":{"type":"array","minItems":3,"maxItems":512,"items":point},"expected_normal":point
     }});
     let mut result = vec![
+        definition(
+            "prumo.mechanics.inspect",
+            "Mostra, por nó, os graus de liberdade restringidos, elásticos, unilaterais ou acoplados, as liberações de extremidade e a biblioteca de hipóteses. Diagnostica mecanismos locais, como rótulas duplicadas, sem acrescentar rigidez. Não calcula esforços.",
+            json!({}),
+            &[],
+            true,
+        ),
         definition(
             "prumo.surfaces.preview",
             "Confere contorno, aberturas, espessuras, nervuras, área material e quantidade por componente antes de salvar. Não produz malha ou cálculo de engenharia.",

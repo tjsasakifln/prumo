@@ -178,6 +178,9 @@ pub enum ModelEdit {
     EditAssemblies {
         command: crate::assemblies::AssemblyEdit,
     },
+    EditMechanics {
+        command: crate::mechanics::MechanicsEdit,
+    },
     PutCatalogEntry {
         entry: crate::catalogue::CatalogEntry,
     },
