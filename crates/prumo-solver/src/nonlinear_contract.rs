@@ -55,6 +55,8 @@ pub struct ImperfectionOrigin {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+// Externally tagged ({"global_sway": {...}}): with serde_json's
+// arbitrary_precision, internally tagged enums cannot hold f64 fields.
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Imperfection {
     /// Initial out-of-plumb: every node is moved by `ratio·(Z − Z_min)` along
@@ -89,7 +91,7 @@ pub enum Imperfection {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct BucklingSettings {
     /// Number of positive critical factors requested.
     pub modes: u32,
@@ -119,7 +121,7 @@ pub struct MonitoredDof {
 /// Settings of the nonlinear procedure. All tolerances are fixed before the
 /// solution and copied into the result with the rest of the settings.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct NonlinearSettings {
     pub formulation: GeometricFormulation,
     /// Sub-elements per frame member (P-δ and the co-rotational geometry).

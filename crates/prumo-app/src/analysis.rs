@@ -51,6 +51,41 @@ pub struct LinearAnalysisOptions {
     /// Malha das superfícies analíticas (PRU-023).
     #[serde(default)]
     pub surfaces: crate::shells::SurfaceMeshOptions,
+    /// Segunda ordem geométrica, flambagem elástica e imperfeições (PRU-026).
+    /// Ausente: análise linear de primeira ordem, que recusa contato e
+    /// barras dependentes do estado.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_order: Option<solver::NonlinearSettings>,
+    /// Barras tratadas como tirante, escora ou cabo protendido nesta análise
+    /// (hipótese de cálculo com justificativa; o modelo não é alterado).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_states: Vec<MemberStateHypothesis>,
+}
+
+/// Limite de hipóteses de comportamento por análise.
+pub const MAX_MEMBER_STATES: usize = 10_000;
+
+/// Comportamento dependente do estado atribuído a uma barra numa análise.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberStateHypothesis {
+    pub member_id: Uuid,
+    pub behavior: MemberStateBehavior,
+    /// Por que a barra só trabalha num sentido (obrigatória).
+    pub justification: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+/// Externamente etiquetado (`"tension_only"` ou `{"cable":{"pretension_n":...}}`):
+/// com `arbitrary_precision`, enums etiquetados internamente não aceitam f64.
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum MemberStateBehavior {
+    /// Tirante: sem rigidez em compressão.
+    TensionOnly,
+    /// Escora: sem rigidez em tração.
+    CompressionOnly,
+    /// Cabo reto com protensão inicial (N, tração positiva).
+    Cable { pretension_n: f64 },
 }
 
 const fn default_subdivisions() -> u32 {
@@ -64,6 +99,8 @@ impl Default for LinearAnalysisOptions {
             formulation_justification: None,
             variable_section_subdivisions: DEFAULT_VARIABLE_SUBDIVISIONS,
             surfaces: crate::shells::SurfaceMeshOptions::default(),
+            second_order: None,
+            member_states: Vec::new(),
         }
     }
 }
@@ -168,6 +205,7 @@ pub fn translate_with_cancel(
         ));
     }
     let _ = crate::shells::validate_options(&options.surfaces, &mut issues);
+    let member_states = member_state_map(project, options, &mut issues);
     let surface_translation = crate::shells::translate_surfaces(
         project,
         options,
@@ -412,9 +450,18 @@ pub fn translate_with_cancel(
             start_node: member.start_node_id.to_string(),
             end_node: member.end_node_id.to_string(),
             local_y,
-            behavior: match behavior {
-                MemberBehavior::Frame => solver::MemberBehavior::Frame,
-                MemberBehavior::AxialOnly => solver::MemberBehavior::Truss,
+            behavior: match (member_states.get(&member.id), behavior) {
+                (Some(MemberStateBehavior::TensionOnly), _) => solver::MemberBehavior::TensionOnly,
+                (Some(MemberStateBehavior::CompressionOnly), _) => {
+                    solver::MemberBehavior::CompressionOnly
+                }
+                (Some(MemberStateBehavior::Cable { pretension_n }), _) => {
+                    solver::MemberBehavior::Cable {
+                        pretension_n: *pretension_n,
+                    }
+                }
+                (None, MemberBehavior::Frame) => solver::MemberBehavior::Frame,
+                (None, MemberBehavior::AxialOnly) => solver::MemberBehavior::Truss,
             },
             formulation: options.formulation,
             formulation_justification: options.formulation_justification.clone(),
@@ -444,14 +491,15 @@ pub fn translate_with_cancel(
                 }
             }
         });
-        if conditions
-            .iter()
-            .any(|condition| matches!(condition, solver::SupportCondition::Unilateral { .. }))
+        if options.second_order.is_none()
+            && conditions
+                .iter()
+                .any(|condition| matches!(condition, solver::SupportCondition::Unilateral { .. }))
         {
             issues.push(issue(
                 "unilateral_requires_pru_026",
                 format!(
-                    "O apoio '{}' é unilateral; contato exige a análise não linear da PRU-026.",
+                    "O apoio '{}' é unilateral; contato exige a análise de segunda ordem (opção second_order).",
                     support.spec.name
                 ),
                 &[support.id],
@@ -482,6 +530,7 @@ pub fn translate_with_cancel(
     let settings = solver::SolverSettings {
         shell_drilling_factor: options.surfaces.drilling_factor,
         shell_singular_radius_m: surface_translation.singular_radius_m,
+        nonlinear: options.second_order.clone(),
         ..Default::default()
     };
     let input = solver::AnalysisInput {
@@ -504,6 +553,68 @@ pub fn translate_with_cancel(
         issues,
         surfaces: surface_translation.summaries,
     })
+}
+
+/// Hipóteses de comportamento por barra, conferidas antes do cálculo.
+fn member_state_map(
+    project: &Project,
+    options: &LinearAnalysisOptions,
+    issues: &mut Vec<TranslationIssue>,
+) -> BTreeMap<Uuid, MemberStateBehavior> {
+    let mut map = BTreeMap::new();
+    if options.member_states.is_empty() {
+        return map;
+    }
+    if options.member_states.len() > MAX_MEMBER_STATES {
+        issues.push(issue(
+            "too_many_member_states",
+            format!("Informe no máximo {MAX_MEMBER_STATES} hipóteses de comportamento por análise."),
+            &[],
+        ));
+        return map;
+    }
+    if options.second_order.is_none() {
+        issues.push(issue(
+            "member_state_requires_second_order",
+            "Tirantes, escoras e cabos só são calculados com a opção second_order; a análise linear não os aceita.",
+            &[],
+        ));
+    }
+    for hypothesis in &options.member_states {
+        let id = hypothesis.member_id;
+        if !project.model.analytical_members.iter().any(|m| m.id == id) {
+            issues.push(issue(
+                "unknown_member_state",
+                "A hipótese de comportamento cita uma barra analítica que não existe no projeto.",
+                &[id],
+            ));
+            continue;
+        }
+        if hypothesis.justification.trim().is_empty() {
+            issues.push(issue(
+                "member_state_without_justification",
+                "Justifique por que a barra só trabalha num sentido.",
+                &[id],
+            ));
+        }
+        if let MemberStateBehavior::Cable { pretension_n } = hypothesis.behavior
+            && !(pretension_n.is_finite() && pretension_n >= 0.0)
+        {
+            issues.push(issue(
+                "invalid_pretension",
+                "A protensão do cabo deve ser finita e não negativa (N).",
+                &[id],
+            ));
+        }
+        if map.insert(id, hypothesis.behavior).is_some() {
+            issues.push(issue(
+                "duplicate_member_state",
+                "Cada barra admite uma única hipótese de comportamento.",
+                &[id],
+            ));
+        }
+    }
+    map
 }
 
 /// O eixo y declarado projetado no plano normal ao trecho flexível (com offsets).

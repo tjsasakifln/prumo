@@ -1,6 +1,7 @@
-//! Painel "Análise linear" (PRU-021/022/023). Executa pelo serviço do
+//! Painel "Análise linear" (PRU-021/022/023/026). Executa pelo serviço do
 //! hospedeiro em segundo plano; mostra estado, equilíbrio, condicionamento,
-//! diagnósticos, malha de cascas, pontos singulares e o estudo de malha.
+//! diagnósticos, malha de cascas, pontos singulares, o estudo de malha e a
+//! segunda ordem com flambagem elástica, imperfeições e conjunto ativo.
 use crate::UiAction;
 use egui::{Color32, RichText};
 use prumo_domain::Project;
@@ -18,7 +19,38 @@ pub struct AnalysisRequest {
     pub refinement_level: u32,
     /// Verdadeiro: estudo de convergência com três malhas aninhadas.
     pub mesh_study: bool,
+    /// Segunda ordem (PRU-026); `None` = análise linear.
+    pub second_order: Option<SecondOrderRequest>,
 }
+
+/// Escolhas de segunda ordem do painel, convertidas pelo hospedeiro.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SecondOrderRequest {
+    /// `first_order`, `p_delta` ou `corotational`.
+    pub formulation: &'static str,
+    pub segments_per_member: u32,
+    pub load_steps: u32,
+    /// Flambagem elástica como diagnóstico.
+    pub buckling: bool,
+    /// Desaprumo global: direção horizontal unitária e razão (rad).
+    pub sway: Option<SwayRequest>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SwayRequest {
+    pub direction: [f64; 3],
+    pub ratio: f64,
+    pub source: String,
+    pub justification: String,
+}
+
+/// Formulações oferecidas no painel: (valor do contrato, rótulo).
+pub const SECOND_ORDER_CHOICES: [(&str, &str); 4] = [
+    ("", "Desligada (linear)"),
+    ("first_order", "Primeira ordem com conjunto ativo"),
+    ("p_delta", "P-Δ"),
+    ("corotational", "Corotacional"),
+];
 
 #[derive(Default)]
 pub struct AnalysisPanel {
@@ -35,6 +67,28 @@ pub struct AnalysisPanel {
     /// Último estudo de malha (`MeshStudyReport`) em JSON.
     pub study: Option<Value>,
     pub study_current: bool,
+    /// Valor do contrato da formulação de segunda ordem ("" = desligada).
+    pub second_order: &'static str,
+    pub buckling: bool,
+    /// Textos dos inteiros e do desaprumo (vazios = padrão ou nenhum).
+    pub segments: String,
+    pub load_steps: String,
+    pub sway_ratio: String,
+    /// Falso: +X; verdadeiro: +Y.
+    pub sway_along_y: bool,
+    pub sway_source: String,
+    pub sway_justification: String,
+}
+
+fn parse_count(text: &str, default: u32, max: u32) -> Result<u32, ()> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(default);
+    }
+    match text.parse::<u32>() {
+        Ok(value) if (1..=max).contains(&value) => Ok(value),
+        _ => Err(()),
+    }
 }
 
 fn number(value: &Value) -> Option<f64> {
@@ -81,6 +135,7 @@ impl AnalysisPanel {
                     "Tamanho de malha inválido: informe um número positivo em metros.",
                 );
             }
+            let second_order = self.second_order_controls(ui);
             if self.running {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -89,7 +144,7 @@ impl AnalysisPanel {
                         actions.push(UiAction::CancelAnalysis);
                     }
                 });
-            } else if let Ok(mesh_size_m) = mesh_size_m {
+            } else if let (Ok(mesh_size_m), Ok(second_order)) = (mesh_size_m, second_order) {
                 let justification = self.justification.trim();
                 let request = |mesh_study| AnalysisRequest {
                     expected_revision: project.revision,
@@ -98,9 +153,15 @@ impl AnalysisPanel {
                     mesh_size_m,
                     refinement_level: self.refinement_level,
                     mesh_study,
+                    second_order: second_order.clone(),
                 };
                 ui.horizontal(|ui| {
-                    if ui.button("Executar análise linear").clicked() {
+                    let label = if second_order.is_some() {
+                        "Executar análise de segunda ordem"
+                    } else {
+                        "Executar análise linear"
+                    };
+                    if ui.button(label).clicked() {
                         actions.push(UiAction::RunAnalysis(request(false)));
                     }
                     if ui.button("Estudo de malha").clicked() {
@@ -125,6 +186,8 @@ impl AnalysisPanel {
                     "ill_conditioned" => "Sistema mal condicionado. Nenhum resultado foi aceito.",
                     "refused" => "O motor recusou a entrada. Veja os diagnósticos.",
                     "limit_exceeded" => "O modelo excede os limites do motor.",
+                    "not_converged" => "Não convergiu: nenhum resultado final foi aceito. Veja o caminho de carga e os diagnósticos.",
+                    "unstable" => "Instável: carga acima da crítica elástica ou perda de estabilidade no caminho. Nenhum resultado foi aceito.",
                     "cancelled" => "Análise cancelada.",
                     _ => "Estado desconhecido.",
                 },
@@ -202,6 +265,7 @@ impl AnalysisPanel {
                 });
             }
             show_shells(ui, report, result);
+            show_second_order(ui, project, result);
             ui.collapsing("Diagnósticos do motor", |ui| {
                 for diagnostic in result["diagnostics"].as_array().into_iter().flatten() {
                     ui.label(format!(
@@ -213,6 +277,168 @@ impl AnalysisPanel {
                 }
             });
         });
+    }
+}
+
+impl AnalysisPanel {
+    /// Controles de segunda ordem; `Err` quando um texto é inválido.
+    fn second_order_controls(&mut self, ui: &mut egui::Ui) -> Result<Option<SecondOrderRequest>, ()> {
+        ui.label(RichText::new("Segunda ordem e estabilidade").strong());
+        ui.horizontal_wrapped(|ui| {
+            for (value, label) in SECOND_ORDER_CHOICES {
+                ui.radio_value(&mut self.second_order, value, label);
+            }
+        });
+        if self.second_order.is_empty() {
+            return Ok(None);
+        }
+        ui.checkbox(&mut self.buckling, "Flambagem elástica (diagnóstico, nunca resistência)");
+        ui.horizontal(|ui| {
+            let label = ui.label("Subelementos por barra (vazio = 4)");
+            ui.text_edit_singleline(&mut self.segments).labelled_by(label.id);
+        });
+        ui.horizontal(|ui| {
+            let label = ui.label("Incrementos de carga (vazio = 1)");
+            ui.text_edit_singleline(&mut self.load_steps).labelled_by(label.id);
+        });
+        ui.horizontal(|ui| {
+            let label = ui.label("Desaprumo global (rad, vazio = nenhum)");
+            ui.text_edit_singleline(&mut self.sway_ratio).labelled_by(label.id);
+            ui.radio_value(&mut self.sway_along_y, false, "+X");
+            ui.radio_value(&mut self.sway_along_y, true, "+Y");
+        });
+        ui.horizontal(|ui| {
+            let label = ui.label("Origem do desaprumo");
+            ui.text_edit_singleline(&mut self.sway_source).labelled_by(label.id);
+        });
+        ui.horizontal(|ui| {
+            let label = ui.label("Justificativa do desaprumo");
+            ui.text_edit_singleline(&mut self.sway_justification).labelled_by(label.id);
+        });
+        let segments = parse_count(&self.segments, 4, 200);
+        let steps = parse_count(&self.load_steps, 1, 1000);
+        let ratio_text = self.sway_ratio.trim().replace(',', ".");
+        let sway = if ratio_text.is_empty() {
+            Ok(None)
+        } else {
+            match ratio_text.parse::<f64>() {
+                Ok(ratio) if ratio.is_finite() && ratio != 0.0
+                    && !self.sway_source.trim().is_empty()
+                    && !self.sway_justification.trim().is_empty() =>
+                {
+                    Ok(Some(SwayRequest {
+                        direction: if self.sway_along_y { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] },
+                        ratio,
+                        source: self.sway_source.trim().to_owned(),
+                        justification: self.sway_justification.trim().to_owned(),
+                    }))
+                }
+                _ => Err(()),
+            }
+        };
+        match (segments, steps, sway) {
+            (Ok(segments_per_member), Ok(load_steps), Ok(sway)) => Ok(Some(SecondOrderRequest {
+                formulation: self.second_order,
+                segments_per_member,
+                load_steps,
+                buckling: self.buckling,
+                sway,
+            })),
+            _ => {
+                ui.colored_label(
+                    Color32::LIGHT_RED,
+                    "Segunda ordem: subelementos de 1 a 200, incrementos de 1 a 1000 e desaprumo numérico não nulo com origem e justificativa.",
+                );
+                Err(())
+            }
+        }
+    }
+}
+
+/// Relatório de segunda ordem: formulação, domínio, estado por caso,
+/// caminho de carga, amplificação, flambagem e conjunto ativo.
+fn show_second_order(ui: &mut egui::Ui, project: &Project, result: &Value) {
+    let report = &result["nonlinear"];
+    if report.is_null() {
+        return;
+    }
+    ui.label(RichText::new("Segunda ordem").strong());
+    ui.label(format!("Formulação: {}", report["formulation"].as_str().unwrap_or("")));
+    ui.collapsing("Domínio e critérios declarados", |ui| {
+        for line in report["domain"].as_array().into_iter().flatten() {
+            ui.small(line.as_str().unwrap_or(""));
+        }
+        ui.small(report["convergence_criteria"].as_str().unwrap_or(""));
+    });
+    for case in report["cases"].as_array().into_iter().flatten() {
+        let state = case["state"].as_str().unwrap_or("");
+        ui.colored_label(
+            if state == "converged" { Color32::LIGHT_GREEN } else { Color32::LIGHT_RED },
+            format!(
+                "Caso {}: {} | fator de carga alcançado {:.4} | {} incrementos registrados",
+                case["case"].as_str().unwrap_or(""),
+                match state {
+                    "converged" => "convergido",
+                    "not_converged" => "não convergido, sem resultado",
+                    "unstable" => "instável, sem resultado",
+                    "mechanism" => "mecanismo, sem resultado",
+                    "outside_domain" => "fora do domínio, sem resultado",
+                    "cancelled" => "cancelado",
+                    _ => "estado desconhecido",
+                },
+                number(&case["load_factor_reached"]).unwrap_or(f64::NAN),
+                case["steps"].as_array().map_or(0, Vec::len)
+            ),
+        );
+        if let Some(amplification) = number(&case["amplification"]) {
+            ui.label(format!("Amplificação da maior translação: {amplification:.4}"));
+        }
+        if let Some(buckling) = case["buckling"].as_object() {
+            ui.label(format!(
+                "Flambagem elástica ({}; conferência de Sturm {}): diagnóstico, não resistência; flambagem lateral com torção não coberta.",
+                buckling.get("state").and_then(Value::as_str).unwrap_or(""),
+                if buckling.get("sturm_check_passed") == Some(&Value::Bool(true)) { "aprovada" } else { "não aprovada" }
+            ));
+            for mode in buckling.get("modes").and_then(Value::as_array).into_iter().flatten() {
+                ui.label(format!(
+                    "  modo {}: fator crítico λ = {:.4} (multiplicidade {})",
+                    mode["index"],
+                    number(&mode["load_factor"]).unwrap_or(f64::NAN),
+                    mode["multiplicity"]
+                ));
+            }
+        }
+        for member in case["members"].as_array().into_iter().flatten() {
+            let id = member["member"].as_str().unwrap_or("");
+            let name = project
+                .model
+                .analytical_members
+                .iter()
+                .find(|m| m.id.to_string() == id)
+                .map_or_else(|| id.to_owned(), |m| m.name.clone());
+            ui.label(format!(
+                "Barra {name} ({}): {}, N = {:.4e} N",
+                member["behavior"].as_str().unwrap_or(""),
+                if member["active"] == true { "ativa" } else { "frouxa, sem rigidez" },
+                number(&member["axial_force_n"]).unwrap_or(f64::NAN)
+            ));
+        }
+        for support in case["supports"].as_array().into_iter().flatten() {
+            ui.label(format!(
+                "Apoio unilateral {} {}: {}",
+                node_name(project, support["node"].as_str().unwrap_or("")),
+                support["dof"].as_str().unwrap_or(""),
+                if support["engaged"] == true { "em contato" } else { "descolado" }
+            ));
+        }
+        for imperfection in case["imperfections"].as_array().into_iter().flatten() {
+            ui.small(format!(
+                "Imperfeição {} ({}): {}",
+                imperfection["kind"].as_str().unwrap_or(""),
+                imperfection["source"].as_str().unwrap_or(""),
+                imperfection["justification"].as_str().unwrap_or("")
+            ));
+        }
     }
 }
 

@@ -129,6 +129,44 @@ pub(super) struct IfcPreviewArgs {
     #[serde(default)]
     connection: Option<prumo_domain::ifc_import::ConnectionRule>,
 }
+/// Esquema da opção de segunda ordem (PRU-026): formulação, subdivisão,
+/// incrementos, critérios de convergência, flambagem e imperfeições com
+/// origem obrigatória. Limites do motor publicados no próprio esquema.
+fn second_order_schema() -> serde_json::Value {
+    use prumo_solver::{
+        MAX_BUCKLING_ITERATIONS, MAX_BUCKLING_MODES, MAX_IMPERFECTIONS, MAX_ITERATIONS,
+        MAX_LOAD_STEPS, MAX_SEGMENTS_PER_MEMBER,
+    };
+    let origin = json!({"type":"object","additionalProperties":false,"required":["source","justification"],"properties":{
+        "source":{"type":"string","minLength":1,"maxLength":500},
+        "justification":{"type":"string","minLength":1,"maxLength":2000}}});
+    let direction = json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3});
+    let tagged = |name: &str, body: serde_json::Value| {
+        json!({"type":"object","additionalProperties":false,"required":[name],"properties":{name: body}})
+    };
+    json!({"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,"properties":{
+        "formulation":{"type":"string","enum":["first_order","p_delta","corotational"]},
+        "segments_per_member":{"type":"integer","minimum":1,"maximum":MAX_SEGMENTS_PER_MEMBER},
+        "load_steps":{"type":"integer","minimum":1,"maximum":MAX_LOAD_STEPS},
+        "max_iterations":{"type":"integer","minimum":1,"maximum":MAX_ITERATIONS},
+        "force_tolerance":{"type":"number","exclusiveMinimum":0},
+        "displacement_tolerance":{"type":"number","exclusiveMinimum":0},
+        "energy_tolerance":{"type":"number","exclusiveMinimum":0},
+        "max_active_set_iterations":{"type":"integer","minimum":1},
+        "buckling":{"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,"properties":{
+            "modes":{"type":"integer","minimum":1,"maximum":MAX_BUCKLING_MODES},
+            "max_iterations":{"type":"integer","minimum":1,"maximum":MAX_BUCKLING_ITERATIONS},
+            "tolerance":{"type":"number","exclusiveMinimum":0}}}]},
+        "imperfections":{"type":"array","maxItems":MAX_IMPERFECTIONS,"items":{"oneOf":[
+            tagged("global_sway", json!({"type":"object","additionalProperties":false,"required":["direction","ratio","origin"],"properties":{"direction":direction,"ratio":{"type":"number"},"origin":origin}})),
+            tagged("member_bow", json!({"type":"object","additionalProperties":false,"required":["member","axis","amplitude_m","origin"],"properties":{"member":{"type":"string","format":"uuid"},"axis":{"type":"string","enum":["y","z"]},"amplitude_m":{"type":"number"},"origin":origin}})),
+            tagged("modal", json!({"type":"object","additionalProperties":false,"required":["mode","amplitude_m","origin"],"properties":{"mode":{"type":"integer","minimum":1},"amplitude_m":{"type":"number"},"origin":origin}})),
+            tagged("notional_loads", json!({"type":"object","additionalProperties":false,"required":["direction","ratio","origin"],"properties":{"direction":direction,"ratio":{"type":"number"},"origin":origin}}))
+        ]}},
+        "monitor":{"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,"required":["node","dof"],"properties":{"node":{"type":"string","format":"uuid"},"dof":{"type":"integer","minimum":0,"maximum":5}}}]}
+    }}]})
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AnalysisArgs {
@@ -142,6 +180,12 @@ struct AnalysisArgs {
     /// Malha das superfícies analíticas (cascas). Sem caminhos de arquivo.
     #[serde(default)]
     surfaces: Option<prumo_app::SurfaceMeshOptions>,
+    /// Segunda ordem, flambagem elástica e imperfeições (PRU-026).
+    #[serde(default)]
+    second_order: Option<prumo_solver::NonlinearSettings>,
+    /// Tirantes, escoras e cabos protendidos como hipótese desta análise.
+    #[serde(default)]
+    member_states: Vec<prumo_app::MemberStateHypothesis>,
 }
 
 impl AnalysisArgs {
@@ -156,6 +200,8 @@ impl AnalysisArgs {
                     .variable_section_subdivisions
                     .unwrap_or(defaults.variable_section_subdivisions),
                 surfaces: self.surfaces.unwrap_or(defaults.surfaces),
+                second_order: self.second_order,
+                member_states: self.member_states,
             },
         )
     }
@@ -570,7 +616,18 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
                 "grading":{"type":"number","minimum":prumo_solver::mesh::MIN_GRADING,"maximum":prumo_solver::mesh::MAX_GRADING},
                 "formulation":{"type":"string","enum":["mitc4"]},
                 "drilling_factor":{"type":"number","minimum":1e-8,"maximum":1}
-            }}
+            }},
+            "second_order": second_order_schema(),
+            "member_states":{"type":"array","maxItems":prumo_app::MAX_MEMBER_STATES,"items":{"type":"object","additionalProperties":false,
+                "required":["member_id","behavior","justification"],
+                "properties":{
+                    "member_id":{"type":"string","format":"uuid"},
+                    "justification":{"type":"string","minLength":1,"maxLength":2000},
+                    "behavior":{"oneOf":[
+                        {"type":"string","enum":["tension_only","compression_only"]},
+                        {"type":"object","additionalProperties":false,"required":["cable"],"properties":{"cable":{"type":"object","additionalProperties":false,"required":["pretension_n"],"properties":{"pretension_n":{"type":"number","minimum":0}}}}}
+                    ]}
+                }}}
         });
         result.push(definition(
             "prumo.analysis.run",

@@ -4,7 +4,7 @@ use crate::access_tests::{sdk_options, wire};
 use prumo_domain::model::ModelEdit;
 use uuid::Uuid;
 
-fn edit(host: &ProjectService, revision: u64, value: Value) -> prumo_domain::Project {
+pub(super) fn edit(host: &ProjectService, revision: u64, value: Value) -> prumo_domain::Project {
     let edit: ModelEdit = serde_json::from_value(value).unwrap();
     host.edit_model(revision, edit).unwrap()
 }
@@ -15,7 +15,7 @@ fn material(modulus_gpa: f64) -> Value {
 }
 
 /// Balanço de 4 m, seção 0,2 x 0,4 m, carga de 10 kN na ponta.
-fn cantilever(path: &Path) -> (ProjectService, Uuid, Uuid) {
+pub(super) fn cantilever(path: &Path) -> (ProjectService, Uuid, Uuid) {
     let host = ProjectService::open(path, AccessMode::ReadWrite, "ui").unwrap();
     let project = host.create("Balanço MCP", LengthUnit::Metre).unwrap();
     let project = edit(

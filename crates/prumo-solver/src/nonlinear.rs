@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const METHOD_FIRST_ORDER: &str = "Primeira ordem com conjunto ativo de barras e apoios unilaterais (equilíbrio na geometria inicial)";
 pub const METHOD_PDELTA: &str = "Segunda ordem linearizada: K + Kg(N) com N iterado (ponto fixo) até os critérios; P-Δ global e P-δ pela subdivisão declarada; incrementos de carga proporcionais";
-pub const METHOD_COROTATIONAL: &str = "Grandes deslocamentos e rotações com pequenas deformações: barra corrotacional, Newton-Raphson incremental-iterativo sob controle de carga, tangente por diferenças centrais das forças internas";
+pub const METHOD_COROTATIONAL: &str = "Grandes deslocamentos e rotações com pequenas deformações: barra corrotacional, Newton-Raphson incremental-iterativo sob controle de carga (incremento sem convergência dividido ao meio até 10 vezes; tangente indefinida fora do equilíbrio substituída pela do início do incremento), tangente por diferenças centrais das forças internas";
 pub const CRITERIA: &str = "Convergência quando, ao mesmo tempo: ‖R‖∞/‖F‖∞ ≤ force_tolerance (na formulação corotacional, ‖R‖∞ abaixo do piso de arredondamento 64·ε·EA·|x|máx/L₀ também é aceito, porque a corda vem da diferença de posições absolutas); ‖Δu‖∞/‖u‖∞ ≤ displacement_tolerance (rotações multiplicadas pelo maior comprimento de subelemento, para que translações e rotações tenham a mesma unidade); |Δuᵀ R| / |Δu₁ᵀ R₀| ≤ energy_tolerance. Estabilidade: a matriz tangente deve ser definida positiva (LDLᵀ sem pivotamento); perda dessa propriedade com a rigidez elástica definida positiva é instabilidade, e com ela singular é mecanismo.";
 
 pub fn min_segments(input: &AnalysisInput) -> u32 {

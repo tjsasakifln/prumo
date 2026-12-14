@@ -13,7 +13,8 @@ mod storage;
 mod transactions;
 pub use access::{AccessScope, ProjectGrant, ScopedModelView};
 pub use analysis::{
-    LastLinearAnalysis, LinearAnalysisOptions, LinearAnalysisReport, Translation, TranslationIssue,
+    LastLinearAnalysis, LinearAnalysisOptions, LinearAnalysisReport, MAX_MEMBER_STATES, MemberStateBehavior,
+    MemberStateHypothesis, Translation, TranslationIssue,
 };
 pub use shells::{MeshStudyReport, SurfaceMeshOptions, SurfaceMeshSummary};
 #[cfg(test)]

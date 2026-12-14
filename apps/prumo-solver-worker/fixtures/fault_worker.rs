@@ -91,6 +91,31 @@ fn main() {
             let force = at + out[at..].find("\"force_n\":[").unwrap() + 11;
             let end = force + out[force..].find(']').unwrap();
             out.replace_range(force..end, "0.0,0.0,0.0");
+        } else if name.starts_with("tamper_nl_axial") {
+            // Segunda ordem: zera o esforço normal de todos os subelementos
+            // (resposta de primeira ordem apresentada como P-Δ).
+            let start = out.find("\"segments\":[").unwrap();
+            let mut tail = out[start..].to_owned();
+            let mut from = 0;
+            while let Some(k) = tail[from..].find("\"axial_force_n\":") {
+                let value = from + k + 16;
+                let end = value + tail[value..].find([',', '}']).unwrap();
+                tail.replace_range(value..end, "0.0");
+                from = value;
+            }
+            out.replace_range(start.., &tail);
+        } else if name.starts_with("tamper_nl_amplification") {
+            let start = out.find("\"amplification\":").unwrap() + 16;
+            let end = start + out[start..].find([',', '}']).unwrap();
+            out.replace_range(start..end, "1.0");
+        } else if name.starts_with("tamper_nl_resistance") {
+            out = out.replacen("\"usable_as_resistance\":false", "\"usable_as_resistance\":true", 1);
+        } else if name.starts_with("tamper_nl_lambda") {
+            // Fator crítico abaixo de 1 num caso declarado convergido.
+            let at = out.find("\"modes\":[{").unwrap();
+            let start = at + out[at..].find("\"load_factor\":").unwrap() + 14;
+            let end = start + out[start..].find([',', '}']).unwrap();
+            out.replace_range(start..end, "0.5");
         } else {
             out = out.replacen(
                 "\"reactions\":[{",

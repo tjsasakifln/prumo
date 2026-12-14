@@ -201,6 +201,9 @@ impl InspectionPayload {
                     "refused",
                     "cancelled",
                     "limit_exceeded",
+                    // Segunda ordem (PRU-026): nunca aprovados.
+                    "not_converged",
+                    "unstable",
                     // Estudo de malha (PRU-023): o estado do estudo, não o do
                     // nível mais fino, para não parecer resultado aprovado.
                     "mesh_study_converged",
