@@ -99,6 +99,7 @@ fn floor() -> AnalysisInput {
             }],
         }],
         settings: SolverSettings::default(),
+        shells: Vec::new(),
         coupling: Coupling {
             diaphragms: vec![Diaphragm {
                 id: "D1".into(),

@@ -137,6 +137,7 @@ fn model() -> AnalysisInput {
         ],
         settings: SolverSettings::default(),
         coupling: Default::default(),
+        shells: Vec::new(),
     }
 }
 

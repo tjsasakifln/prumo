@@ -29,6 +29,45 @@ pub struct AnalysisInput {
     /// Constraints, diaphragms and substructures (PRU-024).
     #[serde(default, skip_serializing_if = "crate::coupling::Coupling::is_empty")]
     pub coupling: crate::coupling::Coupling,
+    /// Four-node flat shell elements (PRU-023). Absent in bar-only models.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shells: Vec<Shell>,
+}
+
+/// Transverse shear treatment of the shell element.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellFormulation {
+    /// MITC4 assumed covariant shear strain: free of shear locking.
+    #[default]
+    Mitc4,
+    /// Fully integrated shear strain. Locks in thin plates; accepted only for
+    /// the locking study and always reported with a warning.
+    FullIntegrationLockingStudy,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShellMaterialProperties {
+    pub elastic_modulus_pa: f64,
+    pub poisson_ratio: f64,
+}
+
+/// Flat four-node shell. Nodes are counter-clockwise seen from `normal`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shell {
+    pub id: String,
+    /// Region (surface) the element belongs to; results are grouped by region.
+    pub region: String,
+    pub nodes: [String; 4],
+    pub thickness_m: f64,
+    pub material: ShellMaterialProperties,
+    /// Declared unit normal; the node order must agree with it.
+    pub normal: [f64; 3],
+    /// Reference direction of the local x axis (projected on the element plane).
+    pub local_x: [f64; 3],
+    pub formulation: ShellFormulation,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -246,6 +285,12 @@ pub enum Load {
         dof: usize,
         value: f64,
     },
+    /// Uniform traction on the mid-surface of a shell, global axes, N/m² of
+    /// mid-surface area (a pressure p along the normal n is `p·n`).
+    ShellTraction {
+        shell: String,
+        traction_pa: [f64; 3],
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -275,6 +320,30 @@ pub struct SolverSettings {
     pub stations_per_member: u32,
     /// Minimum flexible length / depth for Euler-Bernoulli without justification.
     pub euler_bernoulli_min_slenderness: f64,
+    /// Shell drilling penalty α in γ = α·G·t (Hughes-Brezzi). Explicit hypothesis.
+    #[serde(default = "default_drilling")]
+    pub shell_drilling_factor: f64,
+    /// Radius of the region marked singular around a singular point (m). `None`
+    /// uses 1.5 × the largest element edge touching the point (mesh dependent).
+    #[serde(default)]
+    pub shell_singular_radius_m: Option<f64>,
+    /// Maximum warping |w|/√A of a flat shell element.
+    #[serde(default = "default_max_warp")]
+    pub shell_max_warp_ratio: f64,
+    /// Maximum aspect ratio (longest / shortest edge).
+    #[serde(default = "default_max_aspect")]
+    pub shell_max_aspect_ratio: f64,
+}
+
+pub const DEFAULT_SHELL_DRILLING_FACTOR: f64 = 1.0e-3;
+const fn default_drilling() -> f64 {
+    DEFAULT_SHELL_DRILLING_FACTOR
+}
+const fn default_max_warp() -> f64 {
+    0.05
+}
+const fn default_max_aspect() -> f64 {
+    20.0
 }
 
 impl Default for SolverSettings {
@@ -288,6 +357,10 @@ impl Default for SolverSettings {
             equilibrium_tolerance: 1.0e-8,
             stations_per_member: 11,
             euler_bernoulli_min_slenderness: 10.0,
+            shell_drilling_factor: DEFAULT_SHELL_DRILLING_FACTOR,
+            shell_singular_radius_m: None,
+            shell_max_warp_ratio: default_max_warp(),
+            shell_max_aspect_ratio: default_max_aspect(),
         }
     }
 }
@@ -367,6 +440,8 @@ pub struct SignConvention {
     pub member_local_axes: String,
     pub internal_forces: String,
     pub stresses: String,
+    #[serde(default)]
+    pub shells: String,
 }
 
 impl SignConvention {
@@ -378,6 +453,7 @@ impl SignConvention {
             member_local_axes: "x do início ao fim do trecho flexível; y dado por local_y; z = x × y.".into(),
             internal_forces: "Esforço na seção x = ação da parte posterior (x, L] sobre a anterior [0, x], eixos locais: N > 0 tração; Vy, Vz forças nos sentidos +y, +z; T, My, Mz momentos pela regra da mão direita.".into(),
             stresses: "σ(y, z) = N/A − Mz·y/Iz + My·z/Iy; Mz > 0 comprime a fibra +y, My > 0 traciona a fibra +z.".into(),
+            shells: "Cascas: z local = normal declarada (nós em sentido anti-horário vistos de +z); x local = direção de referência projetada; y = z × x. nx, ny, nxy (N/m) = ∫σ dz, positivos em tração; mx, my, mxy (N·m/m) = ∫σ·z dz, mx > 0 traciona a face +z; qx, qy (N/m) = ∫τ dz. Tração de superfície em N/m² da superfície média, eixos globais.".into(),
         }
     }
 }
@@ -459,6 +535,122 @@ pub struct CaseResult {
     pub condensed_work_j: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constraint_forces: Vec<crate::coupling::ConstraintForce>,
+    /// ½·uᵀf over the free equations: strain energy of the discrete solution
+    /// when no displacement is prescribed (J).
+    #[serde(default)]
+    pub external_work_j: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shells: Vec<ShellResult>,
+    /// Smoothed nodal resultants (recovered), per region.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shell_nodes: Vec<ShellNodeResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shell_regions: Vec<ShellRegionResult>,
+}
+
+/// Element resultants at the centroid (mean of the 2×2 Gauss values), element
+/// local axes. See `SignConvention::shells`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShellResult {
+    pub shell: String,
+    pub region: String,
+    pub centroid_m: [f64; 3],
+    pub local_x: [f64; 3],
+    pub local_y: [f64; 3],
+    pub normal: [f64; 3],
+    pub membrane_n_per_m: [f64; 3],
+    pub moment_nm_per_m: [f64; 3],
+    pub shear_n_per_m: [f64; 2],
+    pub strain_energy_j: f64,
+    /// max |M_smoothed − M_element| at the corners / max |M| of the region:
+    /// recovery (Zienkiewicz-Zhu type) error indicator, dimensionless.
+    pub recovery_indicator: f64,
+    pub singular_zone: bool,
+}
+
+/// Nodal resultants recovered by area-weighted nodal averaging of the
+/// extrapolated Gauss values, rotated to the nodal frame of the region.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShellNodeResult {
+    pub node: String,
+    pub region: String,
+    pub membrane_n_per_m: [f64; 3],
+    pub moment_nm_per_m: [f64; 3],
+    pub shear_n_per_m: [f64; 2],
+    /// max(|m1|, |m2|) of the principal moments (N·m/m).
+    pub principal_moment_max_abs_nm_per_m: f64,
+    pub singular_zone: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SingularityKind {
+    /// Boundary vertex with interior angle above 180°.
+    ReentrantCorner,
+    /// Isolated restrained node (no restrained neighbour in the region).
+    PointSupport,
+    /// Node of the region where a bar is attached at a single point.
+    PointConnection,
+    /// Concentrated nodal force or couple on the region.
+    PointLoad,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SingularPoint {
+    pub node: String,
+    pub kind: SingularityKind,
+    pub position_m: [f64; 3],
+    pub radius_m: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShellRegionResult {
+    pub region: String,
+    pub elements: usize,
+    pub nodes: usize,
+    pub strain_energy_j: f64,
+    pub membrane_energy_j: f64,
+    pub bending_energy_j: f64,
+    pub shear_energy_j: f64,
+    pub drilling_energy_j: f64,
+    pub max_translation_m: f64,
+    pub max_translation_node: Option<String>,
+    /// Largest smoothed principal moment outside the singular zones.
+    pub peak_moment_regular_nm_per_m: Option<f64>,
+    pub peak_moment_regular_node: Option<String>,
+    /// Largest smoothed principal moment inside the singular zones. It depends
+    /// on the mesh and is never a design value.
+    pub peak_moment_singular_nm_per_m: Option<f64>,
+    pub singular_points: Vec<SingularPoint>,
+    /// Transverse shear energy dominates although the region is thin.
+    pub locking_suspected: bool,
+    pub max_recovery_indicator: f64,
+    pub recovery_method: String,
+    /// Always false: peaks are never converted into reinforcement or design values.
+    pub peaks_usable_for_design: bool,
+}
+
+/// Mesh quality of the shell elements, computed before the solution.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShellMeshReport {
+    pub elements: usize,
+    pub regions: usize,
+    pub min_jacobian_ratio: f64,
+    pub max_aspect_ratio: f64,
+    pub min_angle_deg: f64,
+    pub max_angle_deg: f64,
+    pub max_warp_ratio: f64,
+    pub min_thickness_m: f64,
+    pub max_thickness_m: f64,
+    /// Largest t / √(region area).
+    pub max_thickness_to_span: f64,
+    pub drilling_factor: f64,
+    pub formulation: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -481,6 +673,9 @@ pub struct AnalysisResult {
     pub cases: Vec<CaseResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coupling: Option<crate::coupling::CouplingReport>,
+    /// Present when the input has shells, also when the analysis is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_mesh: Option<ShellMeshReport>,
     /// Always false: a linear analysis never approves an engineering design.
     pub engineering_release: bool,
 }

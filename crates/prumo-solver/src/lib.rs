@@ -10,15 +10,19 @@ pub mod analysis;
 pub mod condensation;
 pub mod constraints;
 pub mod contract;
+pub mod convergence;
 pub mod coupling;
 pub mod element;
 pub mod grillage;
+pub mod mesh;
 pub mod process;
+pub mod shell;
+pub mod shell_analysis;
 pub mod sparse;
 
 pub use analysis::{
     ENGINE_NAME, ENGINE_VERSION, FreeSystem, analyse, analyse_capturing, analyse_with_cancel,
-    engine_identity, input_sha256, validate,
+    engine_identity, input_sha256, shell_mesh_report, validate,
 };
 pub use contract::*;
 pub use coupling::*;

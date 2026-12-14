@@ -63,6 +63,9 @@ pub struct LinearAnalysisOptions {
     /// Subelementos de uma barra de seção variável (estudo de convergência).
     #[serde(default = "default_subdivisions")]
     pub variable_section_subdivisions: u32,
+    /// Malha das superfícies analíticas (PRU-023).
+    #[serde(default)]
+    pub surfaces: crate::shells::SurfaceMeshOptions,
     /// Limite da razão entre a deformação da laje no plano e o deslocamento
     /// lateral para aceitar o diafragma rígido sem aviso (PRU-024).
     #[serde(default = "default_deformation_ratio")]
@@ -96,6 +99,7 @@ impl Default for LinearAnalysisOptions {
             diaphragm_max_deformation_ratio: DEFAULT_DIAPHRAGM_MAX_DEFORMATION_RATIO,
             diaphragm_max_opening_ratio: DEFAULT_DIAPHRAGM_MAX_OPENING_RATIO,
             substructures: Vec::new(),
+            surfaces: crate::shells::SurfaceMeshOptions::default(),
         }
     }
 }
@@ -115,6 +119,8 @@ pub struct Translation {
     pub sources: BTreeSet<SourceKey>,
     /// Recusas da tradução. Se não estiver vazia, o motor não é executado.
     pub issues: Vec<TranslationIssue>,
+    /// Malhas geradas para as superfícies analíticas.
+    pub surfaces: Vec<crate::shells::SurfaceMeshSummary>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -127,6 +133,9 @@ pub struct LinearAnalysisReport {
     /// `refused_by_translation` ou o estado do motor (`solved`, `singular_mechanism`...).
     pub status: String,
     pub translation_issues: Vec<TranslationIssue>,
+    /// Malhas das superfícies analíticas usadas no cálculo.
+    #[serde(default)]
+    pub surfaces: Vec<crate::shells::SurfaceMeshSummary>,
     pub result: Option<solver::AnalysisResult>,
     pub result_sha256: Option<String>,
     /// Registro no grafo de dependências, quando a sessão tem escopo de modelo.
@@ -185,14 +194,17 @@ pub fn translate(
             &[],
         ));
     }
-    let regions = prumo_domain::surfaces::analytical_region_ids(project).map_err(invalid_input)?;
-    if !regions.is_empty() {
-        issues.push(issue(
-            "analytical_regions_require_pru_023",
-            "O modelo tem regiões analíticas de superfície; placas e cascas exigem PRU-023 e não entram na análise de barras.",
-            &regions.into_iter().collect::<Vec<_>>(),
-        ));
-    }
+    crate::shells::validate_options(&options.surfaces, &mut issues);
+    let surface_translation = crate::shells::translate_surfaces(
+        project,
+        options,
+        options
+            .surfaces
+            .refinement_level
+            .min(crate::shells::MAX_REFINEMENT_LEVEL),
+        &mut sources,
+        &mut issues,
+    )?;
     let state = mechanics::state(project).map_err(invalid_input)?;
     let coupling = translate_coupling(project, &state, options, &mut sources, &mut issues)?;
     let report = mechanics::analyse(project).map_err(invalid_input)?;
@@ -214,7 +226,7 @@ pub fn translate(
         sources.insert(key(SourceKind::MechanicalHypothesis, id));
     }
 
-    let nodes: Vec<solver::Node> = project
+    let mut nodes: Vec<solver::Node> = project
         .model
         .analytical_nodes
         .iter()
@@ -483,6 +495,12 @@ pub fn translate(
             moment_nm,
         });
     }
+    nodes.extend(surface_translation.nodes);
+    let settings = solver::SolverSettings {
+        shell_drilling_factor: options.surfaces.drilling_factor,
+        shell_singular_radius_m: surface_translation.singular_radius_m,
+        ..Default::default()
+    };
     let input = solver::AnalysisInput {
         schema_version: solver::SCHEMA_VERSION,
         units: solver::UNITS.into(),
@@ -494,13 +512,15 @@ pub fn translate(
             id: ACTIONS_CASE_ID.into(),
             loads,
         }],
-        settings: solver::SolverSettings::default(),
+        settings,
+        shells: surface_translation.shells,
         coupling,
     };
     Ok(Translation {
         input,
         sources,
         issues,
+        surfaces: surface_translation.summaries,
     })
 }
 
@@ -704,7 +724,7 @@ fn section_properties(
     })
 }
 
-fn summary(
+pub(crate) fn summary(
     result: &solver::AnalysisResult,
     result_sha256: &str,
     input: &solver::AnalysisInput,
@@ -735,6 +755,7 @@ fn summary(
                 .min(1.0)
         }),
         condition_estimate: result.condition_estimate,
+        shell_elements: input.shells.len(),
     }
 }
 
@@ -788,6 +809,7 @@ impl ProjectService {
             options,
             status: "refused_by_translation".into(),
             translation_issues: translation.issues.clone(),
+            surfaces: translation.surfaces.clone(),
             result: None,
             result_sha256: None,
             record_id: None,

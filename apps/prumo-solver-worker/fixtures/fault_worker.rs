@@ -42,6 +42,20 @@ fn main() {
             let start = out.find(key).unwrap() + key.len();
             let end = start + out[start..].find(',').unwrap();
             out.replace_range(start..end, "1.0e-2");
+        } else if name.starts_with("tamper_shell_peak") {
+            // Libera um pico de casca para dimensionamento.
+            out = out.replacen(
+                "\"peaks_usable_for_design\":false",
+                "\"peaks_usable_for_design\":true",
+                1,
+            );
+        } else if name.starts_with("tamper_shell_load") {
+            // Retira a contribuição de uma casca: a pressão continua na
+            // entrada, mas a reação de um apoio é alterada.
+            let at = out.find("\"reactions\":[{").unwrap();
+            let force = at + out[at..].find("\"force_n\":[").unwrap() + 11;
+            let end = force + out[force..].find(']').unwrap();
+            out.replace_range(force..end, "0.0,0.0,0.0");
         } else {
             out = out.replacen(
                 "\"reactions\":[{",

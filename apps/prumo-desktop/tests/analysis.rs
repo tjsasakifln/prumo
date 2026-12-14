@@ -160,3 +160,172 @@ fn legacy_member_is_refused_before_calculation_with_location() {
     assert!(report["result"].is_null());
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
+
+/// PRU-023: laje 4 x 4 m, 0,20 m, sobre quatro pilares 0,3 x 0,3 m de 3 m
+/// engastados na base, com 10 kN verticais no topo do pilar da origem.
+fn slab_on_columns(path: &Path) -> (ProjectService, Uuid) {
+    let host = ProjectService::open(path, AccessMode::ReadWrite, "ui").unwrap();
+    let project = host.create("Laje MCP", LengthUnit::Metre).unwrap();
+    let project = edit(
+        &host,
+        project.revision,
+        json!({"edit":"add_material","material":{"name":"Concreto de ensaio","family":"concrete",
+        "elastic_modulus":{"value":30,"unit":"gigapascal"},"density":{"value":2500,"unit":"kilogram_per_cubic_metre"},"poisson_ratio":0.2}}),
+    );
+    let material_id = project.model.materials[0].id;
+    let section = Uuid::new_v4();
+    let mut project = edit(
+        &host,
+        project.revision,
+        json!({"edit":"put_catalog_entry","entry":{"id":section,"revision":1,"name":"Pilar 30x30",
+        "source":{"publisher":"Prumo ensaio","reference":"Dimensões independentes","edition":"1",
+            "revision":"1","data_license":"Dado original","original_record":null},
+        "applicability":[],"customization":null,
+        "payload":{"kind":"section","shape":{"kind":"rectangle","width_m":0.3,"height_m":0.3}}}}),
+    );
+    let corners = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]];
+    let point = |x: f64, y: f64, z: f64| json!({"point":"coordinates","position":{"values":[x,y,z],"unit":"metre"}});
+    let mut columns = Vec::new();
+    for (k, c) in corners.iter().enumerate() {
+        let id = Uuid::new_v4();
+        project = edit(
+            &host,
+            project.revision,
+            json!({"edit":"edit_framing","command":{"operation":"put_member","id":id,"input":{
+            "name":format!("P{}", k + 1),"kind":"column",
+            "path":{"kind":"straight","start":point(c[0],c[1],0.0),"end":point(c[0],c[1],3.0)},
+            "material_id":material_id,"sections":[{"fraction":0,"section_id":section}],
+            "variation":"constant","alignment":"centroid",
+            "eccentricity":{"values":[0,0,0],"unit":"metre"},"roll_degrees":0,
+            "connections":[null,null]}}}),
+        );
+        let base = project
+            .model
+            .analytical_nodes
+            .iter()
+            .find(|n| n.position_m.as_array() == [c[0], c[1], 0.0])
+            .unwrap()
+            .id;
+        project = edit(
+            &host,
+            project.revision,
+            json!({"edit":"edit_mechanics","command":{"operation":"put_support","id":Uuid::new_v4(),"support":{
+            "name":format!("Base P{}", k + 1),"node_id":base,"frame":{"kind":"engineering"},
+            "conditions":[{"kind":"fixed"},{"kind":"fixed"},{"kind":"fixed"},{"kind":"fixed"},{"kind":"fixed"},{"kind":"fixed"}],
+            "template":"fixed","justification":"Bloco de ensaio."}}}),
+        );
+        columns.push(id);
+    }
+    project = edit(
+        &host,
+        project.revision,
+        json!({"edit":"edit_surfaces","command":{"action":"create","surface":{
+        "name":"Laje L1","role":"analytical_source","material_id":material_id,
+        "frame":{"origin_m":[0.0,0.0,3.0],"u":[1.0,0.0,0.0],"v":[0.0,1.0,0.0]},"kind":{"kind":"solid_slab"},
+        "outline":corners.iter().map(|c| json!({"x_m":c[0],"y_m":c[1]})).collect::<Vec<_>>(),
+        "openings":[],"thickness_m":0.2,"regions":[],
+        "supports":columns.iter().zip(&corners).map(|(id, c)| json!({"object_id":id,"point":{"x_m":c[0],"y_m":c[1]}})).collect::<Vec<_>>(),
+        "edge_conditions":[]}}}),
+    );
+    let top = project
+        .model
+        .analytical_nodes
+        .iter()
+        .find(|n| n.position_m.as_array() == [0.0, 0.0, 3.0])
+        .unwrap()
+        .id;
+    edit(
+        &host,
+        project.revision,
+        json!({"edit":"add_nodal_action","action":{"name":"Carga","application_node_id":top,
+        "force":{"values":[0,0,-10],"unit":"kilonewton"},"couple":{"values":[0,0,0],"unit":"newton_metre"},
+        "frame":{"kind":"engineering"}}}),
+    );
+    (host, material_id)
+}
+
+const MESH_LABEL: &str = "Tamanho da malha das superfícies (m, vazio = automático)";
+
+#[test]
+fn shell_mesh_and_mesh_study_are_shown_with_real_widgets() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("laje.prumo");
+    let (host, _) = slab_on_columns(&path);
+    drop(host);
+    let mut desktop = Desktop::new(path.clone());
+    {
+        let mut harness = Harness::builder()
+            .with_size(eframe::egui::vec2(1400.0, 4000.0))
+            .build_ui(|ui| desktop.render(ui));
+        harness.get_by_label("Análise linear").click();
+        harness.run();
+        // Valor inválido: mensagem e nenhum botão de execução.
+        harness.get_by_label(MESH_LABEL).click();
+        harness.run();
+        harness.get_by_label(MESH_LABEL).type_text("-1");
+        harness.run();
+        assert!(
+            harness
+                .query_by_label("Tamanho de malha inválido: informe um número positivo em metros.")
+                .is_some()
+        );
+        assert!(harness.query_by_label("Estudo de malha").is_none());
+        harness.key_press_modifiers(
+            eframe::egui::Modifiers {
+                ctrl: true,
+                command: true,
+                ..Default::default()
+            },
+            eframe::egui::Key::A,
+        );
+        harness.run();
+        harness.get_by_label(MESH_LABEL).type_text("2");
+        harness.run();
+        harness.get_by_label("Executar análise linear").click();
+        harness.step();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while harness.query_by_label("Malha de cascas").is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            harness.step();
+        }
+        assert!(harness.query_by_label("Malha de cascas").is_some());
+        assert!(
+            harness
+                .query_by_label("Picos em pontos singulares (cantos reentrantes, apoios, ligações e cargas pontuais) não são valores de dimensionamento.")
+                .is_some()
+        );
+    }
+    let report = desktop.view.analysis.report.clone().unwrap();
+    assert_eq!(report["status"], "solved", "{report}");
+    assert_eq!(report["options"]["surfaces"]["target_size_m"], 2.0);
+    assert!(report["surfaces"][0]["elements"].as_u64().unwrap() > 0);
+    {
+        let mut harness = Harness::builder()
+            .with_size(eframe::egui::vec2(1400.0, 4000.0))
+            .build_ui(|ui| desktop.render(ui));
+        harness.get_by_label("Análise linear").click();
+        harness.run();
+        harness.get_by_label(MESH_LABEL).type_text("2");
+        harness.run();
+        harness.get_by_label("Estudo de malha").click();
+        harness.step();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while harness
+            .query_by_label("Grandezas do estudo de malha")
+            .is_none()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+            harness.step();
+        }
+        assert!(
+            harness
+                .query_by_label("Grandezas do estudo de malha")
+                .is_some()
+        );
+    }
+    let study = desktop.view.analysis.study.clone().unwrap();
+    assert_eq!(study["levels"].as_array().unwrap().len(), 3);
+    assert_eq!(study["engineering_release"], false);
+    assert!(desktop.view.analysis.study_current);
+}

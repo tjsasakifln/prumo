@@ -138,10 +138,13 @@ pub fn run_worker(
     if cancel.load(Ordering::Acquire) {
         return Err(WorkerError::Cancelled);
     }
-    let entities = input.nodes.len() + input.members.len() + crate::analysis::interior_nodes(input);
+    let entities = input.nodes.len()
+        + input.members.len()
+        + input.shells.len()
+        + crate::analysis::interior_nodes(input);
     if entities > limits.max_entities {
         return Err(WorkerError::LimitExceeded(format!(
-            "{entities} nós, barras e nós internos de seção variável, acima de {}.",
+            "{entities} nós, barras, cascas e nós internos de seção variável, acima de {}.",
             limits.max_entities
         )));
     }
@@ -306,6 +309,35 @@ fn verify(
             {
                 return mismatch("Nós, barras ou reações do resultado");
             }
+            // Shells: every input shell once, in input order, with finite
+            // resultants; regions never release peaks for design.
+            let shells: Vec<&str> = input.shells.iter().map(|s| s.id.as_str()).collect();
+            let returned: Vec<&str> = case.shells.iter().map(|s| s.shell.as_str()).collect();
+            let regions: std::collections::BTreeSet<&str> =
+                input.shells.iter().map(|s| s.region.as_str()).collect();
+            let returned_regions: std::collections::BTreeSet<&str> = case
+                .shell_regions
+                .iter()
+                .map(|r| r.region.as_str())
+                .collect();
+            let finite = case.shells.iter().all(|s| {
+                s.membrane_n_per_m
+                    .iter()
+                    .chain(&s.moment_nm_per_m)
+                    .chain(&s.shear_n_per_m)
+                    .all(|v| v.is_finite())
+            });
+            if returned != shells
+                || returned_regions != regions
+                || case.shell_regions.len() != regions.len()
+                || case.shell_regions.iter().any(|r| r.peaks_usable_for_design)
+                || !finite
+            {
+                return mismatch("Cascas ou regiões do resultado");
+            }
+        }
+        if input.shells.is_empty() != result.shell_mesh.is_none() {
+            return mismatch("Relatório de malha de cascas");
         }
         // The declared equilibrium is not trusted: recompute it here.
         crate::analysis::recheck_equilibrium(input, result).map_err(|e| {

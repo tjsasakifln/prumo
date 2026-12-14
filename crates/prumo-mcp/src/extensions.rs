@@ -145,6 +145,33 @@ struct AnalysisArgs {
     diaphragm_max_opening_ratio: Option<f64>,
     #[serde(default)]
     substructures: Vec<prumo_app::SubstructureRequest>,
+    /// Malha das superfícies analíticas (cascas). Sem caminhos de arquivo.
+    #[serde(default)]
+    surfaces: Option<prumo_app::SurfaceMeshOptions>,
+}
+
+impl AnalysisArgs {
+    fn options(self) -> (u64, LinearAnalysisOptions) {
+        let defaults = LinearAnalysisOptions::default();
+        (
+            self.expected_revision,
+            LinearAnalysisOptions {
+                formulation: self.formulation.unwrap_or(defaults.formulation),
+                formulation_justification: self.formulation_justification,
+                variable_section_subdivisions: self
+                    .variable_section_subdivisions
+                    .unwrap_or(defaults.variable_section_subdivisions),
+                diaphragm_max_deformation_ratio: self
+                    .diaphragm_max_deformation_ratio
+                    .unwrap_or(defaults.diaphragm_max_deformation_ratio),
+                diaphragm_max_opening_ratio: self
+                    .diaphragm_max_opening_ratio
+                    .unwrap_or(defaults.diaphragm_max_opening_ratio),
+                substructures: self.substructures,
+                surfaces: self.surfaces.unwrap_or(defaults.surfaces),
+            },
+        )
+    }
 }
 
 pub(super) enum Operation {
@@ -179,6 +206,8 @@ pub(super) enum Operation {
     Material(Uuid, BTreeMap<PhysicalQuantity, PhysicalValue>),
     AnalysisRun(u64, LinearAnalysisOptions),
     AnalysisLast,
+    MeshStudy(u64, LinearAnalysisOptions),
+    MeshStudyLast,
 }
 impl Operation {
     pub(super) fn parse(name: &str, args: Value) -> Option<Result<Self, ErrorData>> {
@@ -242,25 +271,14 @@ impl Operation {
                 decode::<MaterialArgs>(args).map(|a| Self::Material(a.entry_id, a.conditions))
             }
             "prumo.analysis.run" => decode::<AnalysisArgs>(args).map(|a| {
-                let defaults = LinearAnalysisOptions::default();
-                Self::AnalysisRun(
-                    a.expected_revision,
-                    LinearAnalysisOptions {
-                        formulation: a.formulation.unwrap_or(defaults.formulation),
-                        formulation_justification: a.formulation_justification,
-                        variable_section_subdivisions: a
-                            .variable_section_subdivisions
-                            .unwrap_or(defaults.variable_section_subdivisions),
-                        diaphragm_max_deformation_ratio: a
-                            .diaphragm_max_deformation_ratio
-                            .unwrap_or(defaults.diaphragm_max_deformation_ratio),
-                        diaphragm_max_opening_ratio: a
-                            .diaphragm_max_opening_ratio
-                            .unwrap_or(defaults.diaphragm_max_opening_ratio),
-                        substructures: a.substructures,
-                    },
-                )
+                let (revision, options) = a.options();
+                Self::AnalysisRun(revision, options)
             }),
+            "prumo.analysis.mesh_study" => decode::<AnalysisArgs>(args).map(|a| {
+                let (revision, options) = a.options();
+                Self::MeshStudy(revision, options)
+            }),
+            "prumo.analysis.mesh_study_last" => decode::<Empty>(args).map(|_| Self::MeshStudyLast),
             "prumo.analysis.last" => decode::<Empty>(args).map(|_| Self::AnalysisLast),
             _ => return None,
         })
@@ -269,9 +287,12 @@ impl Operation {
         match self {
             Self::ViewExport => AccessScope::Model,
             Self::Preview(_) => AccessScope::Model,
-            Self::Verify | Self::Section(_) | Self::AnalysisRun(..) | Self::AnalysisLast => {
-                AccessScope::Calculation
-            }
+            Self::Verify
+            | Self::Section(_)
+            | Self::AnalysisRun(..)
+            | Self::AnalysisLast
+            | Self::MeshStudy(..)
+            | Self::MeshStudyLast => AccessScope::Calculation,
             _ => AccessScope::Read,
         }
     }
@@ -337,6 +358,16 @@ impl Operation {
                 serde_json::to_value(service.run_linear_analysis(revision, options, cancel)?)?
             }
             Self::AnalysisLast => serde_json::to_value(service.last_linear_analysis()?)?,
+            Self::MeshStudy(revision, options) => {
+                serde_json::to_value(service.run_mesh_study(revision, options, cancel)?)?
+            }
+            Self::MeshStudyLast => {
+                let last = service.last_mesh_study()?;
+                json!({
+                    "study": last.as_ref().map(|(report, _)| report),
+                    "current": last.as_ref().map(|(_, current)| *current),
+                })
+            }
         })
     }
 }
@@ -540,26 +571,49 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
         result.push(definition("prumo.verification.run","Executa casos analíticos de viga, treliça e pórtico e rejeição de mecanismo. Retorna evidência SHA, unidade, plataforma, build, dependências e estado. Não calcula o projeto nem libera engenharia.",json!({}),&[],true));
     }
     if grant.allows(AccessScope::Calculation) {
+        let analysis_args = json!({
+            "expected_revision":{"type":"integer","minimum":1},
+            "formulation":{"type":"string","enum":["euler_bernoulli","timoshenko"]},
+            "formulation_justification":{"oneOf":[{"type":"null"},{"type":"string","maxLength":2000}]},
+            "variable_section_subdivisions":{"type":"integer","minimum":1,"maximum":1000},
+            "surfaces":{"type":"object","additionalProperties":false,"properties":{
+                "target_size_m":{"oneOf":[{"type":"null"},{"type":"number","exclusiveMinimum":0}]},
+                "refinement_level":{"type":"integer","minimum":0,"maximum":3},
+                "local_refinement_factor":{"type":"number","exclusiveMinimum":0,"maximum":1},
+                "grading":{"type":"number","exclusiveMinimum":0},
+                "formulation":{"type":"string","enum":["mitc4","full_integration_locking_study"]},
+                "drilling_factor":{"type":"number","minimum":1e-8,"maximum":1}
+            }},
+            "diaphragm_max_deformation_ratio":{"type":"number","exclusiveMinimum":0,
+                "description":"Critério de uso do diafragma rígido: razão máxima entre a deformação estimada da laje no plano e o deslocamento lateral. Padrão 0,1 (triagem do Prumo, não normativa)."},
+            "diaphragm_max_opening_ratio":{"type":"number","minimum":0,"exclusiveMaximum":1,
+                "description":"Fração máxima de aberturas da laje para o diafragma rígido sem aviso. Padrão 0,3."},
+            "substructures":{"type":"array","maxItems":64,"items":{"type":"object","additionalProperties":false,
+                "properties":{"name":{"type":"string","minLength":1,"maxLength":128},
+                    "node_ids":{"type":"array","minItems":1,"maxItems":50000,"items":{"type":"string","format":"uuid"}}},
+                "required":["name","node_ids"]},
+                "description":"Subsistemas condensados na solução (superelementos); os nós internos são recuperados após a solução do contorno."}
+        });
         result.push(definition(
             "prumo.analysis.run",
-            "Executa a análise estática linear de pórticos e treliças da revisão informada num processo isolado, com o caso único 'acoes' (soma das ações nodais). Vínculos rígidos, equações de vínculo e diafragmas rígidos do modelo entram como restrições exatas (eliminação mestre–escravo, sem penalidade); restrições redundantes, conflitantes ou circulares são recusadas antes do cálculo com nó, grau e vínculo. Diafragma rígido informa centro de rigidez, excentricidade e critério de uso; semirrígido é recusado até as cascas. Subsistemas podem ser condensados com recuperação dos internos. Recusa superfícies, apoios unilaterais, seções excêntricas ou não principais e barras sem enquadramento. Retorna estado, deslocamentos, reações, esforços, forças nos vínculos, energia, equilíbrio, condicionamento e hash. Com escopo de modelo registra o resumo no grafo de dependências; não altera o modelo e não libera dimensionamento.",
-            json!({
-                "expected_revision":{"type":"integer","minimum":1},
-                "formulation":{"type":"string","enum":["euler_bernoulli","timoshenko"]},
-                "formulation_justification":{"oneOf":[{"type":"null"},{"type":"string","maxLength":2000}]},
-                "variable_section_subdivisions":{"type":"integer","minimum":1,"maximum":1000},
-                "diaphragm_max_deformation_ratio":{"type":"number","exclusiveMinimum":0,
-                    "description":"Critério de uso do diafragma rígido: razão máxima entre a deformação estimada da laje no plano e o deslocamento lateral. Padrão 0,1 (triagem do Prumo, não normativa)."},
-                "diaphragm_max_opening_ratio":{"type":"number","minimum":0,"exclusiveMaximum":1,
-                    "description":"Fração máxima de aberturas da laje para o diafragma rígido sem aviso. Padrão 0,3."},
-                "substructures":{"type":"array","maxItems":64,"items":{"type":"object","additionalProperties":false,
-                    "properties":{"name":{"type":"string","minLength":1,"maxLength":128},
-                        "node_ids":{"type":"array","minItems":1,"maxItems":50000,"items":{"type":"string","format":"uuid"}}},
-                    "required":["name","node_ids"]},
-                    "description":"Subsistemas condensados na solução (superelementos); os nós internos são recuperados após a solução do contorno."}
-            }),
+            "Executa a análise estática linear de pórticos, treliças e cascas da revisão informada num processo isolado, com o caso único 'acoes' (soma das ações nodais). Superfícies analíticas viram cascas MITC4 com malha própria (aberturas, pontos obrigatórios nos apoios, refinamento local). Vínculos rígidos, equações de vínculo e diafragmas do modelo entram como restrições exatas (eliminação mestre–escravo, sem penalidade); restrições redundantes, conflitantes ou circulares são recusadas antes do cálculo com nó, grau e vínculo. Diafragma rígido informa centro de rigidez, excentricidade e critério de uso. Subsistemas podem ser condensados com recuperação dos internos. Recusa apoios unilaterais, seções excêntricas, apoios de borda e regiões de espessura ainda não suportadas, com código e entidade. Retorna estado, deslocamentos, reações, esforços, resultantes de casca, forças nos vínculos, energia, qualidade de malha, pontos singulares, equilíbrio e hash. Picos singulares nunca são valores de dimensionamento. Com escopo de modelo registra o resumo no grafo de dependências; não altera o modelo e não libera dimensionamento.",
+            analysis_args.clone(),
             &["expected_revision"],
             false,
+        ));
+        result.push(definition(
+            "prumo.analysis.mesh_study",
+            "Estudo de convergência de malha das cascas: resolve três malhas aninhadas (nível informado, +1, +2) e calcula ordem observada, extrapolação de Richardson e GCI para trabalho externo, reações, deslocamento máximo, energia e momentos, com critérios registrados antes. Classifica cada grandeza como convergida, não convergida ou singular; pico em zona singular nunca é valor de dimensionamento. Registra a malha mais fina no grafo de dependências; não altera o modelo.",
+            analysis_args,
+            &["expected_revision"],
+            false,
+        ));
+        result.push(definition(
+            "prumo.analysis.mesh_study_last",
+            "Consulta o último estudo de malha desta sessão e se ele ainda corresponde ao modelo atual.",
+            json!({}),
+            &[],
+            true,
         ));
         result.push(definition(
             "prumo.analysis.last",

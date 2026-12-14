@@ -38,6 +38,7 @@ fn model(spec: &GrillageSpec, pressure: f64) -> AnalysisInput {
         }],
         settings: SolverSettings::default(),
         coupling: Default::default(),
+        shells: Vec::new(),
     }
 }
 

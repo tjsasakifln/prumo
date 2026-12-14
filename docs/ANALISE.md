@@ -1,4 +1,4 @@
-# Análise estática linear (PRU-021 e PRU-022)
+# Análise estática linear (PRU-021, PRU-022 e PRU-023)
 
 Este documento descreve o contrato do motor `prumo-solver`, a convenção de sinais e os limites do que está implementado. A análise está **em qualificação**: não dimensiona, não verifica normas, não libera emissão e todo resultado traz `engineering_release: false`.
 
@@ -8,7 +8,7 @@ Este documento descreve o contrato do motor `prumo-solver`, a convenção de sin
 2. O cliente `prumo_solver::process::run_worker` envia o pedido ao executável `prumo-solver-worker` por stdin/stdout, com limites de tamanho de mensagem e de entidades, prazo, cancelamento por encerramento do processo e conferência da resposta (protocolo, identificador do pedido, hash da entrada, unidades, motor, configuração e coerência entre estado e casos). Worker morto, mudo, com saída inválida ou acima do limite gera erro e nenhum resultado.
 3. Com escopo de modelo, o resumo (`InspectionPayload::LinearAnalysis`) é registrado no grafo de dependências numa nova revisão sem efeitos no modelo, ligado às fontes usadas: pertença, coordenadas, nós, barras, objetos físicos (enquadramento), materiais, entradas de catálogo, hipóteses mecânicas e ações. Qualquer alteração dessas fontes torna o registro obsoleto. Revisão alterada durante o cálculo gera conflito e nada é gravado. O resultado completo fica no serviço da sessão (`last_linear_analysis`); persistir resultados completos é escopo posterior.
 
-Interface (painel "Análise linear"), CLI do serviço e MCP (`prumo.analysis.run`, `prumo.analysis.last`) usam o mesmo `ProjectService::run_linear_analysis`.
+Interface (painel "Análise linear", botões "Executar análise linear" e "Estudo de malha"), CLI do serviço e MCP (`prumo.analysis.run`, `prumo.analysis.last`, `prumo.analysis.mesh_study`, `prumo.analysis.mesh_study_last`) usam o mesmo `ProjectService::run_linear_analysis` e `ProjectService::run_mesh_study`.
 
 ## Método
 
@@ -42,7 +42,13 @@ Interface (painel "Análise linear"), CLI do serviço e MCP (`prumo.analysis.run
 |---|---|
 | `member_without_framing` | Barra sem material e seção do enquadramento; o motor não presume propriedades |
 | `rigid_link_requires_pru_024` | Vínculo rígido exige restrições multiponto |
-| `analytical_regions_require_pru_023` | Placas e cascas |
+| `surface_kind_requires_equivalent_model` | Laje nervurada, treliçada ou com vazios: exige modelo equivalente declarado |
+| `surface_thickness_regions_pending` | Superfície com regiões de espessura própria (capitel, rebaixo) |
+| `surface_edge_support_requires_member_split` | Condição de borda sobre viga: exige dividir a viga nos nós da malha |
+| `surface_support_without_member_node` | Apoio de superfície que cita um pilar sem nó analítico no ponto; nada é ligado por coincidência |
+| `surface_support_outside_material` | Ponto de apoio fora da área material (abertura ou fora do contorno) |
+| `surface_mesh_invalid` | Contorno, abertura ou ponto obrigatório inválido para o gerador |
+| `invalid_mesh_options` | Nível de refinamento, tamanho, fator local, gradação ou fator de giro fora do domínio |
 | `unilateral_requires_pru_026` | Apoio unilateral (contato) |
 | `eccentric_member`, `eccentric_section` | Centroide fora da linha analítica; exige offsets explícitos |
 | `non_principal_section` | Produto de inércia não nulo (flexão oblíqua acoplada) |
@@ -52,9 +58,21 @@ Interface (painel "Análise linear"), CLI do serviço e MCP (`prumo.analysis.run
 
 O motor recusa ainda barras só tração, só compressão e cabos (`nonlinear_member_requires_pru_026`), empenamento restringido (`restrained_warping_not_modelled`), Euler-Bernoulli fora do domínio de esbeltez sem justificativa (`formulation_outside_domain`) e Timoshenko sem área de cisalhamento. Áreas de cisalhamento só são fornecidas pela tradução para retângulo (5/6·A) e círculo (0,9·A).
 
+## Cascas (PRU-023)
+
+- Elemento plano de 4 nós e 6 graus por nó: membrana Q4, flexão MITC4 (Reissner-Mindlin) e giro no plano por penalidade γ = α·G·t, α declarado (`shell_drilling_factor`, padrão 1e-3) e registrado no resultado. A variante `full_integration_locking_study` existe só para mostrar o travamento por cisalhamento e sai com aviso.
+- Convenção: z local é a normal declarada; nós em ordem anti-horária em torno dela; x local é `local_x` projetado; y = z × x. mx > 0 traciona a face +z; resultantes por unidade de comprimento (N/m, N·m/m), nos eixos locais do elemento e, suavizadas, no referencial nodal.
+- Carga de superfície `shell_traction` (Pa, eixos globais) por integração consistente; o equilíbrio do motor e o do cliente somam essas cargas.
+- Diagnósticos de malha antes da solução, com código e casca: `shell_inverted`, `shell_degenerate`, `shell_invalid_jacobian`, `shell_distorted`, `shell_warped`, `shell_aspect_ratio`, `shell_high_aspect_ratio`, `shell_angle`, `shell_orientation_inconsistent`, `shell_nonmanifold_edge`, `shell_thickness_jump`, `thick_shell`, `shell_thickness_outside_domain`, `invalid_shell_thickness`, `invalid_shell_axes`, `shell_repeated_node`, `duplicate_shell`. Depois da solução, `shear_locking_suspected` quando a energia de cisalhamento passa de 25 % da energia de flexão mais cisalhamento numa região delgada (√A/t ≥ 20).
+- Recuperação: valores nos pontos de Gauss extrapolados aos vértices e médias nodais ponderadas por área; indicador de recuperação do tipo ZZ por região. Pontos singulares (canto reentrante, apoio pontual, ligação pontual com barra, carga pontual) e raio de exclusão de 1,5 vez a maior aresta adjacente, ou o valor configurado. Cada região informa pico fora e dentro das zonas singulares; `peaks_usable_for_design` é sempre falso.
+- Malha do projeto: gerador próprio (`crates/prumo-solver/src/mesh.rs`) com aberturas, pontos obrigatórios nos apoios, refinamento local em cantos reentrantes, apoios e aberturas, controle de qualidade (ângulos, aspecto, jacobiano, área) e refinamento uniforme aninhado. É determinístico: a mesma entrada gera a mesma malha em qualquer processo.
+- Estudo de malha: três malhas aninhadas (níveis n, n+1, n+2), ordem observada, Richardson e GCI com Fs = 1,25. Critérios fixados antes: deslocamento, energia e reação 2 %, momento fora das zonas singulares 5 %, ordem mínima 0,5. Estados `converged`, `not_converged` e `singular`. O estudo inteiro é `converged` só se todas as grandezas regulares convergirem.
+- O cliente do processo isolado confere a lista de cascas e regiões, valores finitos, a presença do relatório de malha e recusa pico liberado para dimensionamento.
+
 ## Limites conhecidos
 
 - Um único caso de carga ("acoes"): a soma das ações nodais. Combinações, cargas de vão vindas do modelo e ações térmicas do modelo ainda não são traduzidas, embora o motor as aceite pelo contrato.
 - Sem não linearidade geométrica ou material, sem dinâmica, sem empenamento.
+- Cascas: ligação pilar-laje por um único nó é singular (rotação sob momento concentrado); a ligação pela seção do pilar ainda não existe, e o estudo de malha mostra a não convergência dessas grandezas. Cargas de superfície do domínio, regiões de espessura, lajes nervuradas e bordas apoiadas em vigas ainda não são traduzidas. A recuperação SPR no contorno não foi implementada; o momento de borda engastada converge devagar (ver evidências).
 - O resultado completo não é persistido no projeto; apenas o resumo com hash.
 - Contraprovas automatizadas não substituem revisão por profissional habilitado.

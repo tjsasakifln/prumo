@@ -6,6 +6,7 @@ pub use prumo_domain::Command;
 pub mod access;
 pub mod analysis;
 mod authoring;
+pub mod shells;
 pub use authoring::{WebViewExport, read_regular_host_file, reference_import_from_host_file};
 mod modeling;
 mod storage;
@@ -15,6 +16,7 @@ pub use analysis::{
     LastLinearAnalysis, LinearAnalysisOptions, LinearAnalysisReport, SubstructureRequest,
     Translation, TranslationIssue,
 };
+pub use shells::{MeshStudyReport, SurfaceMeshOptions, SurfaceMeshSummary};
 #[cfg(test)]
 mod storage_fault_tests;
 use prumo_domain::canonical::ModelSnapshot;
@@ -59,6 +61,7 @@ pub struct ProjectService {
     solver_worker: Option<PathBuf>,
     solver_limits: prumo_solver::process::WorkerLimits,
     last_analysis: Arc<Mutex<Option<analysis::LinearAnalysisReport>>>,
+    last_study: Arc<Mutex<Option<shells::MeshStudyReport>>>,
     #[cfg(test)]
     fault: Option<storage::SavePhase>,
 }
@@ -175,6 +178,7 @@ impl ProjectService {
             solver_worker: None,
             solver_limits: prumo_solver::process::WorkerLimits::default(),
             last_analysis: Arc::new(Mutex::new(None)),
+            last_study: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             fault: None,
         })
