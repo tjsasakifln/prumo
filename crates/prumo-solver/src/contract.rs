@@ -420,7 +420,10 @@ pub struct MemberResult {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Equilibrium {
-    /// Moments are taken about the global origin.
+    /// Moments are taken about `moment_reference_m`, the centre of the box
+    /// that bounds the nodes, so the moment check keeps its sensitivity in
+    /// models far from the global origin (projected coordinates).
+    pub moment_reference_m: [f64; 3],
     pub applied_force_n: [f64; 3],
     pub applied_moment_nm: [f64; 3],
     pub reaction_force_n: [f64; 3],

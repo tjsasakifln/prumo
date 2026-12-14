@@ -214,8 +214,36 @@ fn flexible_ends(
     ))
 }
 
+/// Interior nodes created by discretising variable sections (Σ subdivisions − 1).
+pub fn interior_nodes(input: &AnalysisInput) -> usize {
+    input
+        .members
+        .iter()
+        .map(|m| match &m.section {
+            SectionDefinition::Constant { .. } => 0,
+            SectionDefinition::Variable { subdivisions, .. } => {
+                (*subdivisions as usize).saturating_sub(1)
+            }
+        })
+        .fold(0usize, usize::saturating_add)
+}
+
 pub fn validate(input: &AnalysisInput) -> Vec<Diagnostic> {
     let mut out = Vec::new();
+    // Interior nodes are never supported, so each adds at least three free
+    // degrees of freedom: refuse before any discretisation is allocated.
+    let interior = interior_nodes(input);
+    if interior.saturating_mul(3) > input.settings.max_dofs {
+        out.push(diagnostic(
+            Severity::Error,
+            "dof_limit_exceeded",
+            format!(
+                "As subdivisões de seção variável criam {interior} nós internos, ao menos {} graus de liberdade livres, acima do limite de {}.",
+                interior.saturating_mul(3),
+                input.settings.max_dofs
+            ),
+        ));
+    }
     if input.schema_version != SCHEMA_VERSION || input.units != UNITS {
         out.push(diagnostic(
             Severity::Error,
@@ -350,6 +378,15 @@ pub fn validate(input: &AnalysisInput) -> Vec<Diagnostic> {
                 {
                     out.push(error_member("invalid_end_spring", id, format!("Barra '{id}', extremidade {}, grau {}: rigidez de mola positiva e finita (até 1e20 SI).", end + 1, DOF_LABELS[dof])));
                 }
+            }
+            // A truss bar has no bending or torsion stiffness: a spring on those
+            // degrees would be dropped, so it is refused instead of ignored.
+            if kind_truss
+                && conditions[1..]
+                    .iter()
+                    .any(|c| matches!(c, EndCondition::Spring { .. }))
+            {
+                out.push(error_member("truss_end_spring", id, format!("Barra de treliça '{id}', extremidade {}: mola em flexão ou torção não tem efeito numa barra só axial. Modele como pórtico ou retire a mola.", end + 1)));
             }
             if kind_truss && conditions[0] != EndCondition::Continuous {
                 out.push(error_member(
@@ -890,7 +927,13 @@ fn discretize<'a>(
         };
         for k in 0..count {
             let x0 = length * k as f64 / count as f64;
-            let x1 = length * (k + 1) as f64 / count as f64;
+            // The last segment ends exactly at the member length, so a load at
+            // fraction 1 is never lost to rounding of length·n/n.
+            let x1 = if k + 1 == count {
+                length
+            } else {
+                length * (k + 1) as f64 / count as f64
+            };
             let mid = (k as f64 + 0.5) / count as f64;
             let section = props_at(member, mid);
             let timoshenko = member.formulation == Formulation::Timoshenko;
@@ -1546,10 +1589,27 @@ fn equilibrium(
     equivalent: [f64; 2],
     tolerance: f64,
 ) -> Equilibrium {
+    // Reference point: centre of the bounding box of the nodes. Moments about
+    // it are not inflated by the distance to the global origin.
+    let (low, high) = input.nodes.iter().fold(
+        (
+            Vector3::repeat(f64::INFINITY),
+            Vector3::repeat(f64::NEG_INFINITY),
+        ),
+        |(lo, hi), n| {
+            let p = Vector3::from(n.position_m);
+            (lo.inf(&p), hi.sup(&p))
+        },
+    );
+    let reference = if input.nodes.is_empty() {
+        Vector3::zeros()
+    } else {
+        (low + high) / 2.0
+    };
     let positions: BTreeMap<&str, Vector3<f64>> = input
         .nodes
         .iter()
-        .map(|n| (n.id.as_str(), Vector3::from(n.position_m)))
+        .map(|n| (n.id.as_str(), Vector3::from(n.position_m) - reference))
         .collect();
     let members: BTreeMap<&str, &MemberModel> = model
         .members
@@ -1589,7 +1649,8 @@ fn equilibrium(
                 let l = mm.length;
                 let t = mm.rotation.transpose() * Vector3::x();
                 let f = (w0 + w1) * (l / 2.0);
-                let m = mm.start.cross(&f) + t.cross(&((w0 / 6.0 + w1 / 3.0) * l * l));
+                let m =
+                    (mm.start - reference).cross(&f) + t.cross(&((w0 / 6.0 + w1 / 3.0) * l * l));
                 add(&mut force, f);
                 add(&mut moment, m);
                 force_scale += f.abs().sum();
@@ -1607,7 +1668,8 @@ fn equilibrium(
                     LoadFrame::Global => Vector3::from(*v),
                     LoadFrame::Local => mm.rotation.transpose() * Vector3::from(*v),
                 };
-                let r = mm.start + mm.rotation.transpose() * Vector3::x() * (fraction * mm.length);
+                let r = mm.start - reference
+                    + mm.rotation.transpose() * Vector3::x() * (fraction * mm.length);
                 let f = to_global(force_n);
                 let m = r.cross(&f) + to_global(moment_nm);
                 add(&mut force, f);
@@ -1638,11 +1700,12 @@ fn equilibrium(
         moment[1] + reaction_moment[1],
         moment[2] + reaction_moment[2],
     ];
-    let extent = input
-        .nodes
-        .iter()
-        .map(|n| Vector3::from(n.position_m).norm())
-        .fold(1.0, f64::max);
+    // Half-diagonal of the bounding box: the lever arm of the model itself.
+    let extent = if input.nodes.is_empty() {
+        1.0
+    } else {
+        ((high - low) / 2.0).norm().max(1.0)
+    };
     let relative = |residual: &[f64; 3], scale: f64| {
         let max = residual.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
         if scale > 0.0 { max / scale } else { max }
@@ -1650,6 +1713,7 @@ fn equilibrium(
     let relative_force_error = relative(&residual_force, force_scale);
     let relative_moment_error = relative(&residual_moment, moment_scale + extent * force_scale);
     Equilibrium {
+        moment_reference_m: reference.into(),
         applied_force_n: force,
         applied_moment_nm: moment,
         reaction_force_n: reaction_force,
@@ -1661,4 +1725,56 @@ fn equilibrium(
         tolerance,
         passed: relative_force_error <= tolerance && relative_moment_error <= tolerance,
     }
+}
+
+/// Recomputes, from the input loads and the returned reactions, the global
+/// equilibrium of every case of a `solved` result. Used by the client to
+/// check a worker response instead of trusting its declared `passed`.
+/// An absolute floor of 1 N and 1 N·m in the scales keeps self-equilibrated
+/// cases (thermal actions on determinate structures) from failing on
+/// round-off alone.
+pub fn recheck_equilibrium(input: &AnalysisInput, result: &AnalysisResult) -> Result<(), String> {
+    let mut diagnostics = Vec::new();
+    let Some(model) = discretize(input, &mut diagnostics) else {
+        return Err("a entrada não pôde ser discretizada no cliente".into());
+    };
+    let tolerance = input.settings.equilibrium_tolerance;
+    for (case, declared) in input.load_cases.iter().zip(&result.cases) {
+        let check = equilibrium(
+            input,
+            &model,
+            case,
+            &declared.reactions,
+            [1.0, 1.0],
+            tolerance,
+        );
+        if !check.passed {
+            return Err(format!(
+                "caso '{}': desequilíbrio recalculado de força {:.3e} e de momento {:.3e}",
+                case.id, check.relative_force_error, check.relative_moment_error
+            ));
+        }
+        let scale = check
+            .applied_force_n
+            .iter()
+            .chain(&check.applied_moment_nm)
+            .fold(1.0_f64, |m, v| m.max(v.abs()));
+        let same = |a: &[f64; 3], b: &[f64; 3]| {
+            a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-9 * scale)
+        };
+        if !same(
+            &check.applied_force_n,
+            &declared.equilibrium.applied_force_n,
+        ) || !same(
+            &check.applied_moment_nm,
+            &declared.equilibrium.applied_moment_nm,
+        ) || check.moment_reference_m != declared.equilibrium.moment_reference_m
+        {
+            return Err(format!(
+                "caso '{}': ações aplicadas declaradas diferem das ações da entrada",
+                case.id
+            ));
+        }
+    }
+    Ok(())
 }
