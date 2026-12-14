@@ -1377,3 +1377,134 @@ fn raster_traces_convert_to_a_beam_after_calibration() {
     );
     assert_eq!(project.objects.len(), 1);
 }
+
+// ---------- Hostile inputs found by the independent review ----------
+
+/// Imports `bytes` in a worker thread and fails instead of hanging when the
+/// reader does not finish within `seconds` (debug build).
+fn import_within(seconds: u64, bytes: Vec<u8>) -> Result<ReferenceInspection, String> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut project = empty();
+        let id = Uuid::new_v4();
+        let outcome = try_ref(
+            &mut project,
+            ReferenceEdit::Import {
+                id,
+                reference: Box::new(import("hostil", &bytes)),
+            },
+        )
+        .map(|()| inspect(&project, id).unwrap());
+        let _ = sender.send(outcome);
+    });
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(seconds))
+        .expect("o leitor deve terminar sem custo exponencial")
+}
+
+#[test]
+fn nested_pdf_arrays_of_integers_are_read_in_linear_time() {
+    // `[1 0 [1 0 [...]]]` 60 levels deep: each "1 0" looks like the start of
+    // an indirect reference. A recursive lookahead would cost 2^60 steps.
+    let depth = 60;
+    let nested = format!("{}{}", "[1 0 ".repeat(depth), "]".repeat(depth));
+    let bytes = pdf_with(
+        &[
+            (b"0 0 m 10 0 l S".to_vec(), None, false),
+            (nested.into_bytes(), None, false),
+        ],
+        b"",
+        b"",
+        b"",
+    );
+    let inspection = import_within(20, bytes).unwrap();
+    assert_eq!(inspection.counts.get("line"), Some(&1), "{inspection:?}");
+}
+
+#[test]
+fn dxf_insert_fan_out_is_refused_by_the_expansion_limit() {
+    // Six levels of 20 inserts each, within the depth limit: 20^6 = 64 million
+    // visits of an empty leaf block from a file of a few kilobytes. Nothing is
+    // emitted, so the entity limit alone never stops the expansion.
+    let mut blocks = block("F0", [0.0, 0.0], "");
+    for level in 1..=6 {
+        let mut body = String::new();
+        for i in 0..20 {
+            body.push_str(&insert(
+                "0",
+                &format!("F{}", level - 1),
+                [f64::from(i), 0.0],
+                [1.0, 1.0],
+                0.0,
+            ));
+        }
+        blocks.push_str(&block(&format!("F{level}"), [0.0, 0.0], &body));
+    }
+    let bomb = dxf(
+        Some(4),
+        &[],
+        &blocks,
+        &insert("0", "F6", [0.0, 0.0], [1.0, 1.0], 0.0),
+    );
+    assert!(bomb.len() < 64 * 1024);
+    let error = import_within(30, bomb.into_bytes()).unwrap_err();
+    assert!(error.contains("Expansão de blocos excede"), "{error}");
+}
+
+#[test]
+fn repeated_image_drawing_decodes_once_and_total_pixels_are_bounded() {
+    // FIXTURE: two distinct 3000 × 3000 gray images (9 Mpx each, 18 Mpx in
+    // total, above the 16 Mpx decoding limit; 18 MiB decompressed, within
+    // the 32 MiB budget).
+    let side = 3000usize;
+    let image = |shade: u8| {
+        let data = zlib(&vec![shade; side * side]);
+        (
+            format!("<< /Type /XObject /Subtype /Image /Width {side} /Height {side} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>", data.len()).into_bytes(),
+            Some(data),
+            false,
+        )
+    };
+    // The same image drawn 200 times: decoded once, no pixel warning.
+    let repeated = "q 100 0 0 100 0 0 cm /Im1 Do Q\n".repeat(200);
+    let once = pdf_with(
+        &[(repeated.into_bytes(), None, false), image(255)],
+        b"/XObject << /Im1 5 0 R >>",
+        b"",
+        b"",
+    );
+    let inspection = import_within(60, once).unwrap();
+    assert!(
+        !inspection
+            .warnings
+            .iter()
+            .any(|w| w.contains("decodificados")),
+        "{:?}",
+        inspection.warnings
+    );
+    // Two distinct images exceed the total: the second is registered without
+    // decoding and the limit is reported.
+    let both = pdf_with(
+        &[
+            (
+                b"q 100 0 0 100 0 0 cm /Im1 Do Q q 100 0 0 100 200 0 cm /Im2 Do Q".to_vec(),
+                None,
+                false,
+            ),
+            image(255),
+            image(0),
+        ],
+        b"/XObject << /Im1 5 0 R /Im2 6 0 R >>",
+        b"",
+        b"",
+    );
+    let inspection = import_within(60, both).unwrap();
+    assert!(
+        inspection
+            .warnings
+            .iter()
+            .any(|w| w.contains("decodificados")),
+        "{:?}",
+        inspection.warnings
+    );
+}

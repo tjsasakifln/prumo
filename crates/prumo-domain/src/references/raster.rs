@@ -144,6 +144,9 @@ struct Run {
     end: usize,
 }
 
+/// Upper bound on open and closed bands kept while scanning one direction.
+const MAX_BANDS: usize = 200_000;
+
 pub(super) fn detect(raster: &Raster, options: VectorizeOptions, cap: usize) -> (Vec<Band>, bool) {
     let mut bands = Vec::new();
     let w = raster.width as usize;
@@ -180,21 +183,36 @@ pub(super) fn detect(raster: &Raster, options: VectorizeOptions, cap: usize) -> 
                     along += 1;
                 }
             }
+            // Runs are sorted by start: candidates for a band lie in a window
+            // found by binary search, so each line costs O(bands · log runs).
+            let starts: Vec<usize> = runs.iter().map(|r| r.start).collect();
+            let mut slots: Vec<Option<Run>> = runs.into_iter().map(Some).collect();
             let mut next_open = Vec::new();
             for band in std::mem::take(&mut open) {
                 let last = *band.last().expect("bands are never empty");
-                if let Some(position) = runs.iter().position(|r| {
-                    r.start.abs_diff(last.start) <= 2 && r.end.abs_diff(last.end) <= 2
-                }) {
+                let from = starts.partition_point(|start| start + 2 < last.start);
+                let found = (from..slots.len())
+                    .take_while(|k| starts[*k] <= last.start + 2)
+                    .find(|k| {
+                        slots[*k].is_some_and(|r| {
+                            r.start.abs_diff(last.start) <= 2 && r.end.abs_diff(last.end) <= 2
+                        })
+                    });
+                if let Some(k) = found {
                     let mut band = band;
-                    band.push(runs.remove(position));
+                    band.push(slots[k].take().expect("slot checked"));
                     next_open.push(band);
                 } else {
                     closed.push(band);
                 }
             }
-            next_open.extend(runs.into_iter().map(|r| vec![r]));
+            next_open.extend(slots.into_iter().flatten().map(|r| vec![r]));
             open = next_open;
+            // Bound memory before thickness filtering: a hostile pattern can
+            // open millions of one-line bands.
+            if open.len() + closed.len() > MAX_BANDS {
+                return (bands, true);
+            }
         }
         closed.extend(open);
         for band in closed {

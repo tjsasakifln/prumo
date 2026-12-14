@@ -325,6 +325,55 @@ impl ProjectService {
     }
 }
 
+/// Reads a regular host file chosen by the user, with a byte limit.
+///
+/// The path is checked without following links before it is opened, so a
+/// named pipe or device is never opened (opening one could block). The open
+/// descriptor is then checked again and, on Unix, must be the same file that
+/// was inspected; a swap between the two steps is refused. At most
+/// `limit + 1` bytes are read, so a file that grows is refused too.
+pub fn read_regular_host_file(
+    path: &std::path::Path,
+    limit: u64,
+    purpose: &str,
+) -> Result<Vec<u8>, AppError> {
+    use std::io::Read;
+    let inspected = std::fs::symlink_metadata(path)?;
+    if !inspected.file_type().is_file() {
+        return Err(AppError::InvalidInput(format!(
+            "Escolha um arquivo regular para {purpose}, sem link simbólico."
+        )));
+    }
+    if inspected.len() > limit {
+        return Err(AppError::InvalidInput(format!(
+            "O arquivo tem {} bytes e excede o limite de {limit} bytes para {purpose}.",
+            inspected.len()
+        )));
+    }
+    let file = std::fs::File::open(path)?;
+    let opened = file.metadata()?;
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        opened.dev() == inspected.dev() && opened.ino() == inspected.ino()
+    };
+    #[cfg(not(unix))]
+    let same = true;
+    if !opened.is_file() || !same {
+        return Err(AppError::InvalidInput(
+            "O arquivo mudou entre a verificação e a abertura; escolha-o de novo.".into(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(AppError::InvalidInput(
+            "O arquivo cresceu durante a leitura e excede o limite.".into(),
+        ));
+    }
+    Ok(bytes)
+}
+
 /// PRU-017: reads a reference file chosen by the trusted host (never by MCP).
 /// Only a regular file up to the domain limit is accepted; the bytes travel in
 /// the common `import` command, so interface and MCP share one validation.
@@ -334,29 +383,11 @@ pub fn reference_import_from_host_file(
     unit: Option<prumo_domain::references::DrawingUnit>,
     paper_scale_denominator: Option<f64>,
 ) -> Result<prumo_domain::references::ImportInput, AppError> {
-    use std::io::Read;
-    let limit = prumo_domain::references::MAX_SOURCE_BYTES as u64;
-    let metadata = std::fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_file() {
-        return Err(AppError::InvalidInput(
-            "Escolha um arquivo regular de referência, sem link simbólico.".into(),
-        ));
-    }
-    if metadata.len() > limit {
-        return Err(AppError::InvalidInput(format!(
-            "O arquivo tem {} bytes e excede o limite de {limit} bytes para referências.",
-            metadata.len()
-        )));
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(limit + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(AppError::InvalidInput(
-            "O arquivo cresceu durante a leitura e excede o limite.".into(),
-        ));
-    }
+    let bytes = read_regular_host_file(
+        path,
+        prumo_domain::references::MAX_SOURCE_BYTES as u64,
+        "referências",
+    )?;
     let file_name: String = path
         .file_name()
         .map(|x| {

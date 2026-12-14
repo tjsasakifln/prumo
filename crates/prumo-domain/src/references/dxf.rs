@@ -9,6 +9,9 @@ use super::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Upper bound on records walked while expanding INSERTs (all levels).
+const MAX_VISITED_RECORDS: usize = 400_000;
+
 type Fields = Vec<(i32, String)>;
 
 #[derive(Clone, Debug)]
@@ -253,6 +256,7 @@ pub(super) fn parse(bytes: &[u8], limits: &Limits) -> Result<Parsed, String> {
         limits,
         out: Vec::new(),
         points: 0,
+        visited: 0,
         ignored: BTreeMap::new(),
         warnings: BTreeSet::new(),
         stack: Vec::new(),
@@ -320,6 +324,9 @@ struct Context<'a> {
     limits: &'a Limits,
     out: Vec<ParsedEntity>,
     points: usize,
+    /// Records walked, counting every block expansion: bounds the work of
+    /// wide INSERT fan-out even when the blocks emit nothing.
+    visited: usize,
     ignored: BTreeMap<String, usize>,
     warnings: BTreeSet<String>,
     stack: Vec<String>,
@@ -353,6 +360,12 @@ impl Context<'_> {
         while k < records.len() {
             let record = &records[k];
             k += 1;
+            self.visited += 1;
+            if self.visited > MAX_VISITED_RECORDS {
+                return Err(format!(
+                    "Expansão de blocos excede {MAX_VISITED_RECORDS} registros percorridos; simplifique as inserções."
+                ));
+            }
             let mut layer = record.layer();
             if layer == "0"
                 && let Some(parent) = insert_layer

@@ -1105,3 +1105,110 @@ fn removed_promoted_element_only_allows_keeping_the_local_object() {
     );
     assert!(project.model.identities[&source].retired_revision.is_some());
 }
+
+#[test]
+fn reimport_refuses_moving_an_end_kept_on_a_shared_node() {
+    let mut project = empty();
+    let source = import(&mut project, "Pórtico A", A);
+    let steel = material(&mut project, "Aço");
+    let p1 = gid(A, "P1");
+    let p2 = gid(A, "P2");
+    let v1 = gid(A, "V1");
+    let column = Uuid::new_v4();
+    let beam = Uuid::new_v4();
+    let profile = |entry_id, name: &str| SectionChoice::FromProfile {
+        entry_id,
+        name: name.into(),
+    };
+    edit(
+        &mut project,
+        ifc(IfcEdit::Promote {
+            source_id: source,
+            items: vec![
+                PromotionItem {
+                    guid: p1.clone(),
+                    target: member(steel, profile(column, "P")),
+                },
+                PromotionItem {
+                    guid: p2.clone(),
+                    target: member(steel, SectionChoice::Existing { entry_id: column }),
+                },
+                PromotionItem {
+                    guid: v1.clone(),
+                    target: member(steel, profile(beam, "V")),
+                },
+            ],
+            connection: Some(ConnectionRule {
+                tolerance_m: 0.001,
+                justification: "Viga apoiada nos topos dos pilares.".into(),
+            }),
+        }),
+    );
+    let beam_id = state(&project).unwrap().sources[0]
+        .promotions
+        .iter()
+        .find(|p| p.guid == v1)
+        .unwrap()
+        .object_id;
+    let beam_now = |project: &Project| {
+        prumo_domain::framing::metadata(project.objects.iter().find(|o| o.id == beam_id).unwrap())
+            .unwrap()
+            .unwrap()
+    };
+    let connected = beam_now(&project).input.connections;
+    assert!(connected.iter().all(Option::is_some));
+    let apply = |content: String| {
+        ifc(IfcEdit::Reimport {
+            source_id: source,
+            content,
+            resolutions: vec![ConflictResolution {
+                guid: v1.clone(),
+                decision: Resolution::ApplyIncoming,
+            }],
+        })
+    };
+    // The beam grows 0.5 m in the IFC: its second end leaves the column top.
+    let longer = A.replace(
+        "#84=IFCEXTRUDEDAREASOLID(#83,#80,#21,6000.);",
+        "#84=IFCEXTRUDEDAREASOLID(#83,#80,#21,6500.);",
+    );
+    assert_ne!(longer, A);
+    let before = project.clone();
+    let refused = try_edit(&mut project, apply(longer.clone())).unwrap_err();
+    assert!(
+        refused.contains("extremidade 2") && refused.contains("nó compartilhado"),
+        "{refused}"
+    );
+    assert_eq!(project, before, "recusa sem alteração");
+    // Keeping the local object stays available and marks the divergence.
+    edit(
+        &mut project,
+        ifc(IfcEdit::Reimport {
+            source_id: source,
+            content: longer,
+            resolutions: vec![ConflictResolution {
+                guid: v1.clone(),
+                decision: Resolution::KeepLocal,
+            }],
+        }),
+    );
+    assert_eq!(beam_now(&project).input.connections, connected);
+    assert!(
+        state(&project).unwrap().sources[0]
+            .promotions
+            .iter()
+            .find(|p| p.guid == v1)
+            .unwrap()
+            .diverged_since_revision
+            .is_some()
+    );
+    // A change that keeps both ends (deeper profile) still applies on the nodes.
+    let mut fresh = before;
+    let deeper = A.replace("150.,300.,6.,10.,12.", "150.,350.,6.,10.,12.");
+    edit(&mut fresh, apply(deeper));
+    let updated =
+        prumo_domain::framing::metadata(fresh.objects.iter().find(|o| o.id == beam_id).unwrap())
+            .unwrap()
+            .unwrap();
+    assert_eq!(updated.input.connections, connected);
+}

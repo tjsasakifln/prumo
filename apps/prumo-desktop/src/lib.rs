@@ -828,27 +828,17 @@ impl eframe::App for Desktop {
     }
 }
 
-/// Reads at most `MAX_SOURCE_BYTES` + 1 bytes so an oversized file is refused
-/// without loading it whole. IFC (ISO 10303-21) text is 7-bit; other bytes
-/// are refused instead of being guessed.
+/// Reads a regular file of at most `MAX_SOURCE_BYTES` through the shared host
+/// reader (no links, pipes or devices; a file swapped or grown during the read
+/// is refused). The text must be valid UTF-8; other bytes are refused instead
+/// of being guessed.
 pub fn read_ifc_file(path: &std::path::Path) -> Result<(String, String), String> {
-    use std::io::Read;
-    let limit = prumo_domain::ifc_import::MAX_SOURCE_BYTES;
-    let file = std::fs::File::open(path)
-        .map_err(|error| format!("Não foi possível abrir o arquivo IFC: {error}"))?;
-    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
-        return Err("O caminho escolhido não é um arquivo.".into());
-    }
-    let mut bytes = Vec::new();
-    file.take(limit as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("Não foi possível ler o arquivo IFC: {error}"))?;
-    if bytes.len() > limit {
-        return Err(format!(
-            "Arquivo IFC recusado: maior que {} bytes, o limite de importação.",
-            limit
-        ));
-    }
+    let bytes = prumo_app::read_regular_host_file(
+        path,
+        prumo_domain::ifc_import::MAX_SOURCE_BYTES as u64,
+        "importação IFC",
+    )
+    .map_err(|error| format!("Arquivo IFC recusado: {error}"))?;
     let content = String::from_utf8(bytes)
         .map_err(|_| "Arquivo IFC recusado: conteúdo não é texto STEP válido.".to_string())?;
     let name = path

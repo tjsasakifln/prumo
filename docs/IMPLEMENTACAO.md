@@ -19,7 +19,12 @@ O planejamento integral permanece nas 250 issues. Esta página identifica o incr
 | PRU-013 | Pilares, vigas retas e curvas, seções variáveis, excentricidades, barras e treliças | [Matriz PRU-013](evidencias/PRU-013.md) |
 | PRU-014 | Lajes, painéis, nervuras, grelhas, aberturas, regiões de espessura e apoios candidatos | [Matriz PRU-014](evidencias/PRU-014.md) |
 | PRU-015 | Paredes, núcleos, vigas de acoplamento, escadas, rampas, patamares e continuidade declarada | [Matriz PRU-015](evidencias/PRU-015.md) |
-| PRU-016 a PRU-250 | Planejadas | [Roadmap](../ROADMAP.md) |
+| PRU-016 | Apoios com referencial próprio, liberações, molas com unidade, vínculos rígidos e diagnóstico de mecanismo local sem rigidez artificial (incremento na branch, issue aberta) | [Matriz PRU-016](evidencias/PRU-016.md) |
+| PRU-017 | Referências DXF, PDF e imagem com original preservado, calibração conferível, vetorização proposta e conversão com aceite (incremento na branch, issue aberta) | [Matriz PRU-017](evidencias/PRU-017.md) |
+| PRU-018 | Importação IFC como referência, reimportação por GUID com conflitos e promoção controlada (incremento na branch, issue aberta) | [Matriz PRU-018](evidencias/PRU-018.md) |
+| PRU-019 | Conjuntos com vínculo e exceções, cópia de pavimento, edição em lote com prévia e modelos de partida (incremento na branch, issue aberta) | [Matriz PRU-019](evidencias/PRU-019.md) |
+| PRU-020 | Revisão guiada por etapas com impedimentos, confirmações justificadas e emissão validada impedida (incremento na branch, issue aberta) | [Matriz PRU-020](evidencias/PRU-020.md) |
+| PRU-021 a PRU-250 | Planejadas | [Roadmap](../ROADMAP.md) |
 
 O primeiro incremento das PRU-011 a PRU-015 foi integrado pela PR #259. A PR #262 consolidou a base e os aceites das PRU-006 a PRU-010. A [PR #263](https://github.com/tjsasakifln/prumo/pull/263) e o [registro conjunto PRU-011 a PRU-015](evidencias/PRU-011-015.md) distinguem a matriz inicial, as correções e os ensaios da versão revisada. A ordem de aceite segue os estados registrados nas issues.
 

@@ -230,10 +230,17 @@ impl<'a> Lexer<'a> {
     fn value(&mut self, depth: usize) -> Result<Obj, String> {
         let first = self.object(depth)?;
         if let Obj::Int(number) = first {
+            // Lexical lookahead only: two bare tokens, never a nested object,
+            // so `[0 [0 [0 …]]]` stays linear instead of re-parsing each level.
             let saved = self.pos;
-            if let Ok(Obj::Int(generation)) = self.object(depth)
-                && let Ok(Obj::Keyword(k)) = self.object(depth)
-                && k == "R"
+            let token = |parser: &mut Self| {
+                parser.skip();
+                std::str::from_utf8(parser.regular())
+                    .ok()
+                    .map(str::to_owned)
+            };
+            if let Some(generation) = token(self).and_then(|t| t.parse::<i64>().ok())
+                && token(self).as_deref() == Some("R")
                 && let (Ok(n), Ok(g)) = (u32::try_from(number), u16::try_from(generation))
             {
                 return Ok(Obj::Ref(n, g));
@@ -317,6 +324,9 @@ fn find(data: &[u8], needle: &[u8], from: usize) -> Option<usize> {
 struct Document {
     objects: BTreeMap<u32, Stored>,
     trailers: Vec<Dict>,
+    /// Decompression budget left after object streams; the page content and
+    /// images share it, so the whole file stays within one documented limit.
+    budget_left: usize,
 }
 
 impl Document {
@@ -426,7 +436,11 @@ impl Document {
                 }
             }
         }
-        let mut document = Self { objects, trailers };
+        let mut document = Self {
+            objects,
+            trailers,
+            budget_left: limits.max_decompressed_bytes,
+        };
         for stored in document.objects.values() {
             if let Stored::Stream(stream) = stored
                 && stream.dict.get("Type").and_then(Obj::name) == Some("XRef")
@@ -454,7 +468,7 @@ impl Document {
                 _ => None,
             })
             .collect();
-        let mut budget = limits.max_decompressed_bytes;
+        let mut budget = self.budget_left.min(limits.max_decompressed_bytes);
         for stream in streams {
             let data = self.decode(&stream, &mut budget)?;
             let count = stream.dict.get("N").and_then(Obj::number).unwrap_or(0.0) as usize;
@@ -492,6 +506,7 @@ impl Document {
                 }
             }
         }
+        self.budget_left = budget;
         Ok(())
     }
 
@@ -655,6 +670,11 @@ struct Interpreter<'a> {
     limits: &'a Limits,
     out: Vec<ParsedEntity>,
     rasters: Vec<Raster>,
+    /// Decoded image per stream (address in the immutable document): an image
+    /// drawn many times is decoded and stored once.
+    raster_cache: std::collections::BTreeMap<usize, usize>,
+    /// Pixels decoded across all distinct images; bounded by `max_pixels`.
+    decoded_pixels: usize,
     warnings: BTreeSet<String>,
     layers: BTreeSet<String>,
     operations: usize,
@@ -995,8 +1015,17 @@ impl Interpreter<'_> {
         }
         let (width, height) = (width as u32, height as u32);
         let filters = document.filters(&stream.dict);
-        let mut raster = None;
-        if let Some((filter, _)) = filters
+        let key = std::ptr::from_ref(stream) as usize;
+        let pixels = (width as usize).saturating_mul(height as usize);
+        let mut raster = self.raster_cache.get(&key).copied();
+        if raster.is_some() {
+            // Already decoded: reuse it.
+        } else if self.decoded_pixels.saturating_add(pixels) > self.limits.max_pixels {
+            self.warnings.insert(format!(
+                "Imagens do PDF excedem {} px decodificados no total; as excedentes foram registradas sem decodificação.",
+                self.limits.max_pixels
+            ));
+        } else if let Some((filter, _)) = filters
             .iter()
             .find(|(f, _)| f != "FlateDecode" && f != "Fl")
         {
@@ -1072,6 +1101,8 @@ impl Interpreter<'_> {
                     gray,
                 });
                 raster = Some(self.rasters.len() - 1);
+                self.raster_cache.insert(key, self.rasters.len() - 1);
+                self.decoded_pixels += pixels;
             }
         }
         self.push(
@@ -1169,7 +1200,7 @@ pub(super) fn parse(bytes: &[u8], page_index: usize, limits: &Limits) -> Result<
     let resources = inherited(&document, page, "Resources")
         .and_then(|r| document.dict(r))
         .cloned();
-    let mut budget = limits.max_decompressed_bytes;
+    let mut budget = document.budget_left;
     let mut content = Vec::new();
     let contents: Vec<&Obj> = match page.get("Contents") {
         Some(Obj::Array(items)) => items.iter().collect(),
@@ -1191,6 +1222,8 @@ pub(super) fn parse(bytes: &[u8], page_index: usize, limits: &Limits) -> Result<
         limits,
         out: Vec::new(),
         rasters: Vec::new(),
+        raster_cache: std::collections::BTreeMap::new(),
+        decoded_pixels: 0,
         warnings: BTreeSet::new(),
         layers: BTreeSet::new(),
         operations: 0,

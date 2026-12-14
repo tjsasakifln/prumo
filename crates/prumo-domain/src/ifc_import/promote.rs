@@ -16,6 +16,9 @@ use crate::units::PointInput;
 use nalgebra::Vector3;
 use sha2::{Digest, Sha256};
 
+/// An IFC end displaced more than this between two revisions has moved.
+const MOVED_END_TOLERANCE_M: f64 = 1e-6;
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SectionChoice {
@@ -843,14 +846,48 @@ pub(super) fn promote(
     Ok(records)
 }
 
+/// Analytical axis ends read from an element, when it has a linear geometry.
+fn axis_ends(element: &ReferenceElement) -> Option<[Point3; 2]> {
+    match &element.geometry {
+        Some(IfcGeometry::Edge { start_m, end_m }) => Some([*start_m, *end_m]),
+        Some(IfcGeometry::Extrusion(g)) => Some([g.axis_start_m, g.axis_end_m]),
+        _ => None,
+    }
+}
+
 pub(super) fn repromote(
     project: &mut Project,
     source: &IfcSource,
+    previous: &ReferenceElement,
     element: &ReferenceElement,
     record: PromotionRecord,
     actor: &str,
     revision: u64,
 ) -> Result<PromotionRecord, DomainError> {
+    // A member end kept on a shared node cannot follow a moved IFC end
+    // silently: the old node would stay and the element would read as synced.
+    let connections = project
+        .objects
+        .iter()
+        .find(|o| o.id == record.object_id)
+        .map(crate::framing::metadata)
+        .transpose()?
+        .flatten()
+        .map(|r| r.input.connections);
+    if let (Some(connections), Some(old), Some(new)) =
+        (connections, axis_ends(previous), axis_ends(element))
+    {
+        for index in 0..2 {
+            let moved = old[index].distance(new[index]);
+            if connections[index].is_some() && moved > MOVED_END_TOLERANCE_M {
+                return Err(invalid(format!(
+                    "{}: a extremidade {} mudou {moved:.4} m no IFC, mas está ligada a um nó compartilhado. Escolha keep_local ou desfaça a ligação no Prumo antes de aplicar a versão recebida.",
+                    describe(element),
+                    index + 1
+                )));
+            }
+        }
+    }
     let mut created = Vec::new();
     let built = build(
         project,

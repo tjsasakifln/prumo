@@ -905,6 +905,7 @@ pub fn apply(
                     pending.join(", ")
                 )));
             }
+            let previous_file = state.sources[index].file.clone();
             let source = &mut state.sources[index];
             source.file = file;
             source.import_count = source.import_count.saturating_add(1);
@@ -929,9 +930,15 @@ pub fn apply(
                             .iter()
                             .find(|e| e.guid == conflict.guid)
                             .expect("changed element exists");
+                        let previous = previous_file
+                            .elements
+                            .iter()
+                            .find(|e| e.guid == conflict.guid)
+                            .unwrap_or(element);
                         let updated = promote::repromote(
                             &mut candidate,
                             &source,
+                            previous,
                             element,
                             record,
                             actor,
