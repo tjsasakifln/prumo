@@ -252,6 +252,10 @@ pub fn source_index_unchecked(
     for (id, value) in crate::review::active_values(project)? {
         add(&mut index, SourceKind::ReviewAcknowledgement, id, &value)?;
     }
+    metadata_extensions.remove(crate::references::REFERENCES_KEY);
+    for (id, value) in crate::references::active_values(project)? {
+        add(&mut index, SourceKind::DrawingReference, id, &value)?;
+    }
     for (id, value) in crate::mechanics::active_values(project)? {
         add(&mut index, SourceKind::MechanicalHypothesis, id, &value)?;
     }
@@ -350,6 +354,12 @@ pub fn source_index_unchecked(
         .collect();
     if !mechanics_ids.is_empty() {
         membership.insert("mechanics", mechanics_ids);
+    }
+    let reference_ids: Vec<_> = crate::references::active_values(project)?
+        .into_keys()
+        .collect();
+    if !reference_ids.is_empty() {
+        membership.insert("references", reference_ids);
     }
     let region_ids: Vec<_> = crate::surfaces::analytical_region_ids(project)?
         .into_iter()

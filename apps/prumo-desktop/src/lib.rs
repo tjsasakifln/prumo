@@ -61,6 +61,7 @@ impl Desktop {
         self.view.framing = Default::default();
         self.view.surfaces = Default::default();
         self.view.assemblies = Default::default();
+        self.view.references = Default::default();
         self.view.transactions = Default::default();
         self.view.geometry = Default::default();
         self.view.catalogue = Default::default();
@@ -321,6 +322,33 @@ impl Desktop {
                 }
             }
             UiAction::Open(path) => self.select(PathBuf::from(path), true),
+            UiAction::ImportReference(request) => {
+                let Some(project) = &self.project else {
+                    self.view
+                        .report("Abra o projeto antes de importar referências.", true);
+                    return;
+                };
+                let revision = project.revision;
+                match prumo_app::reference_import_from_host_file(
+                    std::path::Path::new(&request.path),
+                    &request.name,
+                    request.unit,
+                    request.paper_scale_denominator,
+                ) {
+                    Ok(reference) => {
+                        self.dispatch(UiAction::command(prumo_app::Command::EditModel {
+                            expected_revision: revision,
+                            edit: prumo_domain::model::ModelEdit::EditReferences {
+                                command: prumo_domain::references::ReferenceEdit::Import {
+                                    id: request.id,
+                                    reference: Box::new(reference),
+                                },
+                            },
+                        }))
+                    }
+                    Err(error) => self.view.report(error.to_string(), true),
+                }
+            }
             UiAction::Refresh => {
                 if let Some(service) = &self.service {
                     match service.read_with_basis() {

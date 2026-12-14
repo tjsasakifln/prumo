@@ -164,7 +164,12 @@ impl ProjectGrant {
             | ModelEdit::EditAssemblies { .. }
             | ModelEdit::EditMechanics { .. }
             | ModelEdit::EditPatterns { .. }
-            | ModelEdit::EditReview { .. } => self.check_discipline(Discipline::Structure),
+            | ModelEdit::EditReview { .. }
+            | ModelEdit::EditReferences {
+                command: prumo_domain::references::ReferenceEdit::Convert { .. },
+            } => self.check_discipline(Discipline::Structure),
+            // References are shared context for every discipline.
+            ModelEdit::EditReferences { .. } => self.check_all_disciplines(),
             ModelEdit::AddPhysical { discipline, .. }
             | ModelEdit::AddNetwork { discipline, .. } => self.check_discipline(*discipline),
             ModelEdit::SetPhysicalGeometry { object_id, .. }

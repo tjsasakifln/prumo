@@ -75,7 +75,35 @@ struct AssemblyArgs {
     assembly: prumo_domain::assemblies::AssemblySpec,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReferenceArgs {
+    reference_id: Option<Uuid>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CalibrateArgs {
+    reference_id: Uuid,
+    calibration: prumo_domain::references::CalibrationInput,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VectorizeArgs {
+    reference_id: Uuid,
+    options: prumo_domain::references::VectorizeOptions,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConvertArgs {
+    reference_id: Uuid,
+    conversion: prumo_domain::references::ConversionInput,
+}
+
 pub(super) enum Operation {
+    References(Option<Uuid>),
+    ReferenceCalibration(Uuid, Box<prumo_domain::references::CalibrationInput>),
+    ReferenceVectorize(Uuid, prumo_domain::references::VectorizeOptions),
+    ReferenceConversion(Uuid, Box<prumo_domain::references::ConversionInput>),
     ViewRead,
     ViewExport,
     View(ViewCommand),
@@ -106,6 +134,15 @@ impl Operation {
             "prumo.mechanics.inspect" => decode::<Empty>(args).map(|_| Self::Mechanics),
             "prumo.patterns.inspect" => decode::<Empty>(args).map(|_| Self::Patterns),
             "prumo.review.inspect" => decode::<Empty>(args).map(|_| Self::Review),
+            "prumo.references.inspect" => {
+                decode::<ReferenceArgs>(args).map(|a| Self::References(a.reference_id))
+            }
+            "prumo.references.calibrate_preview" => decode::<CalibrateArgs>(args)
+                .map(|a| Self::ReferenceCalibration(a.reference_id, Box::new(a.calibration))),
+            "prumo.references.vectorize" => decode::<VectorizeArgs>(args)
+                .map(|a| Self::ReferenceVectorize(a.reference_id, a.options)),
+            "prumo.references.convert_preview" => decode::<ConvertArgs>(args)
+                .map(|a| Self::ReferenceConversion(a.reference_id, Box::new(a.conversion))),
             "prumo.surfaces.preview" => {
                 decode::<SurfaceArgs>(args).map(|a| Self::SurfacePreview(Box::new(a.surface)))
             }
@@ -172,6 +209,16 @@ impl Operation {
             Self::Mechanics => service.mechanics_report()?,
             Self::Patterns => service.patterns_report()?,
             Self::Review => service.review_report()?,
+            Self::References(id) => service.references_report(id)?,
+            Self::ReferenceCalibration(id, input) => {
+                service.reference_calibration_preview(id, &input)?
+            }
+            Self::ReferenceVectorize(id, options) => {
+                service.reference_vectorization(id, options)?
+            }
+            Self::ReferenceConversion(id, input) => {
+                service.reference_conversion_preview(id, &input)?
+            }
             Self::Assembly(id) => service.assembly_inspection(id)?,
             Self::AssemblyPreview(spec) => service.assembly_preview(&spec)?,
             Self::Framing(id) => serde_json::to_value(service.framing_inspection(id)?)?,
@@ -211,6 +258,34 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
         "vertices_m":{"type":"array","minItems":3,"maxItems":512,"items":point},"expected_normal":point
     }});
     let mut result = vec![
+        definition(
+            "prumo.references.inspect",
+            "Sem reference_id, lista as referências DXF, PDF e imagem do projeto. Com reference_id, mostra original (SHA-256), unidades, escala, posicionamento e seu histórico, camadas ligadas ou desligadas, entidades com índice e conferências de cotas. Referência não é peça calculável.",
+            json!({"reference_id":nullable_id}),
+            &[],
+            true,
+        ),
+        definition(
+            "prumo.references.calibrate_preview",
+            "Calcula, sem gravar, a escala por uma ou duas distâncias conhecidas (pontos ou cota), o desvio entre direções e as conferências de cotas antes e depois. Para aplicar use model.edit edit_references calibrate.",
+            json!({"reference_id":id,"calibration":super::references_schema::calibration()}),
+            &["reference_id", "calibration"],
+            true,
+        ),
+        definition(
+            "prumo.references.vectorize",
+            "Propõe segmentos horizontais e verticais de imagens raster com confiança e diferença geométrica. Nada é aplicado: aceite explicitamente com edit_references accept_traces.",
+            json!({"reference_id":id,"options":super::references_schema::vectorize_options()}),
+            &["reference_id", "options"],
+            true,
+        ),
+        definition(
+            "prumo.references.convert_preview",
+            "Prévia da conversão de traços selecionados em pilares, vigas e contornos de laje, com conferência dimensional contra a seção escolhida e código preview_sha256. As peças criadas ficam modeladas, não calculadas.",
+            json!({"reference_id":id,"conversion":super::references_schema::conversion()}),
+            &["reference_id", "conversion"],
+            true,
+        ),
         definition(
             "prumo.mechanics.inspect",
             "Mostra, por nó, os graus de liberdade restringidos, elásticos, unilaterais ou acoplados, as liberações de extremidade e a biblioteca de hipóteses. Diagnostica mecanismos locais, como rótulas duplicadas, sem acrescentar rigidez. Não calcula esforços.",

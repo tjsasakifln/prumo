@@ -2861,8 +2861,10 @@ dependencies = [
 name = "prumo-domain"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "geo",
  "nalgebra",
+ "png",
  "robust",
  "serde",
  "serde_json",

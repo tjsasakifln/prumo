@@ -187,6 +187,9 @@ pub enum ModelEdit {
     EditReview {
         command: crate::review::ReviewEdit,
     },
+    EditReferences {
+        command: crate::references::ReferenceEdit,
+    },
     PutCatalogEntry {
         entry: crate::catalogue::CatalogEntry,
     },

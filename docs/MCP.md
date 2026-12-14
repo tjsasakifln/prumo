@@ -80,6 +80,18 @@ Em `edit_framing`, cada ponto declara sua origem: coordenadas, referencial local
 
 Superfícies e conjuntos usam metros nos campos com sufixo `_m`, dimensões locais para contornos e eixos `u` e `v` explícitos. Aberturas retiram material. Bordas omitidas são livres; uma borda apoiada nomeia o candidato. As prévias não gravam o modelo e retornam a revisão e o snapshot usados. Regiões analíticas candidatas têm identidade própria; alterações entram na invalidação das fontes `physical_geometry` e `analytical_region`. Eixos, níveis e vínculos dimensionais usam a fonte `layout`. Resultados e documentos futuros devem declarar essas fontes e as dependências materiais e de apoio.
 
+### Referências de desenho da PRU-017
+
+| Ferramenta ou `edit` | Entrada | Comportamento |
+|---|---|---|
+| `edit_references` em `prumo.model.edit` (`command.operation`) | `import`, `set_unit`, `set_paper_scale`, `calibrate`, `place`, `move`, `set_layer_visibility`, `set_checks`, `accept_traces`, `convert`, `remove` | Importa DXF ASCII, PDF ou PNG enviado em `content_base64` (sem caminho de arquivo), preserva o original com SHA-256 e altera somente a extensão `prumo.references.v1`; `convert` exige `preview_sha256` vigente e cria peças "modeladas, não calculadas" com origem rastreada |
+| `prumo.references.inspect` | `reference_id` ou `null` | Visão geral ou inspeção de uma referência: estado `reference`, `calculable: false`, camadas, escala, histórico de posições, conferências de cotas e entidades em coordenadas do projeto |
+| `prumo.references.calibrate_preview` | `reference_id`, `calibration` | Escala por direção, desvio entre direções e avisos acima dos limites fixados, sem gravar |
+| `prumo.references.vectorize` | `reference_id`, `options` | Propostas de traços de imagem com confiança e diferença geométrica; `applied: false` sempre |
+| `prumo.references.convert_preview` | `reference_id`, `conversion` | Prévia dimensional da conversão em pilares, vigas e lajes, com `preview_sha256` |
+
+O tamanho de uma mensagem MCP é limitado a 64 KiB; por isso, a importação pelo MCP aceita arquivos de até cerca de 46 KiB. A interface lê arquivos de até 1 MiB escolhidos no computador pelo próprio aplicativo. Um traço importado nunca se torna peça sem a conversão explícita.
+
 Todos os objetos de entrada têm schema fechado. Consulte `tools/list` para os campos completos, limites e variantes; o domínio Rust repete as validações de geometria, unidades, identidade e autorização. Cálculo estrutural, reconstrução de malha definitiva, verificação de punção e emissão técnica permanecem indisponíveis.
 
 ### Escopos, disciplinas e recursos

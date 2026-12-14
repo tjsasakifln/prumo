@@ -25,6 +25,7 @@ pub mod framing;
 pub mod layout;
 pub mod mechanics;
 pub mod patterns;
+pub mod references;
 pub mod review;
 pub mod surfaces;
 use assemblies::AssemblyPanel;
@@ -32,6 +33,7 @@ use framing::FramingPanel;
 use layout::LayoutPanel;
 use mechanics::MechanicsPanel;
 use patterns::PatternsPanel;
+use references::ReferencePanel;
 use review::ReviewPanel;
 use surfaces::SurfacePanel;
 
@@ -126,6 +128,8 @@ pub enum UiAction {
     RunQualification,
     CancelQualification,
     Command(Box<Command>),
+    /// PRU-017: the host reads the chosen local file and imports it.
+    ImportReference(Box<references::ReferenceImportRequest>),
     Storage(Box<prumo_domain::storage::StorageAction>),
 }
 
@@ -144,6 +148,7 @@ pub struct ProjectView {
     pub mechanics: MechanicsPanel,
     pub patterns: PatternsPanel,
     pub review: ReviewPanel,
+    pub references: ReferencePanel,
     pub transactions: TransactionView,
     pub geometry: GeometryView,
     pub catalogue: CatalogueView,
@@ -175,6 +180,7 @@ impl Default for ProjectView {
             mechanics: MechanicsPanel::default(),
             patterns: PatternsPanel::default(),
             review: ReviewPanel::default(),
+            references: ReferencePanel::default(),
             transactions: TransactionView::default(),
             geometry: GeometryView::default(),
             catalogue: CatalogueView::default(),
@@ -303,6 +309,7 @@ impl ProjectView {
                     self.viewport.diagnostics(&mut columns[1], project, self.geometry.report.as_ref(), &mut actions);
                 });
                 ui.separator();
+                ui.add_enabled_ui(selected, |ui| self.references.show(ui, project, &mut actions));
                 ui.add_enabled_ui(selected, |ui| self.layout.show(ui, project, &mut actions));
                 ui.add_enabled_ui(selected, |ui| self.framing.show(ui, project, &mut actions));
                 ui.add_enabled_ui(selected, |ui| self.surfaces.show(ui, project, &mut actions));

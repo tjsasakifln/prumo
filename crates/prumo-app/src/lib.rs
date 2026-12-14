@@ -5,7 +5,7 @@
 pub use prumo_domain::Command;
 pub mod access;
 mod authoring;
-pub use authoring::WebViewExport;
+pub use authoring::{WebViewExport, reference_import_from_host_file};
 mod modeling;
 mod storage;
 mod transactions;

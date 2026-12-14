@@ -38,6 +38,7 @@ pub enum SourceKind {
     MechanicalHypothesis,
     ParametricSet,
     ReviewAcknowledgement,
+    DrawingReference,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]

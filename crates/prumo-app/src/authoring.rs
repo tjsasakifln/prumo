@@ -169,6 +169,68 @@ impl ProjectService {
         )
     }
 
+    /// PRU-017: list of references, or one reference with entities, layers,
+    /// scale, placement history and dimension checks.
+    pub fn references_report(
+        &self,
+        reference_id: Option<uuid::Uuid>,
+    ) -> Result<serde_json::Value, AppError> {
+        let project = self.read()?;
+        match reference_id {
+            Some(id) => report(
+                &project,
+                prumo_domain::references::inspect(&project, id).map_err(invalid_input)?,
+            ),
+            None => report(
+                &project,
+                serde_json::json!({
+                    "references": prumo_domain::references::overview(&project).map_err(invalid_input)?,
+                    "status": "reference",
+                    "calculable": false,
+                }),
+            ),
+        }
+    }
+
+    pub fn reference_calibration_preview(
+        &self,
+        reference_id: uuid::Uuid,
+        calibration: &prumo_domain::references::CalibrationInput,
+    ) -> Result<serde_json::Value, AppError> {
+        let project = self.read()?;
+        report(
+            &project,
+            prumo_domain::references::calibration_preview(&project, reference_id, calibration)
+                .map_err(invalid_input)?,
+        )
+    }
+
+    pub fn reference_vectorization(
+        &self,
+        reference_id: uuid::Uuid,
+        options: prumo_domain::references::VectorizeOptions,
+    ) -> Result<serde_json::Value, AppError> {
+        let project = self.read()?;
+        report(
+            &project,
+            prumo_domain::references::vectorize(&project, reference_id, options)
+                .map_err(invalid_input)?,
+        )
+    }
+
+    pub fn reference_conversion_preview(
+        &self,
+        reference_id: uuid::Uuid,
+        conversion: &prumo_domain::references::ConversionInput,
+    ) -> Result<serde_json::Value, AppError> {
+        let project = self.read()?;
+        report(
+            &project,
+            prumo_domain::references::conversion_preview(&project, reference_id, conversion)
+                .map_err(invalid_input)?,
+        )
+    }
+
     pub fn view_report(&self) -> Result<ViewReport, AppError> {
         let project = self.visible_project()?;
         let mut state = self.view_state.lock().map_err(|_| {
@@ -215,4 +277,58 @@ impl ProjectService {
     ) -> Result<prumo_domain::layout::SnapProposal, AppError> {
         prumo_domain::layout::propose_snap(&self.read()?, request).map_err(invalid_input)
     }
+}
+
+/// PRU-017: reads a reference file chosen by the trusted host (never by MCP).
+/// Only a regular file up to the domain limit is accepted; the bytes travel in
+/// the common `import` command, so interface and MCP share one validation.
+pub fn reference_import_from_host_file(
+    path: &std::path::Path,
+    name: &str,
+    unit: Option<prumo_domain::references::DrawingUnit>,
+    paper_scale_denominator: Option<f64>,
+) -> Result<prumo_domain::references::ImportInput, AppError> {
+    use std::io::Read;
+    let limit = prumo_domain::references::MAX_SOURCE_BYTES as u64;
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() {
+        return Err(AppError::InvalidInput(
+            "Escolha um arquivo regular de referência, sem link simbólico.".into(),
+        ));
+    }
+    if metadata.len() > limit {
+        return Err(AppError::InvalidInput(format!(
+            "O arquivo tem {} bytes e excede o limite de {limit} bytes para referências.",
+            metadata.len()
+        )));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(AppError::InvalidInput(
+            "O arquivo cresceu durante a leitura e excede o limite.".into(),
+        ));
+    }
+    let file_name: String = path
+        .file_name()
+        .map(|x| {
+            x.to_string_lossy()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(160)
+                .collect()
+        })
+        .filter(|x: &String| !x.trim().is_empty())
+        .unwrap_or_else(|| "referencia".into());
+    Ok(prumo_domain::references::ImportInput {
+        name: name.into(),
+        file_name,
+        content_base64: prumo_domain::references::encode_base64(&bytes),
+        unit,
+        paper_scale_denominator,
+        page: None,
+        placement: None,
+    })
 }
