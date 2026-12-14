@@ -187,9 +187,26 @@ fn tampered_shell_answers_are_refused_by_the_client() {
     // O cliente não confia no worker: recusa pico liberado para
     // dimensionamento e refaz o equilíbrio incluindo as pressões das cascas.
     let real = worker();
-    for (mode, expected) in [
-        ("tamper_shell_peak", "Cascas"),
-        ("tamper_shell_load", "Equilíbrio"),
+    // Placa com carga pontual no centro: há ponto singular e picos distintos.
+    let mut pointed = plate();
+    pointed.load_cases[0].loads.push(Load::Nodal {
+        node: id(N / 2, N / 2),
+        force_n: [0.0, 0.0, -500.0],
+        moment_nm: [0.0; 3],
+    });
+    let honest = analyse(&pointed);
+    let region = &honest.cases[0].shell_regions[0];
+    assert!(!region.singular_points.is_empty());
+    assert_ne!(
+        region.peak_moment_regular_nm_per_m,
+        region.peak_moment_singular_nm_per_m
+    );
+    for (mode, expected, model) in [
+        ("tamper_shell_peak", "Cascas", plate()),
+        ("tamper_shell_load", "Equilíbrio", plate()),
+        ("tamper_shell_moment", "Recuperação", pointed.clone()),
+        ("tamper_shell_singular", "Recuperação", pointed.clone()),
+        ("tamper_shell_swap", "Recuperação", pointed.clone()),
     ] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(if cfg!(windows) {
@@ -213,9 +230,19 @@ fn tampered_shell_answers_are_refused_by_the_client() {
             real.to_str().unwrap(),
         )
         .unwrap();
+        // O mesmo modelo, pelo worker real, é aceito (a recusa vem da adulteração).
+        assert!(
+            process::run_worker(
+                &real,
+                &model,
+                &AtomicBool::new(false),
+                WorkerLimits::default()
+            )
+            .is_ok()
+        );
         match process::run_worker(
             &path,
-            &plate(),
+            &model,
             &AtomicBool::new(false),
             WorkerLimits::default(),
         ) {
