@@ -20,6 +20,7 @@ pub mod layout;
 pub mod mechanics;
 pub mod model;
 mod numeric;
+pub mod references;
 pub mod registry;
 pub mod storage;
 pub mod surfaces;
@@ -406,13 +407,15 @@ impl Project {
         surfaces::register_ids(self, &mut all_ids)?;
         assemblies::register_ids(self, &mut all_ids)?;
         mechanics::register_ids(self, &mut all_ids)?;
+        references::register_ids(self, &mut all_ids)?;
         model::validate_semantics(self, metadata_revision, &mut all_ids)?;
         catalogue::validate_catalogue(self, metadata_revision, &mut all_ids)?;
         layout::validate_project(self)?;
         framing::validate_project(self)?;
         surfaces::validate_project(self)?;
         assemblies::validate_project(self)?;
-        mechanics::validate_project(self)
+        mechanics::validate_project(self)?;
+        references::validate_project(self)
     }
 }
 

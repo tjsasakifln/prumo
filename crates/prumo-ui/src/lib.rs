@@ -24,11 +24,13 @@ pub mod assemblies;
 pub mod framing;
 pub mod layout;
 pub mod mechanics;
+pub mod references;
 pub mod surfaces;
 use assemblies::AssemblyPanel;
 use framing::FramingPanel;
 use layout::LayoutPanel;
 use mechanics::MechanicsPanel;
+use references::ReferencePanel;
 use surfaces::SurfacePanel;
 
 fn keyboard_reveal_active(ui: &egui::Ui) -> bool {
@@ -122,6 +124,8 @@ pub enum UiAction {
     RunQualification,
     CancelQualification,
     Command(Box<Command>),
+    /// PRU-017: the host reads the chosen local file and imports it.
+    ImportReference(Box<references::ReferenceImportRequest>),
     Storage(Box<prumo_domain::storage::StorageAction>),
 }
 
@@ -138,6 +142,7 @@ pub struct ProjectView {
     pub surfaces: SurfacePanel,
     pub assemblies: AssemblyPanel,
     pub mechanics: MechanicsPanel,
+    pub references: ReferencePanel,
     pub transactions: TransactionView,
     pub geometry: GeometryView,
     pub catalogue: CatalogueView,
@@ -167,6 +172,7 @@ impl Default for ProjectView {
             surfaces: SurfacePanel::default(),
             assemblies: AssemblyPanel::default(),
             mechanics: MechanicsPanel::default(),
+            references: ReferencePanel::default(),
             transactions: TransactionView::default(),
             geometry: GeometryView::default(),
             catalogue: CatalogueView::default(),
@@ -295,6 +301,7 @@ impl ProjectView {
                     self.viewport.diagnostics(&mut columns[1], project, self.geometry.report.as_ref(), &mut actions);
                 });
                 ui.separator();
+                ui.add_enabled_ui(selected, |ui| self.references.show(ui, project, &mut actions));
                 ui.add_enabled_ui(selected, |ui| self.layout.show(ui, project, &mut actions));
                 ui.add_enabled_ui(selected, |ui| self.framing.show(ui, project, &mut actions));
                 ui.add_enabled_ui(selected, |ui| self.surfaces.show(ui, project, &mut actions));

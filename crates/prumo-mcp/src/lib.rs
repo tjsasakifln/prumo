@@ -40,6 +40,7 @@ mod input;
 mod legacy;
 mod mechanics_schema;
 mod model_schema;
+mod references_schema;
 mod resources;
 mod surface_assembly_schema;
 mod transaction_schema;

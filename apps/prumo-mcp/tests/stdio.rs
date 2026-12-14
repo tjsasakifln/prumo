@@ -31,6 +31,8 @@ mod mechanics_tests;
 mod model_tests;
 #[path = "stdio/modeling.rs"]
 mod modeling_tests;
+#[path = "stdio/references.rs"]
+mod references_tests;
 #[path = "stdio/storage.rs"]
 mod storage_tests;
 #[path = "stdio/transactions.rs"]
@@ -108,6 +110,10 @@ fn assert_default_tool_catalog(value: &Value, writable: bool) {
         "prumo.surfaces.preview",
         "prumo.assemblies.inspect",
         "prumo.assemblies.preview",
+        "prumo.references.inspect",
+        "prumo.references.calibrate_preview",
+        "prumo.references.vectorize",
+        "prumo.references.convert_preview",
         "prumo.mechanics.inspect",
         "prumo.access.read",
         "prumo.catalogue.material",

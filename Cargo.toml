@@ -28,6 +28,8 @@ rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled
 zip = { version = "=9.5.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 nalgebra = { version = "=0.35.0", default-features = false, features = ["std"] }
 geo = { version = "=0.33.1", default-features = false }
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+png = { version = "=0.18.1", default-features = false }
 ruststep = { version = "=0.4.0", default-features = false }
 svg = "=0.18.0"
 quick-xml = "=0.41.0"
