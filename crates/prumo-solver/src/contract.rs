@@ -74,9 +74,11 @@ pub struct Node {
     pub position_m: [f64; 3],
 }
 
-/// Bar behaviour. Only `frame` and `truss` are linear; the other kinds are explicit
-/// domain types whose active solution belongs to the nonlinear procedure (PRU-026)
-/// and are refused here, never silently made bilateral.
+/// Bar behaviour. Only `frame` and `truss` are linear; the other kinds are
+/// axial-only bars whose stiffness depends on the sign of the axial force.
+/// The linear analysis refuses them; the nonlinear procedure (PRU-026,
+/// `settings.nonlinear`) activates, deactivates and re-engages them. A
+/// cable is a tension-only bar with initial tension `pretension_n` (N).
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum MemberBehavior {
@@ -211,7 +213,8 @@ pub enum SupportCondition {
     Spring {
         stiffness_si: f64,
     },
-    /// Contact support. Refused by the linear engine (requires PRU-026).
+    /// Contact support: prevents displacement in one sense only. Refused by
+    /// the linear engine; solved by the active set of `settings.nonlinear`.
     Unilateral {
         prevents_positive: bool,
     },
@@ -330,6 +333,10 @@ pub struct SolverSettings {
     /// Maximum aspect ratio (longest / shortest edge).
     #[serde(default = "default_max_aspect")]
     pub shell_max_aspect_ratio: f64,
+    /// Second-order, stability and state-dependent procedure (PRU-026).
+    /// `None` runs the linear static analysis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonlinear: Option<crate::nonlinear_contract::NonlinearSettings>,
 }
 
 pub const DEFAULT_SHELL_DRILLING_FACTOR: f64 = 1.0e-3;
@@ -358,6 +365,7 @@ impl Default for SolverSettings {
             shell_singular_radius_m: None,
             shell_max_warp_ratio: default_max_warp(),
             shell_max_aspect_ratio: default_max_aspect(),
+            nonlinear: None,
         }
     }
 }
@@ -371,6 +379,10 @@ pub enum AnalysisStatus {
     Refused,
     Cancelled,
     LimitExceeded,
+    /// Nonlinear procedure without convergence (PRU-026).
+    NotConverged,
+    /// Loss of stability: limit point, bifurcation or load above critical.
+    Unstable,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -660,6 +672,9 @@ pub struct AnalysisResult {
     /// Present when the input has shells, also when the analysis is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell_mesh: Option<ShellMeshReport>,
+    /// Present when `settings.nonlinear` is set, also when not converged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonlinear: Option<crate::nonlinear_contract::NonlinearReport>,
     /// Always false: a linear analysis never approves an engineering design.
     pub engineering_release: bool,
 }

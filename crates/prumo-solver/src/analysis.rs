@@ -14,7 +14,7 @@ pub const ENGINE_NAME: &str = "prumo-solver";
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const METHOD: &str = "Rigidez direta; LDLᵀ em perfil (skyline) sem pivotamento; condensação estática de liberações; forças de engastamento por flexibilidade";
 pub const ORDERING: &str = "Cuthill-McKee reverso com vértice pseudoperiférico";
-const DOF_LABELS: [&str; 6] = ["ux", "uy", "uz", "rx", "ry", "rz"];
+pub(crate) const DOF_LABELS: [&str; 6] = ["ux", "uy", "uz", "rx", "ry", "rz"];
 const MAX_SUBDIVISIONS: u32 = 1_000;
 const MAX_MODES: usize = 12;
 const UNIT_TOLERANCE: f64 = 1.0e-9;
@@ -45,7 +45,7 @@ pub fn input_sha256(input: &AnalysisInput) -> String {
         .collect()
 }
 
-fn diagnostic(severity: Severity, code: &str, message: String) -> Diagnostic {
+pub(crate) fn diagnostic(severity: Severity, code: &str, message: String) -> Diagnostic {
     Diagnostic {
         severity,
         code: code.into(),
@@ -56,13 +56,13 @@ fn diagnostic(severity: Severity, code: &str, message: String) -> Diagnostic {
         mode: Vec::new(),
     }
 }
-fn error_member(code: &str, member: &str, message: String) -> Diagnostic {
+pub(crate) fn error_member(code: &str, member: &str, message: String) -> Diagnostic {
     Diagnostic {
         member: Some(member.into()),
         ..diagnostic(Severity::Error, code, message)
     }
 }
-fn error_node(code: &str, node: &str, message: String) -> Diagnostic {
+pub(crate) fn error_node(code: &str, node: &str, message: String) -> Diagnostic {
     Diagnostic {
         node: Some(node.into()),
         ..diagnostic(Severity::Error, code, message)
@@ -73,7 +73,7 @@ fn finite3(v: &[f64; 3]) -> bool {
     v.iter().all(|x| x.is_finite())
 }
 
-fn empty_result(input: &AnalysisInput) -> AnalysisResult {
+pub(crate) fn empty_result(input: &AnalysisInput) -> AnalysisResult {
     AnalysisResult {
         schema_version: SCHEMA_VERSION,
         units: UNITS.into(),
@@ -88,6 +88,7 @@ fn empty_result(input: &AnalysisInput) -> AnalysisResult {
         diagnostics: Vec::new(),
         cases: Vec::new(),
         shell_mesh: None,
+        nonlinear: None,
         engineering_release: false,
     }
 }
@@ -123,6 +124,10 @@ fn run(
     cancel: &AtomicBool,
     capture: &mut Option<FreeSystem>,
 ) -> AnalysisResult {
+    // Second order, stability and state-dependent members (PRU-026).
+    if input.settings.nonlinear.is_some() {
+        return crate::nonlinear::run(input, cancel);
+    }
     let mut result = empty_result(input);
     result.shell_mesh = shell_mesh_report(input);
     let mut diagnostics = validate(input);
@@ -167,7 +172,7 @@ fn check_id(id: &str, kind: &str, out: &mut Vec<Diagnostic>) {
     }
 }
 
-fn axes_matrix(rows: &[[f64; 3]; 3]) -> Matrix3<f64> {
+pub(crate) fn axes_matrix(rows: &[[f64; 3]; 3]) -> Matrix3<f64> {
     Matrix3::new(
         rows[0][0], rows[0][1], rows[0][2], rows[1][0], rows[1][1], rows[1][2], rows[2][0],
         rows[2][1], rows[2][2],
@@ -233,16 +238,31 @@ fn flexible_ends(
 
 /// Interior nodes created by discretising variable sections (Σ subdivisions − 1).
 pub fn interior_nodes(input: &AnalysisInput) -> usize {
+    let min_segments = crate::nonlinear::min_segments(input);
     input
         .members
         .iter()
-        .map(|m| match &m.section {
-            SectionDefinition::Constant { .. } => 0,
-            SectionDefinition::Variable { subdivisions, .. } => {
-                (*subdivisions as usize).saturating_sub(1)
-            }
-        })
+        .map(|m| (segment_count(m, min_segments) as usize).saturating_sub(1))
         .fold(0usize, usize::saturating_add)
+}
+
+/// Sub-elements of a member: the variable-section subdivision, and at least
+/// `min_segments` for frame members (P-δ). Axial-only bars are not divided.
+pub(crate) fn segment_count(member: &Member, min_segments: u32) -> u32 {
+    let own = match &member.section {
+        SectionDefinition::Constant { .. } => 1,
+        SectionDefinition::Variable { subdivisions, .. } => *subdivisions,
+    };
+    if member.behavior == MemberBehavior::Frame {
+        own.max(min_segments)
+    } else {
+        own
+    }
+}
+
+/// Bars with axial stiffness only.
+pub(crate) fn axial_only(behavior: MemberBehavior) -> bool {
+    !matches!(behavior, MemberBehavior::Frame)
 }
 
 pub fn validate(input: &AnalysisInput) -> Vec<Diagnostic> {
@@ -341,7 +361,7 @@ pub fn validate(input: &AnalysisInput) -> Vec<Diagnostic> {
                 out.push(error_member(
                     "nonlinear_member_requires_pru_026",
                     id,
-                    format!("Barra '{id}' ({name}) tem resposta dependente do sentido do esforço; a análise linear a recusa. Exige PRU-026 (análise não linear). Não é convertida em barra bilateral."),
+                    format!("Barra '{id}' ({name}) tem resposta dependente do sentido do esforço; a análise linear a recusa. Use a análise não linear (`settings.nonlinear`, PRU-026). Não é convertida em barra bilateral."),
                 ));
             }
         }
@@ -507,7 +527,7 @@ pub fn validate(input: &AnalysisInput) -> Vec<Diagnostic> {
             match condition {
                 SupportCondition::Unilateral { .. } => out.push(Diagnostic {
                     dof: Some(DOF_LABELS[dof].into()),
-                    ..error_node("unilateral_requires_pru_026", node, format!("Apoio unilateral no nó '{node}', grau {}: exige PRU-026 (contato não linear). A análise linear não o converte em apoio bilateral.", DOF_LABELS[dof]))
+                    ..error_node("unilateral_requires_pru_026", node, format!("Apoio unilateral no nó '{node}', grau {}: exige a análise não linear (`settings.nonlinear`, PRU-026). A análise linear não o converte em apoio bilateral.", DOF_LABELS[dof]))
                 }),
                 SupportCondition::Spring { stiffness_si } if !(stiffness_si.is_finite() && *stiffness_si > 0.0 && *stiffness_si <= 1.0e20) => {
                     out.push(error_node("invalid_support_spring", node, format!("Apoio do nó '{node}', grau {}: rigidez de mola positiva e finita.", DOF_LABELS[dof])));
@@ -765,15 +785,15 @@ fn props_at(member: &Member, fraction: f64) -> SectionProperties {
     }
 }
 
-struct MemberModel<'a> {
-    member: &'a Member,
-    start: Vector3<f64>,
-    rotation: Matrix3<f64>,
-    length: f64,
+pub(crate) struct MemberModel<'a> {
+    pub(crate) member: &'a Member,
+    pub(crate) start: Vector3<f64>,
+    pub(crate) rotation: Matrix3<f64>,
+    pub(crate) length: f64,
     /// Element indices of its segments, in order.
-    segments: Vec<usize>,
+    pub(crate) segments: Vec<usize>,
     /// Member-level span actions per case (local axes, whole flexible length).
-    loads: Vec<Vec<SpanLoad>>,
+    pub(crate) loads: Vec<Vec<SpanLoad>>,
 }
 
 fn member_span_loads(
@@ -881,13 +901,13 @@ fn segment_loads(loads: &[SpanLoad], length: f64, x0: f64, x1: f64, last: bool) 
         .collect()
 }
 
-struct Discrete<'a> {
-    positions: Vec<Vector3<f64>>,
-    labels: Vec<String>,
-    user_nodes: usize,
-    elements: Vec<AssembledBar>,
-    shells: Vec<ShellElement>,
-    members: Vec<MemberModel<'a>>,
+pub(crate) struct Discrete<'a> {
+    pub(crate) positions: Vec<Vector3<f64>>,
+    pub(crate) labels: Vec<String>,
+    pub(crate) user_nodes: usize,
+    pub(crate) elements: Vec<AssembledBar>,
+    pub(crate) shells: Vec<ShellElement>,
+    pub(crate) members: Vec<MemberModel<'a>>,
 }
 
 impl Discrete<'_> {
@@ -899,10 +919,11 @@ impl Discrete<'_> {
     }
 }
 
-fn discretize<'a>(
+pub(crate) fn discretize<'a>(
     input: &'a AnalysisInput,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<Discrete<'a>> {
+    let min_segments = crate::nonlinear::min_segments(input);
     let index: BTreeMap<&str, usize> = input
         .nodes
         .iter()
@@ -931,15 +952,12 @@ fn discretize<'a>(
         let y = Vector3::from(member.local_y);
         let z = x.cross(&y);
         let rotation = Matrix3::from_rows(&[x.transpose(), y.transpose(), z.transpose()]);
-        let kind = if member.behavior == MemberBehavior::Truss {
+        let kind = if axial_only(member.behavior) {
             Kind::Truss
         } else {
             Kind::Frame
         };
-        let count = match &member.section {
-            SectionDefinition::Constant { .. } => 1,
-            SectionDefinition::Variable { subdivisions, .. } => *subdivisions as usize,
-        };
+        let count = segment_count(member, min_segments) as usize;
         if let SectionDefinition::Variable { interpolation, .. } = &member.section {
             diagnostics.push(Diagnostic {
                 member: Some(member.id.clone()),
@@ -1670,7 +1688,7 @@ fn add(a: &mut [f64; 3], v: Vector3<f64>) {
 
 /// Global equilibrium computed from the input loads (not from equivalent nodal
 /// loads), with moments about the origin.
-fn equilibrium(
+pub(crate) fn equilibrium(
     input: &AnalysisInput,
     model: &Discrete,
     case: &LoadCase,

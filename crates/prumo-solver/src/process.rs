@@ -278,6 +278,18 @@ fn verify(
     if !consistent {
         return mismatch("Conteúdo do resultado e estado declarado");
     }
+    // A nonlinear request always returns its report, and a linear one never.
+    if input.settings.nonlinear.is_some() != result.nonlinear.is_some()
+        || result.nonlinear.as_ref().is_some_and(|report| {
+            report.cases.len() > input.load_cases.len()
+                || (result.status == AnalysisStatus::Solved
+                    && report.cases.iter().any(|c| {
+                        c.state != crate::nonlinear_contract::NonlinearState::Converged
+                    }))
+        })
+    {
+        return mismatch("Relatório não linear e estado declarado");
+    }
     if result.engine.version != crate::analysis::ENGINE_VERSION {
         return mismatch("Versão do motor do processo isolado");
     }
@@ -336,10 +348,14 @@ fn verify(
         if input.shells.is_empty() != result.shell_mesh.is_none() {
             return mismatch("Relatório de malha de cascas");
         }
-        // The declared equilibrium is not trusted: recompute it here.
-        crate::analysis::recheck_equilibrium(input, result).map_err(|e| {
-            WorkerError::Protocol(format!("Equilíbrio do resultado não confere: {e}."))
-        })?;
+        // The declared equilibrium is not trusted: recompute it here. A
+        // nonlinear result is checked in its analysed configuration (PRU-026).
+        if input.settings.nonlinear.is_some() {
+            crate::nonlinear::recheck(input, result)
+        } else {
+            crate::analysis::recheck_equilibrium(input, result)
+        }
+        .map_err(|e| WorkerError::Protocol(format!("Equilíbrio do resultado não confere: {e}.")))?;
     }
     Ok(())
 }
