@@ -621,3 +621,277 @@ fn blocked_second_order_report_shows_no_values() {
         "Análise bloqueada: nenhum valor de segunda ordem é resultado; só o diagnóstico é mostrado."
     ));
 }
+
+const LIVE_LABEL: &str = "Sobrecarga nas lajes horizontais (kPa, vazio = nenhuma)";
+const TRACE_LABEL: &str = "Rastrear ações (identificadores separados por vírgula)";
+
+/// PRU-025: peso próprio e rastreio pelos widgets reais, livro de balanço
+/// exibido, mesmo serviço do MCP.
+#[test]
+fn ledger_panel_shows_self_weight_and_the_traced_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("ledger.prumo");
+    let (host, _, _) = cantilever(&path);
+    let action = host.read().unwrap().model.actions[0].id;
+    drop(host);
+    let mut desktop = Desktop::new(path.clone());
+    {
+        let mut harness = Harness::builder()
+            .with_size(eframe::egui::vec2(1400.0, 6000.0))
+            .build_ui(|ui| desktop.render(ui));
+        harness.get_by_label("Análise linear").click();
+        harness.run();
+        // Sobrecarga sem superfície analítica: recusa no painel, sem botão.
+        harness.get_by_label(LIVE_LABEL).click();
+        harness.run();
+        harness.get_by_label(LIVE_LABEL).type_text("2");
+        harness.run();
+        assert!(
+            harness
+                .query_by_label("Não há laje analítica horizontal para receber a sobrecarga.")
+                .is_some()
+        );
+        assert!(harness.query_by_label("Executar análise linear").is_none());
+        harness.key_press(eframe::egui::Key::Backspace);
+        harness.run();
+        harness
+            .get_by_label(
+                "Peso próprio automático (densidade do material do projeto, g = 9,80665 m/s²)",
+            )
+            .click();
+        harness.run();
+        harness.get_by_label(TRACE_LABEL).click();
+        harness.run();
+        harness
+            .get_by_label(TRACE_LABEL)
+            .type_text(&action.to_string());
+        harness.run();
+        harness.get_by_label("Executar análise linear").click();
+        harness.step();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while harness
+            .query_by_label("Livro de balanço de cargas")
+            .is_none()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+            harness.step();
+        }
+        harness.get_by_label("Livro de balanço de cargas").click();
+        harness.run();
+        assert!(
+            harness
+                .query_by_label(
+                    "Balanço fechado em todos os casos com carga, pavimentos e componentes dentro da tolerância."
+                )
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_label_contains(&format!("Caminho de {action}: Viga -> apoios"))
+                .is_some()
+        );
+    }
+    let report = desktop.view.analysis.report.clone().unwrap();
+    assert_eq!(report["status"], "solved", "{report}");
+    let ledger = &report["load_balance"];
+    let pp = ledger["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["case"] == "peso_proprio")
+        .unwrap();
+    let expected = 7850.0 * 9.80665 * 0.2 * 0.4 * 4.0;
+    let fz = pp["applied_force_n"][2].as_f64().unwrap();
+    assert!((fz + expected).abs() <= 1e-9 * expected, "{fz}");
+    assert_eq!(report["options"]["loads"]["trace"][0], action.to_string());
+}
+
+const TRIBUTARY_LABEL: &str = "Lajes por área tributária (nomes separados por vírgula)";
+const EXTRA_LABEL: &str = "Ações adicionais (JSON do contrato loads: line_loads, point_loads, wall_loads, area_loads com region)";
+
+/// Laje 4 × 6 m ("Laje T") sobre quatro vigas de borda na cota 3 m, cantos
+/// com translações presas. Devolve (serviço, laje, primeira viga analítica).
+fn ring_slab(path: &Path) -> (ProjectService, Uuid, Uuid) {
+    let host = ProjectService::open(path, AccessMode::ReadWrite, "ui").unwrap();
+    let project = host.create("Laje tributária", LengthUnit::Metre).unwrap();
+    let project = edit(
+        &host,
+        project.revision,
+        json!({"edit":"add_material","material":{"name":"Concreto","family":"concrete",
+        "elastic_modulus":{"value":30.0,"unit":"gigapascal"},
+        "density":{"value":2500,"unit":"kilogram_per_cubic_metre"},"poisson_ratio":0.2}}),
+    );
+    let material_id = project.model.materials[0].id;
+    let section = Uuid::new_v4();
+    let mut project = edit(
+        &host,
+        project.revision,
+        json!({"edit":"put_catalog_entry","entry":{"id":section,"revision":1,"name":"Viga",
+        "source":{"publisher":"Prumo ensaio","reference":"Dimensões independentes","edition":"1",
+            "revision":"1","data_license":"Dado original","original_record":null},
+        "applicability":[],"customization":null,
+        "payload":{"kind":"section","shape":{"kind":"rectangle","width_m":0.3,"height_m":0.3}}}}),
+    );
+    let pts = [[0.0, 0.0], [4.0, 0.0], [4.0, 6.0], [0.0, 6.0]];
+    let mut beams = Vec::new();
+    let mut corners: Vec<Uuid> = Vec::new();
+    for k in 0..4 {
+        let a = pts[k];
+        let b = pts[(k + 1) % 4];
+        let coords = |p: [f64; 2]| json!({"point":"coordinates","position":{"values":[p[0],p[1],3.0],"unit":"metre"}});
+        let node = |id: Uuid| json!({"point":"node","node_id":id});
+        let (start, start_link) = if k == 0 {
+            (coords(a), Value::Null)
+        } else {
+            (node(corners[k]), json!(corners[k]))
+        };
+        let (end, end_link) = if k == 3 {
+            (node(corners[0]), json!(corners[0]))
+        } else {
+            (coords(b), Value::Null)
+        };
+        let id = Uuid::new_v4();
+        project = edit(
+            &host,
+            project.revision,
+            json!({"edit":"edit_framing","command":{"operation":"put_member","id":id,"input":{
+            "name":format!("V{}", k + 1),"kind":"beam","path":{"kind":"straight","start":start,"end":end},
+            "material_id":material_id,"sections":[{"fraction":0,"section_id":section}],
+            "variation":"constant","alignment":"centroid",
+            "eccentricity":{"values":[0,0,0],"unit":"metre"},"roll_degrees":0,
+            "connections":[start_link,end_link]}}}),
+        );
+        let m = project.model.analytical_members.last().unwrap();
+        if k == 0 {
+            corners.push(m.start_node_id);
+        }
+        if k < 3 {
+            corners.push(m.end_node_id);
+        }
+        beams.push((id, m.id));
+    }
+    for node in &corners {
+        project = edit(
+            &host,
+            project.revision,
+            json!({"edit":"edit_mechanics","command":{"operation":"put_support","id":Uuid::new_v4(),"support":{
+            "name":format!("Canto {node}"),"node_id":node,"frame":{"kind":"engineering"},
+            "conditions":[{"kind":"fixed"},{"kind":"fixed"},{"kind":"fixed"},{"kind":"free"},{"kind":"free"},{"kind":"free"}],
+            "template":"custom","justification":"Canto de ensaio."}}}),
+        );
+    }
+    let surface = json!({"name":"Laje T","role":"analytical_source","material_id":material_id,
+        "frame":{"origin_m":[0.0,0.0,3.0],"u":[1.0,0.0,0.0],"v":[0.0,1.0,0.0]},"kind":{"kind":"solid_slab"},
+        "outline":pts.iter().map(|c| json!({"x_m":c[0],"y_m":c[1]})).collect::<Vec<_>>(),
+        "openings":[],"thickness_m":0.1,"regions":[],"supports":[],
+        "edge_conditions":beams.iter().enumerate().map(|(k, (o, _))| json!({"edge":k,"behavior":{"kind":"candidate_support","object_id":o}})).collect::<Vec<_>>()});
+    let project = edit(
+        &host,
+        project.revision,
+        json!({"edit":"edit_surfaces","command":{"action":"create","surface":surface}}),
+    );
+    let slab = project
+        .objects
+        .iter()
+        .find(|o| o.name == "Laje T")
+        .unwrap()
+        .id;
+    (host, slab, beams[0].1)
+}
+
+/// A3 na interface: a sobrecarga do painel vai só às lajes horizontais; a
+/// parede analítica vertical não recebe pressão vertical.
+#[test]
+fn live_load_control_targets_only_horizontal_slabs() {
+    let directory = tempfile::tempdir().unwrap();
+    let (host, slab, _) = ring_slab(&directory.path().join("sobrecarga.prumo"));
+    let project = host.read().unwrap();
+    let material_id = project.model.materials[0].id;
+    let wall = json!({"name":"Parede","role":"analytical_source","material_id":material_id,
+        "frame":{"origin_m":[0.0,0.0,0.0],"u":[1.0,0.0,0.0],"v":[0.0,0.0,1.0]},"kind":{"kind":"panel"},
+        "outline":[{"x_m":0.5,"y_m":0.5},{"x_m":3.5,"y_m":0.5},{"x_m":3.5,"y_m":2.5},{"x_m":0.5,"y_m":2.5}],
+        "openings":[],"thickness_m":0.15,"regions":[],"supports":[],"edge_conditions":[]});
+    let project = edit(
+        &host,
+        project.revision,
+        json!({"edit":"edit_surfaces","command":{"action":"create","surface":wall}}),
+    );
+    let loads = prumo_ui::analysis::loads_request(&project, false, "2", "", "", "").unwrap();
+    let area = loads["area_loads"].as_array().unwrap();
+    assert_eq!(area.len(), 1, "{loads}");
+    assert_eq!(area[0]["surface_id"], slab.to_string());
+}
+
+/// M7: o painel envia cargas de linha e pontuais (JSON do contrato) e lajes
+/// tributárias pelo mesmo serviço que o MCP; o livro fecha com os valores à
+/// mão.
+#[test]
+fn panel_sends_line_point_and_tributary_loads_through_the_service() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("paridade.prumo");
+    let (host, slab, beam) = ring_slab(&path);
+    drop(host);
+    let extra = json!({
+        "line_loads":[{"id":"linha","case_id":"extra","target":{"member":{"member_id":beam,"start_m":0.5,"end_m":2.5}},
+            "start_n_per_m":[0,0,-1000],"end_n_per_m":[0,0,-1000]}],
+        "point_loads":[{"id":"ponto","case_id":"extra","target":{"surface":{"surface_id":slab,"point":{"x_m":1.0,"y_m":1.0}}},
+            "force_n":[0,0,-3000]}]
+    })
+    .to_string();
+    let mut desktop = Desktop::new(path.clone());
+    {
+        let mut harness = Harness::builder()
+            .with_size(eframe::egui::vec2(1400.0, 6000.0))
+            .build_ui(|ui| desktop.render(ui));
+        harness.get_by_label("Análise linear").click();
+        harness.run();
+        for (label, text) in [
+            (TRIBUTARY_LABEL, "Laje T"),
+            (LIVE_LABEL, "2"),
+            (EXTRA_LABEL, extra.as_str()),
+            (TRACE_LABEL, "ponto"),
+        ] {
+            harness.get_by_label(label).click();
+            harness.run();
+            harness.get_by_label(label).type_text(text);
+            harness.run();
+        }
+        harness.get_by_label("Executar análise linear").click();
+        harness.step();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while harness
+            .query_by_label("Livro de balanço de cargas")
+            .is_none()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+            harness.step();
+        }
+        assert!(
+            harness
+                .query_by_label("Livro de balanço de cargas")
+                .is_some()
+        );
+    }
+    let report = desktop.view.analysis.report.clone().unwrap();
+    assert_eq!(report["status"], "solved", "{report}");
+    let ledger = &report["load_balance"];
+    assert_eq!(ledger["status"], "closed", "{ledger}");
+    assert_eq!(ledger["tributary"][0]["surface_id"], slab.to_string());
+    let case = |id: &str| {
+        ledger["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["case"] == id)
+            .unwrap()
+            .clone()
+    };
+    let fz = |c: &Value| c["applied_force_n"][2].as_f64().unwrap();
+    // Linha 1 kN/m em 2 m + ponto 3 kN; sobrecarga 2 kPa × 24 m².
+    assert!((fz(&case("extra")) + 5000.0).abs() <= 1e-6 * 5000.0);
+    assert!((fz(&case("sobrecarga")) + 48_000.0).abs() <= 1e-6 * 48_000.0);
+    assert_eq!(ledger["traces"][0]["load_id"], "ponto");
+    assert_eq!(ledger["traces"][0]["closed"], true);
+}

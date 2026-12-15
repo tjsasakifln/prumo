@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Prumo structural engine: linear statics (PRU-021 to PRU-024) and geometric
+//! Prumo structural engine: linear statics (PRU-021 to PRU-025) and geometric
 //! second order, stability and state-dependent members (PRU-026).
 //!
 //! Pure Rust, independent of the BIM model: the product translates an immutable
@@ -17,6 +17,7 @@ pub mod coupling;
 pub mod element;
 pub mod geometric;
 pub mod grillage;
+pub mod load_flow;
 pub mod mesh;
 pub mod nonlinear;
 pub mod nonlinear_contract;
