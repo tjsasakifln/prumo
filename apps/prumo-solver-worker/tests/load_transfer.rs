@@ -545,14 +545,12 @@ fn diagnose(ledger: &prumo_app::ledger::LoadBalanceReport) -> String {
 
 fn conditions(fixed_dofs: [bool; 6], spring_z: Option<f64>) -> Value {
     let list: Vec<Value> = (0..6)
-        .map(|k| {
-            if k == 2 && spring_z.is_some() {
-                json!({"kind":"spring","stiffness":{"value":spring_z.unwrap(),"unit":"kilonewton_per_metre"}})
-            } else if fixed_dofs[k] {
-                json!({"kind":"fixed"})
-            } else {
-                json!({"kind":"free"})
+        .map(|k| match spring_z {
+            Some(value) if k == 2 => {
+                json!({"kind":"spring","stiffness":{"value":value,"unit":"kilonewton_per_metre"}})
             }
+            _ if fixed_dofs[k] => json!({"kind":"fixed"}),
+            _ => json!({"kind":"free"}),
         })
         .collect();
     Value::Array(list)

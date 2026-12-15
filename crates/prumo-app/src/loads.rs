@@ -595,7 +595,7 @@ fn chord(polys: &[Vec<V2>], s: f64) -> f64 {
             }
         }
         hs.sort_by(f64::total_cmp);
-        for pair in hs.chunks_exact(2) {
+        for pair in hs.as_chunks::<2>().0 {
             total += pair[1] - pair[0];
         }
     }
@@ -1500,15 +1500,15 @@ fn nodal_in_quad(
     let Some(w) = shape_at(&quad, p) else {
         return false;
     };
-    for k in 0..4 {
-        if w[k].abs() <= 1e-15 {
+    for (k, weight) in w.iter().enumerate() {
+        if weight.abs() <= 1e-15 {
             continue;
         }
         let node = mesh.names[mesh.quads[q][k]].clone();
         out.push((
             solver::Load::Nodal {
                 node: node.clone(),
-                force_n: scale(force, w[k]),
+                force_n: scale(force, *weight),
                 moment_nm: [0.0; 3],
             },
             Target::Shell(mesh.shell_ids[q].clone()),

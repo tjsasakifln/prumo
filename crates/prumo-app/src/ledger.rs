@@ -533,7 +533,7 @@ fn case_balance(
             if nodal_free.contains(node) {
                 neighbors.insert("carga_nodal".into());
             }
-            for ((n2, k), _) in nodal_attr.iter() {
+            for (n2, k) in nodal_attr.keys() {
                 if n2 == node && *k != c {
                     neighbors.insert(plan.components[*k].id.clone());
                 }

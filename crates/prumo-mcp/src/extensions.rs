@@ -208,9 +208,9 @@ pub(super) enum Operation {
     Catalogue,
     Section(Uuid),
     Material(Uuid, BTreeMap<PhysicalQuantity, PhysicalValue>),
-    AnalysisRun(u64, LinearAnalysisOptions),
+    AnalysisRun(u64, Box<LinearAnalysisOptions>),
     AnalysisLast,
-    MeshStudy(u64, LinearAnalysisOptions),
+    MeshStudy(u64, Box<LinearAnalysisOptions>),
     MeshStudyLast,
     LoadBalance,
 }
@@ -277,11 +277,11 @@ impl Operation {
             }
             "prumo.analysis.run" => decode::<AnalysisArgs>(args).map(|a| {
                 let (revision, options) = a.options();
-                Self::AnalysisRun(revision, options)
+                Self::AnalysisRun(revision, Box::new(options))
             }),
             "prumo.analysis.mesh_study" => decode::<AnalysisArgs>(args).map(|a| {
                 let (revision, options) = a.options();
-                Self::MeshStudy(revision, options)
+                Self::MeshStudy(revision, Box::new(options))
             }),
             "prumo.analysis.mesh_study_last" => decode::<Empty>(args).map(|_| Self::MeshStudyLast),
             "prumo.analysis.last" => decode::<Empty>(args).map(|_| Self::AnalysisLast),
@@ -362,12 +362,12 @@ impl Operation {
                 serde_json::to_value(service.catalogue_material(id, &conditions)?)?
             }
             Self::AnalysisRun(revision, options) => {
-                serde_json::to_value(service.run_linear_analysis(revision, options, cancel)?)?
+                serde_json::to_value(service.run_linear_analysis(revision, *options, cancel)?)?
             }
             Self::AnalysisLast => serde_json::to_value(service.last_linear_analysis()?)?,
             Self::LoadBalance => serde_json::to_value(service.last_load_balance()?)?,
             Self::MeshStudy(revision, options) => {
-                serde_json::to_value(service.run_mesh_study(revision, options, cancel)?)?
+                serde_json::to_value(service.run_mesh_study(revision, *options, cancel)?)?
             }
             Self::MeshStudyLast => {
                 let last = service.last_mesh_study()?;
