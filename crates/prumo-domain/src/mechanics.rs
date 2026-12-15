@@ -393,6 +393,15 @@ pub struct MechanicsState {
     pub diaphragms: Vec<Diaphragm>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub equations: Vec<ConstraintEquation>,
+    /// PRU-027: leis constitutivas, seções de fibras, barras e molas não lineares.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub laws: Vec<crate::nonlinear::ConstitutiveLaw>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fiber_sections: Vec<crate::nonlinear::FiberSectionDefinition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nonlinear_members: Vec<crate::nonlinear::NonlinearMember>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nonlinear_springs: Vec<crate::nonlinear::NonlinearSpring>,
 }
 
 impl MechanicsState {
@@ -403,6 +412,10 @@ impl MechanicsState {
             + self.offsets.len()
             + self.diaphragms.len()
             + self.equations.len()
+            + self.laws.len()
+            + self.fiber_sections.len()
+            + self.nonlinear_members.len()
+            + self.nonlinear_springs.len()
     }
 }
 
@@ -432,6 +445,23 @@ pub enum MechanicsEdit {
     PutConstraintEquation {
         id: Uuid,
         equation: ConstraintEquationInput,
+    },
+    /// PRU-027.
+    PutConstitutiveLaw {
+        id: Uuid,
+        law: crate::nonlinear::ConstitutiveLawInput,
+    },
+    PutFiberSection {
+        id: Uuid,
+        section: crate::nonlinear::FiberSectionInput,
+    },
+    PutNonlinearMember {
+        id: Uuid,
+        member: crate::nonlinear::NonlinearMemberInput,
+    },
+    PutNonlinearSpring {
+        id: Uuid,
+        spring: crate::nonlinear::NonlinearSpringInput,
     },
     Remove {
         id: Uuid,
@@ -468,6 +498,7 @@ pub fn register_ids(project: &Project, ids: &mut BTreeSet<Uuid>) -> Result<(), D
         .chain(state.offsets.iter().map(|x| x.id))
         .chain(state.diaphragms.iter().map(|x| x.id))
         .chain(state.equations.iter().map(|x| x.id))
+        .chain(crate::nonlinear::ids(&state))
     {
         crate::insert_id(ids, id)?;
     }
@@ -498,6 +529,18 @@ pub fn active_values(project: &Project) -> Result<BTreeMap<Uuid, serde_json::Val
         put(x.id, serde_json::to_value(x))?;
     }
     for x in &state.equations {
+        put(x.id, serde_json::to_value(x))?;
+    }
+    for x in &state.laws {
+        put(x.id, serde_json::to_value(x))?;
+    }
+    for x in &state.fiber_sections {
+        put(x.id, serde_json::to_value(x))?;
+    }
+    for x in &state.nonlinear_members {
+        put(x.id, serde_json::to_value(x))?;
+    }
+    for x in &state.nonlinear_springs {
         put(x.id, serde_json::to_value(x))?;
     }
     Ok(values)
@@ -678,6 +721,7 @@ pub fn validate_project(project: &Project) -> Result<(), DomainError> {
         }
     }
     validate_coupling(project, &state)?;
+    crate::nonlinear::validate(project, &state)?;
     let mut offset_members = BTreeSet::new();
     for offset in &state.offsets {
         let context = format!(
@@ -879,6 +923,34 @@ pub fn apply(
                 ConstraintEquation { id, spec: equation }
             )
         }
+        MechanicsEdit::PutConstitutiveLaw { id, law } => {
+            put!(
+                state.laws,
+                id,
+                crate::nonlinear::ConstitutiveLaw { id, spec: law }
+            )
+        }
+        MechanicsEdit::PutFiberSection { id, section } => {
+            put!(
+                state.fiber_sections,
+                id,
+                crate::nonlinear::FiberSectionDefinition { id, spec: section }
+            )
+        }
+        MechanicsEdit::PutNonlinearMember { id, member } => {
+            put!(
+                state.nonlinear_members,
+                id,
+                crate::nonlinear::NonlinearMember { id, spec: member }
+            )
+        }
+        MechanicsEdit::PutNonlinearSpring { id, spring } => {
+            put!(
+                state.nonlinear_springs,
+                id,
+                crate::nonlinear::NonlinearSpring { id, spec: spring }
+            )
+        }
         MechanicsEdit::Remove { id } => {
             let before = state.len();
             state.supports.retain(|x| x.id != id);
@@ -887,6 +959,10 @@ pub fn apply(
             state.offsets.retain(|x| x.id != id);
             state.diaphragms.retain(|x| x.id != id);
             state.equations.retain(|x| x.id != id);
+            state.laws.retain(|x| x.id != id);
+            state.fiber_sections.retain(|x| x.id != id);
+            state.nonlinear_members.retain(|x| x.id != id);
+            state.nonlinear_springs.retain(|x| x.id != id);
             if before == state.len() {
                 return Err(DomainError::UnknownReference(id));
             }

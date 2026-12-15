@@ -2868,6 +2868,7 @@ dependencies = [
  "geo",
  "nalgebra",
  "png",
+ "prumo-solver",
  "robust",
  "serde",
  "serde_json",

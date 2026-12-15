@@ -156,7 +156,7 @@ pub struct LastLinearAnalysis {
     pub project_revision: u64,
 }
 
-fn issue(code: &str, message: impl Into<String>, ids: &[Uuid]) -> TranslationIssue {
+pub(crate) fn issue(code: &str, message: impl Into<String>, ids: &[Uuid]) -> TranslationIssue {
     TranslationIssue {
         code: code.into(),
         message: message.into(),
@@ -164,7 +164,7 @@ fn issue(code: &str, message: impl Into<String>, ids: &[Uuid]) -> TranslationIss
     }
 }
 
-fn status_name(status: solver::AnalysisStatus) -> String {
+pub(crate) fn status_name(status: solver::AnalysisStatus) -> String {
     serde_json::to_value(status)
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
@@ -186,6 +186,31 @@ pub fn translate(
 
 /// Como [`translate`], consultando o cancelamento durante a geração de malha.
 pub fn translate_with_cancel(
+    project: &Project,
+    options: &LinearAnalysisOptions,
+    cancel: &AtomicBool,
+) -> Result<Translation, AppError> {
+    let mut translation = translate_base(project, options, cancel)?;
+    // PRU-027: a análise linear não usa as hipóteses não lineares, mas não
+    // pode ignorar em silêncio uma mola que é o único vínculo de um grau.
+    let state = mechanics::state(project).map_err(invalid_input)?;
+    for spring in &state.nonlinear_springs {
+        translation.issues.push(issue(
+            "nonlinear_spring_requires_nonlinear_analysis",
+            format!(
+                "A mola não linear '{}' é o vínculo do grau {} do nó; a análise linear não a representa. Use a análise não linear ou retire a mola.",
+                spring.spec.name,
+                spring.spec.dof.label()
+            ),
+            &[spring.id, spring.spec.node_id],
+        ));
+    }
+    Ok(translation)
+}
+
+/// Tradução comum às análises linear e não linear. As fontes não incluem as
+/// hipóteses não lineares: mudar uma lei não torna obsoleta a análise linear.
+pub(crate) fn translate_base(
     project: &Project,
     options: &LinearAnalysisOptions,
     cancel: &AtomicBool,
@@ -229,9 +254,11 @@ pub fn translate_with_cancel(
             &diagnostic.entity_ids,
         ));
     }
+    let nonlinear_ids = prumo_domain::nonlinear::ids(&state);
     for id in mechanics::active_values(project)
         .map_err(invalid_input)?
         .into_keys()
+        .filter(|id| !nonlinear_ids.contains(id))
     {
         sources.insert(key(SourceKind::MechanicalHypothesis, id));
     }

@@ -205,6 +205,9 @@ impl InspectionPayload {
                     // nível mais fino, para não parecer resultado aprovado.
                     "mesh_study_converged",
                     "mesh_study_not_converged",
+                    // Análise não linear física (PRU-027): nunca aprovados.
+                    "not_converged",
+                    "outside_domain",
                 ]
                 .contains(&status.as_str())
                     || method.is_empty()

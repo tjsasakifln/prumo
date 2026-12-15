@@ -1117,7 +1117,11 @@ fn copy_set(
             | MechanicsEdit::PutRigidLink { id, .. }
             | MechanicsEdit::PutOffset { id, .. }
             | MechanicsEdit::PutDiaphragm { id, .. }
-            | MechanicsEdit::PutConstraintEquation { id, .. } => *id,
+            | MechanicsEdit::PutConstraintEquation { id, .. }
+            | MechanicsEdit::PutConstitutiveLaw { id, .. }
+            | MechanicsEdit::PutFiberSection { id, .. }
+            | MechanicsEdit::PutNonlinearMember { id, .. }
+            | MechanicsEdit::PutNonlinearSpring { id, .. } => *id,
             MechanicsEdit::Remove { .. } => unreachable!(),
         };
         mechanics::apply(project, edit, actor, revision)?;
