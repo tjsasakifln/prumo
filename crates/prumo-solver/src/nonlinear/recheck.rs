@@ -146,6 +146,7 @@ pub fn recheck_physical_with(
     let stop = AtomicBool::new(false);
     let done = AtomicBool::new(false);
     let timed_out = AtomicBool::new(false);
+    let started = Instant::now();
     let expected = std::thread::scope(|scope| {
         scope.spawn(|| {
             let start = Instant::now();
@@ -167,7 +168,7 @@ pub fn recheck_physical_with(
     if cancel.load(Ordering::Acquire) {
         return Err("conferência cancelada".into());
     }
-    if timed_out.load(Ordering::Acquire) {
+    if timed_out.load(Ordering::Acquire) || started.elapsed() > budget {
         return Err(format!(
             "conferência interrompida pelo limite de tempo de {} s",
             budget.as_secs()

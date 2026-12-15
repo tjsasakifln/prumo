@@ -1999,6 +1999,100 @@ fn recheck_detects_tampered_nonlinear_results() {
         let path = &mut r.nonlinear.as_mut().unwrap().physical.as_mut().unwrap().paths[0];
         path.steps.retain(|s| s.stage == 0);
     });
+    // A3: tudo o que o relatório declara é recalculado no cliente.
+    tamper("estado de ponto de integração", &|r| {
+        let rep = r.nonlinear.as_mut().unwrap().physical.as_mut().unwrap();
+        if let Some(m) = rep.states[0].members.first_mut() {
+            m.points[0].n_n *= 1.01;
+        } else {
+            rep.states[0].springs.push(SpringStateResult {
+                spring: "x".into(),
+                deformation_si: 0.0,
+                force_on_node_si: 0.0,
+                tangent_si: 0.0,
+            });
+        }
+    });
+    tamper("estação da barra", &|r| {
+        r.cases[0].members[0].stations[0].n_n *= 1.01
+    });
+    tamper("hipóteses", &|r| {
+        r.nonlinear.as_mut().unwrap().physical.as_mut().unwrap().hypotheses.pop();
+    });
+    tamper("método", &|r| {
+        r.nonlinear.as_mut().unwrap().physical.as_mut().unwrap().method = "outro".into()
+    });
+    tamper("iterações", &|r| {
+        r.nonlinear.as_mut().unwrap().physical.as_mut().unwrap().paths[0].steps[0].iterations += 1
+    });
+    tamper("pivôs negativos", &|r| {
+        r.nonlinear.as_mut().unwrap().physical.as_mut().unwrap().paths[0].steps[0].negative_pivots = 1
+    });
+    tamper("nível de bissecção", &|r| {
+        r.nonlinear.as_mut().unwrap().physical.as_mut().unwrap().paths[0].steps[0].bisection_level = 1
+    });
+    tamper("razão de deslocamento", &|r| {
+        r.nonlinear.as_mut().unwrap().physical.as_mut().unwrap().paths[0].steps[0].displacement_ratio *= 0.5
+    });
+    tamper("fator de carga da etapa", &|r| {
+        r.nonlinear.as_mut().unwrap().physical.as_mut().unwrap().paths[0].stages[0].load_factor = 0.5
+    });
+    tamper("inversão de carga", &|r| {
+        let path = &mut r.nonlinear.as_mut().unwrap().physical.as_mut().unwrap().paths[0];
+        path.load_reversal = !path.load_reversal;
+    });
+    tamper("diagnóstico removido", &|r| {
+        r.diagnostics.clear();
+    });
+    // Grade de frações: resposta de 1 incremento contra entrada de 4.
+    tamper("grade de frações", &|r| {
+        let path = &mut r.nonlinear.as_mut().unwrap().physical.as_mut().unwrap().paths[0];
+        path.steps.retain(|s| s.stage != 0 || s.fraction == 1.0);
+    });
+}
+
+/// A3 e A4: a reconferência do cliente obedece ao cancelamento e ao limite
+/// de tempo; o número de estados relatados é limitado antes de alocar.
+#[test]
+fn recheck_is_cancellable_and_history_is_bounded() {
+    let input = cantilever(8, 50, None, 4);
+    let result = solved_nl(&input);
+    let cancelled = std::sync::atomic::AtomicBool::new(true);
+    let error = prumo_solver::nonlinear::recheck::recheck_physical_with(
+        &input,
+        &result,
+        &cancelled,
+        std::time::Duration::from_secs(60),
+    )
+    .unwrap_err();
+    assert!(error.contains("cancelada"), "{error}");
+    let error = prumo_solver::nonlinear::recheck::recheck_physical_with(
+        &input,
+        &result,
+        &std::sync::atomic::AtomicBool::new(false),
+        std::time::Duration::ZERO,
+    )
+    .unwrap_err();
+    assert!(error.contains("limite de tempo"), "{error}");
+    // Etapas × pontos relatados acima do limite: recusado antes de alocar.
+    let mut big = cantilever(8, 50, None, 4);
+    let nl = big.physical.as_mut().unwrap();
+    nl.members[0].elements = 1000;
+    nl.members[0].integration_points = 5;
+    let stage = nl.paths[0].stages[0].clone();
+    nl.paths[0].stages = (0..500)
+        .map(|k| LoadStage {
+            id: format!("e{k}"),
+            ..stage.clone()
+        })
+        .collect();
+    nl.controls.max_steps = 100_000;
+    let result = analyse(&big);
+    assert_eq!(result.status, AnalysisStatus::LimitExceeded);
+    assert!(result
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "nonlinear_history_limit_exceeded"));
 }
 
 #[test]
@@ -2096,4 +2190,31 @@ fn loose_tolerances_are_refused_and_the_predictor_is_never_accepted() {
     assert!(close(displacement(&result, 1, "N")[0], 0.150, EXACT));
     let steps = &result.nonlinear.as_ref().unwrap().physical.as_ref().unwrap().paths[0].steps;
     assert!(steps.iter().all(|s| s.iterations >= 1));
+}
+
+/// Contrato comum: as não linearidades geométrica (PRU-026) e física
+/// (PRU-027) ainda não são combinadas, e os mecanismos de contato da 026
+/// (barras só tração ou só compressão, apoio unilateral) não entram na
+/// análise física, que usa a lei unilateral nas fibras e molas.
+#[test]
+fn combined_nonlinearity_and_contact_of_both_procedures_are_refused() {
+    let mut combined = cantilever(2, 20, None, 2);
+    combined.settings.nonlinear = Some(NonlinearSettings::default());
+    let result = analyse(&combined);
+    assert_eq!(result.status, AnalysisStatus::Refused);
+    assert!(result.cases.is_empty());
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == prumo_solver::nonlinear::COMBINED_REFUSAL)
+    );
+    let mut tie = softening_bar(2, TensionSoftening::Linear { ultimate_strain: 1.0e-3 }, 1.0e-4, 2);
+    tie.members[1].behavior = MemberBehavior::TensionOnly;
+    assert!(refused_code(&tie).contains(&"nonlinear_member_requires_pru_026".to_string()));
+    let mut contact = softening_bar(2, TensionSoftening::Linear { ultimate_strain: 1.0e-3 }, 1.0e-4, 2);
+    contact.supports[1].conditions[2] = SupportCondition::Unilateral {
+        prevents_positive: false,
+    };
+    assert!(refused_code(&contact).contains(&"unilateral_requires_pru_026".to_string()));
 }

@@ -421,6 +421,7 @@ pub(crate) fn run_path(
     model: &Model,
     path: &LoadPath,
     order: &[usize],
+    tolerance: f64,
     cancel: &AtomicBool,
 ) -> PathRun {
     let controls = &nl.controls;
@@ -728,7 +729,10 @@ pub(crate) fn run_path(
             // A stage already at its target (no step): the committed state is exact.
             None => (evaluate(model, laws, &committed, &u, false, true), peak),
         };
-        cases.push((si, u.clone(), final_eval, f_now.clone(), floor));
+        let case_id = format!("{}/{}", path.id, stage.id);
+        let state = case_state(nl, model, &case_id, &final_eval);
+        let case = case_result(model, case_id, &u, &final_eval, &f_now, tolerance, floor);
+        cases.push((case, state));
     }
     for stage in path.stages.iter().skip(report.stages.len()) {
         report.stages.push(StageReport {

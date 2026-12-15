@@ -10,6 +10,7 @@ use crate::constitutive::{LawModel, LawState, UniaxialLaw};
 use nalgebra::{Matrix3, Vector3};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Maximum number of fibers of one section.
 pub const MAX_FIBERS_PER_SECTION: usize = 20_000;
@@ -257,6 +258,16 @@ pub fn moment_curvature(
     fibers: &[Fiber],
     laws: &[UniaxialLaw],
 ) -> SectionStudyResult {
+    moment_curvature_with(study, fibers, laws, &AtomicBool::new(false))
+}
+
+/// [`moment_curvature`] that stops (`stopped: cancelled`) when `cancel` is set.
+pub fn moment_curvature_with(
+    study: &SectionStudy,
+    fibers: &[Fiber],
+    laws: &[UniaxialLaw],
+    cancel: &AtomicBool,
+) -> SectionStudyResult {
     let (bend, cross) = match study.axis {
         BendingAxis::Z => (1, 2),
         BendingAxis::Y => (2, 1),
@@ -276,6 +287,10 @@ pub fn moment_curvature(
     let mut path_dependent = false;
     let scale = laws_scale(fibers, laws).max(study.axial_force_n.abs());
     for &kappa in &study.curvatures_per_m {
+        if cancel.load(Ordering::Acquire) {
+            stop = Some("cancelled".to_string());
+            break;
+        }
         let at = |e0: f64| {
             let mut e = Vector3::zeros();
             e[0] = e0;

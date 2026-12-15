@@ -35,6 +35,9 @@ pub const MAX_ELEMENTS_PER_MEMBER: u32 = 1_000;
 pub const MAX_INTEGRATION_POINTS: u32 = 5;
 /// Material points (fibers × integration points × elements) held in memory.
 pub const MAX_STATE_POINTS: usize = 5_000_000;
+/// Reported stage states (stages × (integration points of the fiber
+/// members + springs)), bounded before anything is allocated (review A4).
+pub const MAX_REPORTED_STATES: u64 = 2_000_000;
 pub const MAX_SOURCE_CHARACTERS: usize = 2_000;
 pub(crate) const DOF_LABELS: [&str; 6] = ["ux", "uy", "uz", "rx", "ry", "rz"];
 pub(crate) const MAX_MODE_COMPONENTS: usize = 12;
@@ -373,7 +376,10 @@ pub(crate) fn error(code: &str, message: String) -> Diagnostic {
 
 /// Fim de etapa convergida: etapa, deslocamentos, avaliação, forças
 /// externas e piso do equilíbrio.
-pub(crate) type StageEnd = (usize, Vec<f64>, Evaluation, Vec<f64>, f64);
+/// What is kept of a finished stage: its result and its reported states.
+/// The fiber states of the stage are not kept (review A4): only the current
+/// state of the path is in memory, whatever the number of stages.
+pub(crate) type StageEnd = (CaseResult, CaseState);
 /// Etapa refeita pelo cliente: deslocamentos, avaliação, forças externas,
 /// fração alcançada e piso do equilíbrio.
 
@@ -586,6 +592,15 @@ pub fn validate_physical(input: &AnalysisInput, model: &PhysicalModel) -> Vec<Di
                 ),
             ));
         }
+    }
+    let reported_per_stage = model
+        .members
+        .iter()
+        .map(|m| u64::from(m.elements) * u64::from(m.integration_points))
+        .fold(model.springs.len() as u64, u64::saturating_add);
+    let stages: u64 = model.paths.iter().map(|p| p.stages.len() as u64).sum();
+    if stages.saturating_mul(reported_per_stage) > MAX_REPORTED_STATES {
+        out.push(diag(Severity::Error, "nonlinear_history_limit_exceeded", format!("Etapas × pontos relatados = {}, acima do limite de {MAX_REPORTED_STATES}; reduza etapas, subelementos ou pontos.", stages.saturating_mul(reported_per_stage))));
     }
     if state_points(model) > MAX_STATE_POINTS {
         out.push(diag(Severity::Error, "nonlinear_state_limit_exceeded", format!("{} pontos materiais (fibras × pontos de integração × subelementos), acima do limite de {MAX_STATE_POINTS}.", state_points(model))));
@@ -812,6 +827,7 @@ pub fn validate_physical(input: &AnalysisInput, model: &PhysicalModel) -> Vec<Di
             || !sections.contains_key(study.section.as_str())
             || study.curvatures_per_m.is_empty()
             || study.curvatures_per_m.len() > fiber::MAX_STUDY_POINTS
+            || study.curvatures_per_m.len() > c.max_steps as usize
             || study
                 .curvatures_per_m
                 .iter()
@@ -822,7 +838,7 @@ pub fn validate_physical(input: &AnalysisInput, model: &PhysicalModel) -> Vec<Di
                 && study.tolerance > 0.0
                 && study.tolerance <= super::contract::MAX_FORCE_TOLERANCE)
         {
-            out.push(error("invalid_section_study", format!("Estudo de seção '{}': seção existente, 1 a {} curvaturas finitas, força normal finita, comprimento característico positivo e tolerância em (0, 1e-6].", study.id, fiber::MAX_STUDY_POINTS)));
+            out.push(error("invalid_section_study", format!("Estudo de seção '{}': seção existente, 1 a {} curvaturas finitas (e no máximo `max_steps`), força normal finita, comprimento característico positivo e tolerância em (0, 1e-6].", study.id, fiber::MAX_STUDY_POINTS)));
         }
         // Monotonic curvature only: a reversal would make the diagram depend
         // on the history of laws with memory and is not a study result.
@@ -1947,7 +1963,7 @@ pub(crate) fn report_skeleton(model: &PhysicalModel, discrete: &Model) -> Physic
     }
 }
 
-pub(crate) fn section_studies(nl: &PhysicalModel) -> Vec<SectionStudyResult> {
+pub(crate) fn section_studies(nl: &PhysicalModel, cancel: &AtomicBool) -> Vec<SectionStudyResult> {
     let laws: BTreeMap<&str, usize> = nl
         .laws
         .iter()
@@ -1959,7 +1975,7 @@ pub(crate) fn section_studies(nl: &PhysicalModel) -> Vec<SectionStudyResult> {
         .filter_map(|study| {
             let section = nl.sections.iter().find(|s| s.id == study.section)?;
             let fibers = section.fibers(&laws);
-            Some(fiber::moment_curvature(study, &fibers, &nl.laws))
+            Some(fiber::moment_curvature_with(study, &fibers, &nl.laws, cancel))
         })
         .collect()
 }
@@ -2012,7 +2028,14 @@ pub(crate) fn analyse_nonlinear(
         estimated_memory_bytes: 0,
     };
     let mut report = report_skeleton(nl, &model);
-    report.section_studies = section_studies(nl);
+    report.section_studies = section_studies(nl, cancel);
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        diagnostics.sort_by_key(|d| d.severity);
+        result.diagnostics = diagnostics;
+        result.status = AnalysisStatus::Cancelled;
+        result.nonlinear = Some(physical_report(report));
+        return;
+    }
     for study in &report.section_studies {
         if !study.complete {
             diagnostics.push(diag(Severity::Warning, "section_study_incomplete", format!("Estudo de seção '{}': há pontos sem convergência da força normal ou fora do domínio das leis; o diagrama termina no último ponto válido.", study.id)));
@@ -2024,7 +2047,7 @@ pub(crate) fn analyse_nonlinear(
     let mut cases = Vec::new();
     let mut states = Vec::new();
     for path in &nl.paths {
-        let run = run_path(input, nl, &model, path, &order, cancel);
+        let run = run_path(input, nl, &model, path, &order, tolerance, cancel);
         diagnostics.extend(run.diagnostics);
         if run.report.path_dependent {
             diagnostics.push(diag(Severity::Information, "path_dependent_result", format!("Caminho '{}': leis com memória saíram do regime elástico; o resultado depende da sequência de cargas declarada e não pode ser somado a outros.", path.id)));
@@ -2048,17 +2071,8 @@ pub(crate) fn analyse_nonlinear(
         if status == AnalysisStatus::Solved {
             status = path_status;
         }
-        for (si, u, eval, external, floor) in &run.cases {
-            let case_id = format!("{}/{}", path.id, path.stages[*si].id);
-            let case = case_result(
-                &model,
-                case_id.clone(),
-                u,
-                eval,
-                external,
-                tolerance,
-                *floor,
-            );
+        for (case, state) in run.cases {
+            let case_id = case.id.clone();
             if !case.equilibrium.passed && status == AnalysisStatus::Solved {
                 diagnostics.push(error(
                     "equilibrium_failed",
@@ -2068,7 +2082,7 @@ pub(crate) fn analyse_nonlinear(
                 ));
                 status = AnalysisStatus::NotConverged;
             }
-            states.push(case_state(nl, &model, &case_id, eval));
+            states.push(state);
             cases.push(case);
         }
         report.paths.push(run.report);
