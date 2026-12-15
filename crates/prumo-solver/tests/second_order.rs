@@ -472,48 +472,55 @@ fn bow_imperfection_grows_with_amplitude_and_tends_to_the_critical_load() {
 
 #[test]
 fn modal_imperfection_amplifies_like_the_first_mode() {
+    // Pinned-pinned column: Pcr = π²EI/L² (closed form, not the engine λ).
+    // An imperfection affine to the first mode (half sine, amplitude e0)
+    // grows by e0·α/(1 − α) with α = P/Pcr. The reference uses the analytic
+    // Pcr; the discrete error must fall with the subdivision.
     let pcr = euler(1.0);
     let alpha = 0.6;
     let e0 = 0.005;
-    let mut s = settings(GeometricFormulation::PDelta, 16);
-    s.buckling = Some(BucklingSettings {
-        modes: 2,
-        ..BucklingSettings::default()
-    });
-    s.imperfections = vec![Imperfection::Modal {
-        mode: 1,
-        amplitude_m: e0,
-        origin: origin(),
-    }];
-    let model = with(
-        column(
-            [F, F, F, O, O, F],
-            Some([F, F, O, O, O, O]),
-            vec![nodal("B", [0.0, 0.0, -alpha * pcr], [0.0; 3])],
-        ),
-        s,
-    );
-    let result = solved_nl(&model);
-    let r = report(&result);
-    let lambda = r.buckling.as_ref().unwrap().modes[0].load_factor;
-    let largest = r
-        .nodes
-        .iter()
-        .map(|n| {
-            let t = n.translation_m;
-            (t[0] * t[0] + t[1] * t[1]).sqrt()
-        })
-        .fold(0.0_f64, f64::max);
-    // Amplification of an imperfection affine to the first mode: e0/(λ − 1).
-    // The bowed geometry loads the bar through its chords (string terms),
-    // not through the consistent Kg·e0, so the discrete agreement is within
-    // the 0.5 % already used for the sinusoidal bow.
-    println!(
-        "modal: {largest:.6e} contra e0/(λ − 1) = {:.6e}",
-        e0 / (lambda - 1.0)
-    );
-    close(largest, e0 / (lambda - 1.0), 5.0e-3, 0.0);
-    assert_eq!(r.imperfections[0].kind, "modal_1");
+    let exact = e0 * alpha / (1.0 - alpha);
+    let mut errors = Vec::new();
+    for segments in [4, 8, 16] {
+        let mut s = settings(GeometricFormulation::PDelta, segments);
+        s.buckling = Some(BucklingSettings {
+            modes: 2,
+            ..BucklingSettings::default()
+        });
+        s.imperfections = vec![Imperfection::Modal {
+            mode: 1,
+            amplitude_m: e0,
+            origin: origin(),
+        }];
+        let model = with(
+            column(
+                [F, F, F, O, O, F],
+                Some([F, F, O, O, O, O]),
+                vec![nodal("B", [0.0, 0.0, -alpha * pcr], [0.0; 3])],
+            ),
+            s,
+        );
+        let result = solved_nl(&model);
+        let r = report(&result);
+        assert_eq!(r.imperfections[0].kind, "modal_1");
+        let largest = r
+            .nodes
+            .iter()
+            .map(|n| {
+                let t = n.translation_m;
+                (t[0] * t[0] + t[1] * t[1]).sqrt()
+            })
+            .fold(0.0_f64, f64::max);
+        let error = (largest - exact).abs() / exact;
+        println!(
+            "modal {segments}: {largest:.6e} contra e0·α/(1 − α) = {exact:.6e}, erro {error:.3e}"
+        );
+        errors.push(error);
+    }
+    // h-convergence: the error falls at each refinement and the finest mesh
+    // is within 0,5 % (chord loading of the bowed geometry, see the bow test).
+    assert!(errors[1] < errors[0] && errors[2] < errors[1], "{errors:?}");
+    assert!(errors[2] <= 5.0e-3, "{errors:?}");
 }
 
 #[test]
@@ -762,19 +769,52 @@ fn corotational_load_path_matches_the_elastica_and_is_step_independent() {
 
 #[test]
 fn corotational_agrees_with_pdelta_at_small_displacements() {
+    // Cantilever at P = 0,3 Pcr: the second-order effect (≈ 43 %) is far
+    // above every tolerance below. The corotational element carries the
+    // geometric effect through the chord rotations of its sub-elements, so
+    // its difference to the consistent P-Δ is a discretization error O(h²)
+    // plus a constant of the order of the axial strain P/EA (the shortening
+    // ignored by P-Δ), and it does not depend on the drift Δ/L. Criteria fixed
+    // before the comparison: the two Richardson estimates of the h² constant
+    // agree within 5 %, the extrapolated constant is below 5·P/EA, and a
+    // fourfold drift changes the difference by less than 5 %.
     let pcr = euler(2.0);
-    let loads = vec![nodal("B", [100.0, 0.0, -0.3 * pcr], [0.0; 3])];
-    let pdelta = solved_nl(&with(
-        column([F; 6], None, loads.clone()),
-        settings(GeometricFormulation::PDelta, 8),
-    ));
-    let mut s = corotational(8, 4);
-    s.monitor = None;
-    let corot = solved_nl(&with(column([F; 6], None, loads), s));
-    let a = displacement(&pdelta, 0, "B")[0];
-    let b = displacement(&corot, 0, "B")[0];
-    // Small drift (Δ/L ≈ 1e-4): the two formulations differ by O(Δ/L).
-    close(b, a, 2.0e-3, 0.0);
+    let p = 0.3 * pcr;
+    let tip = |h: f64, formulation: GeometricFormulation, segments: u32| {
+        let loads = vec![nodal("B", [h, 0.0, -p], [0.0; 3])];
+        let s = if formulation == GeometricFormulation::Corotational {
+            let mut s = corotational(segments, 4);
+            s.monitor = None;
+            s
+        } else {
+            settings(formulation, segments)
+        };
+        displacement(&solved_nl(&with(column([F; 6], None, loads), s)), 0, "B")[0]
+    };
+    let first = tip(100.0, GeometricFormulation::FirstOrder, 8);
+    let pdelta = tip(100.0, GeometricFormulation::PDelta, 8);
+    assert!((pdelta - first) / first > 0.3, "{pdelta} {first}");
+    let difference = |h: f64, segments: u32| {
+        let a = tip(h, GeometricFormulation::PDelta, segments);
+        let b = tip(h, GeometricFormulation::Corotational, segments);
+        (b - a).abs() / a.abs()
+    };
+    let d: Vec<f64> = [8, 16, 32].iter().map(|n| difference(100.0, *n)).collect();
+    let k1 = (d[0] - d[1]) / (1.0 / 64.0 - 1.0 / 256.0);
+    let k2 = (d[1] - d[2]) / (1.0 / 256.0 - 1.0 / 1024.0);
+    let constant = d[2] - k2 / 1024.0;
+    let strain = p / (E * AREA);
+    println!(
+        "corrotacional contra P-Δ: {d:?}; constantes h² {k1:.4e} e {k2:.4e}; termo constante {constant:.3e} (P/EA = {strain:.3e})"
+    );
+    assert!((k1 - k2).abs() <= 0.05 * k2, "{k1} {k2}");
+    assert!(constant.abs() <= 5.0 * strain, "{constant} {strain}");
+    let d_large_drift = difference(400.0, 32);
+    assert!(
+        (d_large_drift - d[2]).abs() <= 0.05 * d[2],
+        "{d_large_drift} {}",
+        d[2]
+    );
 }
 
 /// Pinned panel L×L in XZ with two tension-only diagonals.
@@ -842,12 +882,19 @@ fn cross_bracing_switches_diagonal_under_wind_reversal() {
                 reports[case_index].members
             );
             assert_eq!(activity(slack).axial_force_n, 0.0);
-            // Statics of the panel: N = H / cos 45°.
-            // (in the deformed geometry for P-Δ, within the drift ratio).
+            // Statics of the panel: N = H / cos 45°. With P-Δ the geometric
+            // terms change it by at most 2·Δ/L (fixed before the comparison
+            // from the drift of the linear reference, about 6e-5 here): the
+            // effect is small in this case and the tolerance follows it.
+            let drift = {
+                let mut linear = braced_panel(h, &[tension], MemberBehavior::Truss);
+                linear.load_cases = vec![linear.load_cases[case_index].clone()];
+                displacement(&solved(&linear), 0, "D")[0].abs() / L
+            };
             let tolerance = if formulation == GeometricFormulation::FirstOrder {
                 1.0e-9
             } else {
-                1.0e-3
+                2.0 * drift
             };
             close(
                 activity(tension).axial_force_n,
@@ -866,7 +913,7 @@ fn cross_bracing_switches_diagonal_under_wind_reversal() {
                     let tolerance = if formulation == GeometricFormulation::FirstOrder {
                         1.0e-9
                     } else {
-                        1.0e-3
+                        2.0 * drift
                     };
                     close(
                         a[k],
