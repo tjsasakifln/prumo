@@ -189,6 +189,61 @@ pub fn translate(
     translate_with_cancel(project, options, &AtomicBool::new(false))
 }
 
+/// Limites do pedido de análise, os mesmos publicados no esquema MCP e
+/// conferidos aqui, no serviço comum, para interface, CLI e MCP.
+pub const MAX_SUBSTRUCTURES: usize = 64;
+pub const MAX_SUBSTRUCTURE_NODES: usize = 50_000;
+pub const MAX_SUBSTRUCTURE_NAME_CHARACTERS: usize = 128;
+pub const MAX_JUSTIFICATION_CHARACTERS: usize = 2_000;
+
+fn validate_request_limits(options: &LinearAnalysisOptions, issues: &mut Vec<TranslationIssue>) {
+    if options
+        .formulation_justification
+        .as_ref()
+        .is_some_and(|text| text.chars().count() > MAX_JUSTIFICATION_CHARACTERS)
+    {
+        issues.push(issue(
+            "invalid_justification",
+            format!("A justificativa da formulação tem mais de {MAX_JUSTIFICATION_CHARACTERS} caracteres."),
+            &[],
+        ));
+    }
+    if options.substructures.len() > MAX_SUBSTRUCTURES {
+        issues.push(issue(
+            "too_many_substructures",
+            format!(
+                "{} subsistemas pedidos; o limite é {MAX_SUBSTRUCTURES}.",
+                options.substructures.len()
+            ),
+            &[],
+        ));
+    }
+    for request in &options.substructures {
+        let name = request.name.trim();
+        if name.is_empty()
+            || request.name.chars().count() > MAX_SUBSTRUCTURE_NAME_CHARACTERS
+            || request.name.chars().any(char::is_control)
+        {
+            issues.push(issue(
+                "invalid_substructure",
+                format!("Nome de subsistema vazio, com controle ou acima de {MAX_SUBSTRUCTURE_NAME_CHARACTERS} caracteres."),
+                &[],
+            ));
+        }
+        if request.node_ids.is_empty() || request.node_ids.len() > MAX_SUBSTRUCTURE_NODES {
+            issues.push(issue(
+                "invalid_substructure",
+                format!(
+                    "Subsistema '{}': informe de 1 a {MAX_SUBSTRUCTURE_NODES} nós internos ({} informados).",
+                    request.name,
+                    request.node_ids.len()
+                ),
+                &[],
+            ));
+        }
+    }
+}
+
 /// Como [`translate`], consultando o cancelamento durante a geração de malha.
 pub fn translate_with_cancel(
     project: &Project,
@@ -233,6 +288,7 @@ pub(crate) fn translate_base(
             &[],
         ));
     }
+    validate_request_limits(options, &mut issues);
     let _ = crate::shells::validate_options(&options.surfaces, &mut issues);
     let surface_translation = crate::shells::translate_surfaces(
         project,

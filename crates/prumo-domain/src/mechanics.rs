@@ -772,6 +772,10 @@ pub fn validate_project(project: &Project) -> Result<(), DomainError> {
 
 /// Diaphragms and multipoint equations (PRU-024). Conflicts between several
 /// constraints on the same degree are located by the solver before solving.
+/// Largest |Δz| (m) between the master and a node of a rigid or semi-rigid
+/// diaphragm; the same value is enforced by the solver before solving.
+pub const DIAPHRAGM_PLANE_TOLERANCE_M: f64 = 1.0e-6;
+
 fn validate_coupling(project: &Project, state: &MechanicsState) -> Result<(), DomainError> {
     let mut in_diaphragm: BTreeMap<Uuid, Uuid> = BTreeMap::new();
     for diaphragm in &state.diaphragms {
@@ -799,6 +803,28 @@ fn validate_coupling(project: &Project, state: &MechanicsState) -> Result<(), Do
                 return Err(invalid(format!(
                     "{context}: o nó '{name}' já pertence ao diafragma {other}; um nó pertence a um só pavimento."
                 )));
+            }
+        }
+        if d.kind != DiaphragmKind::Flexible {
+            let elevation = |id: Uuid| {
+                project
+                    .model
+                    .analytical_nodes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .map(|n| n.position_m.as_array()[2])
+            };
+            if let Some(z0) = elevation(d.master_node_id) {
+                for node in &d.node_ids {
+                    if let Some(z) = elevation(*node)
+                        && (z - z0).abs() > DIAPHRAGM_PLANE_TOLERANCE_M
+                    {
+                        return Err(invalid(format!(
+                            "{context}: o nó '{}' está em z = {z} m e o mestre em z = {z0} m (|Δz| acima de {DIAPHRAGM_PLANE_TOLERANCE_M} m). O diafragma rígido ou semirrígido atua só no plano horizontal XY; pavimento inclinado ou nós de níveis diferentes são recusados. Separe um diafragma por nível.",
+                            node_name(project, *node)?
+                        )));
+                    }
+                }
             }
         }
         if let Some(slab) = &d.slab {

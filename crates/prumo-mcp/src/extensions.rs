@@ -592,7 +592,7 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
         let analysis_args = json!({
             "expected_revision":{"type":"integer","minimum":1},
             "formulation":{"type":"string","enum":["euler_bernoulli","timoshenko"]},
-            "formulation_justification":{"oneOf":[{"type":"null"},{"type":"string","maxLength":2000}]},
+            "formulation_justification":{"oneOf":[{"type":"null"},{"type":"string","maxLength":prumo_app::analysis::MAX_JUSTIFICATION_CHARACTERS}]},
             "variable_section_subdivisions":{"type":"integer","minimum":1,"maximum":1000},
             "surfaces":{"type":"object","additionalProperties":false,"properties":{
                 "target_size_m":{"oneOf":[{"type":"null"},{"type":"number","minimum":prumo_solver::mesh::MIN_TARGET_SIZE_M}]},
@@ -608,9 +608,9 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
                 "description":"Critério de uso do diafragma rígido: razão máxima entre a deformação estimada da laje no plano e o deslocamento lateral. Padrão 0,1 (triagem do Prumo, não normativa)."},
             "diaphragm_max_opening_ratio":{"type":"number","minimum":0,"exclusiveMaximum":1,
                 "description":"Fração máxima de aberturas da laje para o diafragma rígido sem aviso. Padrão 0,3."},
-            "substructures":{"type":"array","maxItems":64,"items":{"type":"object","additionalProperties":false,
-                "properties":{"name":{"type":"string","minLength":1,"maxLength":128},
-                    "node_ids":{"type":"array","minItems":1,"maxItems":50000,"items":{"type":"string","format":"uuid"}}},
+            "substructures":{"type":"array","maxItems":prumo_app::analysis::MAX_SUBSTRUCTURES,"items":{"type":"object","additionalProperties":false,
+                "properties":{"name":{"type":"string","minLength":1,"maxLength":prumo_app::analysis::MAX_SUBSTRUCTURE_NAME_CHARACTERS},
+                    "node_ids":{"type":"array","minItems":1,"maxItems":prumo_app::analysis::MAX_SUBSTRUCTURE_NODES,"items":{"type":"string","format":"uuid"}}},
                 "required":["name","node_ids"]},
                 "description":"Subsistemas condensados na solução (superelementos); os nós internos são recuperados após a solução do contorno."}
         });

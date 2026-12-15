@@ -801,6 +801,219 @@ fn conflicting_redundant_and_circular_constraints_are_located_before_solving() {
     }
 }
 
+fn equation(id: &str, terms: &[(&str, usize, f64)]) -> LinearEquation {
+    LinearEquation {
+        id: id.into(),
+        terms: terms
+            .iter()
+            .map(|(node, dof, coefficient)| EquationTerm {
+                node: (*node).into(),
+                dof: *dof,
+                coefficient: *coefficient,
+            })
+            .collect(),
+    }
+}
+
+/// Review M1: relations that a rigid motion does not satisfy strain or
+/// restrain the structure without load. They must be refused before the
+/// solve, with constraint, node and degree, never after it as an equilibrium
+/// failure, and never solved silently.
+#[test]
+fn relations_that_violate_rigid_motion_are_refused_before_solving() {
+    let floor_without_diaphragm = || {
+        let mut model = floor("M", None);
+        model.coupling.diaphragms.clear();
+        model
+    };
+    // Rigid diaphragm with nodes at z = 3 m and z = 6 m.
+    let mut model = floor("M", None);
+    model
+        .nodes
+        .iter_mut()
+        .find(|n| n.id == "T3")
+        .unwrap()
+        .position_m[2] = 2.0 * H;
+    let d = refused_with(&model, "diaphragm_not_horizontal");
+    assert_eq!(
+        (d.constraint.as_deref(), d.node.as_deref()),
+        (Some("D1"), Some("T3"))
+    );
+    assert!(d.message.contains("plano horizontal"), "{}", d.message);
+    // Inclined floor: z grows with x (slope 5 %).
+    let mut model = floor("M", None);
+    for n in &mut model.nodes {
+        if n.id.starts_with('T') || n.id == "M" {
+            n.position_m[2] = H + 0.05 * n.position_m[0];
+        }
+    }
+    let d = refused_with(&model, "diaphragm_not_horizontal");
+    assert_eq!(d.constraint.as_deref(), Some("D1"));
+    // A semi-rigid floor out of the XY plane is refused by the same check.
+    let mut model = floor("M", None);
+    model.coupling.diaphragms[0].kind = DiaphragmKind::SemiRigid;
+    model
+        .nodes
+        .iter_mut()
+        .find(|n| n.id == "T2")
+        .unwrap()
+        .position_m[2] = 2.0 * H;
+    let result = analyse(&model);
+    assert!(
+        codes(&result, Severity::Error).contains(&"diaphragm_not_horizontal".to_string()),
+        "{:#?}",
+        result.diagnostics
+    );
+    // ux_T4 = ux_T1 with T4 6 m away in y: a rotation about Z breaks it.
+    let mut model = floor_without_diaphragm();
+    model
+        .coupling
+        .equations
+        .push(equation("EQ", &[("T4", 0, 1.0), ("T1", 0, -1.0)]));
+    let d = refused_with(&model, "constraint_not_rigid");
+    assert_eq!(
+        (d.constraint.as_deref(), d.node.as_deref(), d.dof.as_deref()),
+        (Some("EQ"), Some("T4"), Some("ux"))
+    );
+    assert!(d.message.contains("rotação em torno de Z"), "{}", d.message);
+    // Lever uy_T2 = 2·uy_T1: not even a translation is reproduced.
+    let mut model = floor_without_diaphragm();
+    model
+        .coupling
+        .equations
+        .push(equation("ALAVANCA", &[("T2", 1, 1.0), ("T1", 1, -2.0)]));
+    let d = refused_with(&model, "constraint_not_rigid");
+    assert_eq!(
+        (d.constraint.as_deref(), d.node.as_deref(), d.dof.as_deref()),
+        (Some("ALAVANCA"), Some("T2"), Some("uy"))
+    );
+    assert!(d.message.contains("translação em Y"), "{}", d.message);
+    // Coincident link B → C plus D.ux = C.ux − B.ux: flattened, D.ux = 0, a
+    // hidden support. It used to be solved without any warning.
+    let mut model = input(
+        vec![
+            node("A", [0.0; 3]),
+            node("B", [L, 0.0, 0.0]),
+            node("C", [L, 0.0, 0.0]),
+            node("D", [2.0 * L, 0.0, 0.0]),
+        ],
+        vec![
+            frame("v1", "A", "B", [0.0, 1.0, 0.0], beam_section()),
+            frame("v2", "C", "D", [0.0, 1.0, 0.0], beam_section()),
+        ],
+        vec![fixed("A")],
+        vec![case("p", vec![nodal("D", [P, 0.0, 0.0], [0.0; 3])])],
+    );
+    model.coupling.rigid_links.push(link("L1", "B", "C"));
+    model.coupling.equations.push(equation(
+        "E",
+        &[("D", 0, 1.0), ("C", 0, -1.0), ("B", 0, 1.0)],
+    ));
+    let d = refused_with(&model, "implicit_restraint");
+    assert_eq!(
+        (d.constraint.as_deref(), d.node.as_deref(), d.dof.as_deref()),
+        (Some("E"), Some("D"), Some("ux"))
+    );
+    // The same model without the equation is accepted: the check does not
+    // refuse legitimate rigid links.
+    model.coupling.equations.clear();
+    assert_eq!(analyse(&model).status, AnalysisStatus::Solved);
+}
+
+/// Star: an internal hub X tied by `n` bars to pinned nodes B_i, whose free
+/// rotations form a boundary of 3·n equations around the condensed hub.
+fn star(n: usize) -> AnalysisInput {
+    let mut nodes = vec![node("X", [0.0, 0.0, 1.0])];
+    let mut members = Vec::new();
+    let mut supports = Vec::new();
+    for i in 0..n {
+        let angle = 2.0 * std::f64::consts::PI * i as f64 / n as f64;
+        let (s, c) = angle.sin_cos();
+        nodes.push(node(&format!("B{i}"), [5.0 * c, 5.0 * s, 0.0]));
+        members.push(frame(
+            &format!("V{i}"),
+            "X",
+            &format!("B{i}"),
+            [-s, c, 0.0],
+            beam_section(),
+        ));
+        supports.push(pinned(&format!("B{i}")));
+    }
+    let mut model = input(
+        nodes,
+        members,
+        supports,
+        vec![case("p", vec![nodal("X", [P, 0.0, -P], [0.0; 3])])],
+    );
+    model.coupling.substructures.push(sub("S", &["X"]));
+    model
+}
+
+/// Review M3: the dense Schur block of a large boundary (b²/2 terms) enters
+/// the memory estimate before anything is allocated. The former estimate
+/// (|internal|·(b + 1)·16 bytes) accepted this case and the condensation
+/// would then exceed the limit silently.
+#[test]
+fn large_condensation_boundary_is_refused_before_allocating() {
+    let n = 200;
+    let limit = 4_000_000;
+    let boundary = 3 * n as u64;
+    assert!(
+        6 * (boundary + 1) * 16 < limit,
+        "the former estimate passed"
+    );
+    let mut model = star(n);
+    model.settings.max_memory_bytes = limit;
+    let result = analyse(&model);
+    assert_eq!(
+        result.status,
+        AnalysisStatus::LimitExceeded,
+        "{:#?}",
+        result.diagnostics
+    );
+    let d = result
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "memory_limit_exceeded")
+        .unwrap();
+    assert!(d.message.contains("Schur"), "{}", d.message);
+    assert!(result.cases.is_empty());
+    // A smaller star with the same limit is condensed and matches the full
+    // model (same displacements of the hub).
+    let mut small = star(12);
+    small.settings.max_memory_bytes = limit;
+    let condensed = analyse(&small);
+    assert_eq!(
+        condensed.status,
+        AnalysisStatus::Solved,
+        "{:#?}",
+        condensed.diagnostics
+    );
+    small.coupling.substructures.clear();
+    let full = analyse(&small);
+    let hub = |r: &AnalysisResult| displacement(r, 0, "X");
+    for k in 0..6 {
+        close(hub(&condensed)[k], hub(&full)[k], 1.0e-8, 1.0e-15);
+    }
+}
+
+/// Low-severity review item: K* = Tᵀ·K·T is estimated before it is
+/// assembled, so the refusal names the transformed matrix.
+#[test]
+fn transformed_matrix_is_estimated_before_assembly() {
+    let mut model = floor("M", None);
+    model.settings.max_memory_bytes = 1_000;
+    let result = analyse(&model);
+    assert_eq!(result.status, AnalysisStatus::LimitExceeded);
+    let d = result
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "memory_limit_exceeded")
+        .unwrap();
+    assert!(d.message.contains("K* = Tᵀ·K·T"), "{}", d.message);
+    assert!(result.dofs.estimated_memory_bytes > 1_000);
+}
+
 #[test]
 fn inputs_without_coupling_keep_their_serialization() {
     let model = three_span_cantilever(None);

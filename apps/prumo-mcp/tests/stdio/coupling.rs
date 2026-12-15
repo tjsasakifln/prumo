@@ -154,17 +154,77 @@ async fn mcp_solves_rigid_link_like_the_ui_service_and_locates_conflicts() {
     assert_eq!(refused_edit.is_error, Some(true));
     assert!(format!("{refused_edit:?}").contains("dependência redundante"));
     assert_eq!(host.read().unwrap().revision, before);
-    // A rigid diaphragm that also governs ux of C passes the model (different
-    // kinds of constraint) and is refused by the engine before solving,
-    // located by node, degree and constraint.
+    // Schema limits are enforced by the common service, not only published:
+    // 65 subsystems, an empty name and an empty node list are refused.
+    let many: Vec<Value> = (0..65)
+        .map(|k| json!({"name":format!("S{k}"),"node_ids":[tip]}))
+        .collect();
+    for substructures in [
+        json!(many),
+        json!([{"name":" ","node_ids":[tip]}]),
+        json!([{"name":"Vazio","node_ids":[]}]),
+    ] {
+        let limited = call(
+            &client,
+            "prumo.analysis.run",
+            json!({"expected_revision":before,"substructures":substructures}),
+        )
+        .await;
+        assert_eq!(limited["status"], "refused_by_translation", "{limited}");
+        let codes: Vec<&str> = limited["translation_issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["code"].as_str())
+            .collect();
+        assert!(
+            codes.contains(&"too_many_substructures") || codes.contains(&"invalid_substructure"),
+            "{codes:?}"
+        );
+        assert!(limited["result"].is_null());
+    }
+    // A diaphragm with nodes on different levels (start at z = 0, C at
+    // z = 0.5 m) is refused by the domain at the edit, through MCP.
+    let diaphragm = |master: Uuid| {
+        json!({"edit":"edit_mechanics","command":{"operation":"put_diaphragm","id":Uuid::new_v4(),
+        "diaphragm":{"name":"Piso","kind":"rigid","master_node_id":master,"node_ids":[c],
+        "slab":null,"mass_centre":null,"justification":"Ensaio de conflito."}}})
+    };
+    let tilted = client
+        .call_tool(
+            rmcp::model::CallToolRequestParams::new("prumo.model.edit".to_owned()).with_arguments(
+                json!({"expected_revision":before,"edit":diaphragm(start)})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tilted.is_error, Some(true));
+    assert!(
+        format!("{tilted:?}").contains("plano horizontal XY"),
+        "{tilted:?}"
+    );
+    assert_eq!(host.read().unwrap().revision, before);
+    // A rigid diaphragm on the level of C that also governs ux of C passes
+    // the model (different kinds of constraint) and is refused by the engine
+    // before solving, located by node, degree and constraint.
     let revision = model_edit(
         &client,
         before,
-        json!({"edit":"edit_mechanics","command":{"operation":"put_diaphragm","id":Uuid::new_v4(),
-        "diaphragm":{"name":"Piso","kind":"rigid","master_node_id":start,"node_ids":[c],
-        "slab":null,"mass_centre":null,"justification":"Ensaio de conflito."}}}),
+        json!({"edit":"add_analytical_node","name":"D","position":{"values":[0.0,0.0,ECC],"unit":"metre"}}),
     )
     .await;
+    let level = host
+        .read()
+        .unwrap()
+        .model
+        .analytical_nodes
+        .last()
+        .unwrap()
+        .id;
+    let revision = model_edit(&client, revision, diaphragm(level)).await;
     let refused = call(
         &client,
         "prumo.analysis.run",
