@@ -33,6 +33,8 @@ mod coupling_tests;
 mod ifc_tests;
 #[path = "stdio/mechanics.rs"]
 mod mechanics_tests;
+#[path = "stdio/modal.rs"]
+mod modal_tests;
 #[path = "stdio/model.rs"]
 mod model_tests;
 #[path = "stdio/modeling.rs"]

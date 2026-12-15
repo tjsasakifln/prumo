@@ -621,3 +621,117 @@ fn blocked_second_order_report_shows_no_values() {
         "Análise bloqueada: nenhum valor de segunda ordem é resultado; só o diagnóstico é mostrado."
     ));
 }
+
+const MODAL_BUTTON: &str = "Executar análise modal";
+const MODAL_ERROR: &str = "Análise modal: 1 a 100 modos, 1 a 200 subelementos, ao menos uma direção, razão mínima em (0, 1] com origem e justificativa, e fator das ações em (0, 1] com origem e justificativa. O Prumo não fornece critério nem fator normativo.";
+
+fn type_into(harness: &mut Harness<'_>, label: &str, text: &str) {
+    harness.get_by_label(label).click();
+    harness.run();
+    harness.get_by_label(label).type_text(text);
+    harness.run();
+}
+
+/// Abre o painel e pede 2 modos consistentes com 16 subelementos e critério
+/// de participação em Y; sem origem do critério o pedido fica bloqueado.
+fn modal_panel(desktop: &mut Desktop, with_origin: bool, expected: &str) -> bool {
+    let mut harness = Harness::builder()
+        .with_size(eframe::egui::vec2(1400.0, 5000.0))
+        .build_ui(|ui| desktop.render(ui));
+    harness.get_by_label("Análise linear").click();
+    harness.run();
+    harness.get_by_label("Calcular modos próprios").click();
+    harness.run();
+    type_into(&mut harness, "Modos (vazio = 6)", "2");
+    type_into(&mut harness, "Subelementos por barra (vazio = 4)", "16");
+    harness.get_by_label("Direção Y").click();
+    harness.run();
+    type_into(&mut harness, "Razão mínima de massa efetiva (0 a 1)", "0,6");
+    if !with_origin {
+        return harness.query_by_label(MODAL_BUTTON).is_none()
+            && harness.query_by_label(MODAL_ERROR).is_some();
+    }
+    type_into(&mut harness, "Origem do critério", "Critério do ensaio");
+    type_into(
+        &mut harness,
+        "Justificativa do critério",
+        "Valor declarado, não normativo.",
+    );
+    harness.get_by_label(MODAL_BUTTON).click();
+    harness.step();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while harness.query_by_label(expected).is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        harness.step();
+    }
+    harness.query_by_label(expected).is_some() && harness.query_by_label("Análise modal").is_some()
+}
+
+/// PRU-028: modos do balanço pelo painel, com os mesmos números do serviço,
+/// e nenhum valor mostrado quando o relatório modal está bloqueado.
+#[test]
+fn modal_panel_shows_modes_and_blocked_reports_show_no_values() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("modal.prumo");
+    let (host, _, _) = cantilever(&path);
+    drop(host);
+    let mut desktop = Desktop::new(path.clone());
+    assert!(modal_panel(&mut desktop, false, ""));
+    assert!(desktop.view.analysis.report.is_none(), "nada foi executado");
+
+    let mut desktop = Desktop::new(path.clone());
+    assert!(
+        modal_panel(
+            &mut desktop,
+            true,
+            "Resolvido. Confira equilíbrio, condicionamento e diagnósticos."
+        ),
+        "{}",
+        desktop.view.notice
+    );
+    let report = desktop.view.analysis.report.clone().unwrap();
+    let modal = &report["result"]["modal"];
+    assert_eq!(modal["state"], "converged", "{modal}");
+    assert_eq!(report["options"]["modal"]["mass_matrix"], "consistent");
+    // Euler-Bernoulli, eixo fraco: ω₁ = β₁² √(EI/(ρA)) / L².
+    let (e, l, rho, area) = (200.0e9, 4.0, 7850.0, 0.08);
+    let weak = 0.4 * 0.2_f64.powi(3) / 12.0;
+    let beta: f64 = 1.875_104_068_711_961;
+    let exact = beta * beta / (l * l) * (e * weak / (rho * area)).sqrt();
+    let mode = &modal["modes"][0];
+    let w = mode["angular_frequency_rad_per_s"].as_f64().unwrap();
+    assert!((w - exact).abs() <= 1.0e-5 * exact, "{w} {exact}");
+    let line = format!(
+        "Modo 1: f = {:.4} Hz, T = {:.4} s, ω = {:.4} rad/s (multiplicidade 1) | participação acumulada X {:.1}%, Y {:.1}%, Z {:.1}%",
+        mode["frequency_hz"].as_f64().unwrap(),
+        mode["period_s"].as_f64().unwrap(),
+        w,
+        100.0 * mode["cumulative_ratio"][0].as_f64().unwrap(),
+        100.0 * mode["cumulative_ratio"][1].as_f64().unwrap(),
+        100.0 * mode["cumulative_ratio"][2].as_f64().unwrap(),
+    );
+    let visible = |desktop: &mut Desktop, label: &str| {
+        let mut harness = Harness::builder()
+            .with_size(eframe::egui::vec2(1400.0, 5000.0))
+            .build_ui(|ui| desktop.render(ui));
+        harness.get_by_label("Análise linear").click();
+        harness.run();
+        harness.query_by_label(label).is_some()
+    };
+    assert!(visible(&mut desktop, &line), "{line}");
+    // O mesmo relatório com o estado modal bloqueado: nenhum valor.
+    let mut forged = report.clone();
+    forged["result"]["modal"]["state"] = json!("not_converged");
+    desktop.view.analysis.report = Some(forged);
+    assert!(!visible(&mut desktop, &line));
+    assert!(visible(
+        &mut desktop,
+        "Análise modal bloqueada (não convergiu): nenhuma frequência, modo ou participação é resultado; veja os diagnósticos."
+    ));
+    // E com a análise inteira bloqueada, também nenhum valor.
+    let mut forged = report.clone();
+    forged["status"] = json!("refused");
+    forged["result"]["status"] = json!("refused");
+    desktop.view.analysis.report = Some(forged);
+    assert!(!visible(&mut desktop, &line));
+}

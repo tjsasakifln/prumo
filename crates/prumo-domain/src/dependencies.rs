@@ -131,6 +131,9 @@ pub enum InspectionPayload {
         /// Second-order option of the run (PRU-026); absent for a linear run.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         second_order: Option<Box<SecondOrderSummary>>,
+        /// Modal option of the run (PRU-028); absent without modal analysis.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        modal: Option<Box<ModalSummary>>,
     },
     /// Metadata for future producers; no public command accepts or approves this evidence.
     ExternalEvidence {
@@ -157,6 +160,72 @@ pub struct SecondOrderSummary {
     /// First critical factor of each case, when a buckling analysis was
     /// requested and gave one; never a resistance check.
     pub first_critical_factors: Vec<Option<f64>>,
+}
+
+/// What a modal run assumed and gave (PRU-028). Frequencies are recorded only
+/// for a converged report; a blocked state records none.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModalSummary {
+    /// `converged`, `not_converged`, `no_mass`, `mechanism`, `limit_exceeded`,
+    /// `cancelled` or `refused`.
+    pub state: String,
+    /// `consistent` or `lumped`.
+    pub mass_matrix: String,
+    /// SHA-256 of the canonical JSON of the modal settings, mass sources with
+    /// their origin and participation criterion included.
+    pub settings_sha256: String,
+    pub requested_modes: u32,
+    pub modes: usize,
+    /// Mass sources declared (density, nodal, load case).
+    pub mass_sources: usize,
+    /// Total declared mass in X, Y and Z (kg), when converged.
+    pub total_mass_kg: Option<[f64; 3]>,
+    /// Lowest frequency (Hz), when converged.
+    pub first_frequency_hz: Option<f64>,
+    /// Registered participation criterion met, when converged.
+    pub participation_criterion_met: Option<bool>,
+}
+
+impl ModalSummary {
+    fn validate(&self) -> Result<(), DomainError> {
+        validate_hash(&self.settings_sha256)?;
+        let converged = self.state == "converged";
+        let positive = |v: Option<f64>| v.is_none_or(|v| v.is_finite() && v > 0.0);
+        if ![
+            "converged",
+            "not_converged",
+            "no_mass",
+            "mechanism",
+            "limit_exceeded",
+            "cancelled",
+            "refused",
+        ]
+        .contains(&self.state.as_str())
+            || !["consistent", "lumped"].contains(&self.mass_matrix.as_str())
+            || self.requested_modes == 0
+            || self.requested_modes > 10_000
+            || self.modes > 10_000_000
+            || self.mass_sources > 10_000_000
+            || self.total_mass_kg.is_some_and(|m| {
+                m.iter().any(|v| !v.is_finite() || *v < 0.0) || m.iter().all(|v| *v == 0.0)
+            })
+            || !positive(self.first_frequency_hz)
+            || (!converged
+                && (self.modes != 0
+                    || self.total_mass_kg.is_some()
+                    || self.first_frequency_hz.is_some()
+                    || self.participation_criterion_met.is_some()))
+            || (converged
+                && (self.modes == 0
+                    || self.total_mass_kg.is_none()
+                    || self.first_frequency_hz.is_none()
+                    || self.participation_criterion_met.is_none()))
+        {
+            return Err(invalid("Resumo modal inválido."));
+        }
+        Ok(())
+    }
 }
 
 impl SecondOrderSummary {
@@ -235,10 +304,14 @@ impl InspectionPayload {
                 condition_estimate,
                 shell_elements,
                 second_order,
+                modal,
             } => {
                 validate_hash(result_sha256)?;
                 if let Some(second_order) = second_order {
                     second_order.validate()?;
+                }
+                if let Some(modal) = modal {
+                    modal.validate()?;
                 }
                 validate_hash(input_sha256)?;
                 validate_name(engine)?;
@@ -845,4 +918,48 @@ pub fn record_linear_analysis(
     graph.validate(created_revision, &index)?;
     project.dependencies = graph;
     Ok(id)
+}
+
+#[cfg(test)]
+mod modal_summary_tests {
+    use super::ModalSummary;
+
+    fn converged() -> ModalSummary {
+        ModalSummary {
+            state: "converged".into(),
+            mass_matrix: "consistent".into(),
+            settings_sha256: "0".repeat(64),
+            requested_modes: 2,
+            modes: 2,
+            mass_sources: 1,
+            total_mass_kg: Some([628.0, 628.0, 628.0]),
+            first_frequency_hz: Some(10.2),
+            participation_criterion_met: Some(true),
+        }
+    }
+
+    /// PRU-028: um resumo bloqueado nunca guarda frequência, massa ou
+    /// participação; um convergido sempre guarda.
+    #[test]
+    fn blocked_modal_summary_never_records_values() {
+        assert!(converged().validate().is_ok());
+        let mut blocked = converged();
+        blocked.state = "not_converged".into();
+        assert!(blocked.validate().is_err());
+        blocked.modes = 0;
+        blocked.total_mass_kg = None;
+        blocked.first_frequency_hz = None;
+        assert!(blocked.validate().is_err(), "participação ainda presente");
+        blocked.participation_criterion_met = None;
+        assert!(blocked.validate().is_ok());
+        let mut missing = converged();
+        missing.first_frequency_hz = None;
+        assert!(missing.validate().is_err());
+        let mut negative = converged();
+        negative.total_mass_kg = Some([-1.0, 628.0, 628.0]);
+        assert!(negative.validate().is_err());
+        let mut zero = converged();
+        zero.first_frequency_hz = Some(0.0);
+        assert!(zero.validate().is_err());
+    }
 }

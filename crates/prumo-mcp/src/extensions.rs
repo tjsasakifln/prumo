@@ -166,6 +166,49 @@ fn second_order_schema() -> serde_json::Value {
     }}]})
 }
 
+/// Esquema da opção modal (PRU-028): número de modos, matriz de massa,
+/// origens de massa com fonte e justificativa obrigatórias e critério de
+/// participação declarado. Limites do motor e do serviço publicados aqui e
+/// conferidos de novo no serviço e no motor.
+fn modal_schema() -> serde_json::Value {
+    use prumo_solver::{
+        MAX_JUSTIFICATION_CHARACTERS, MAX_MODAL_ITERATIONS, MAX_MODAL_MODES, MAX_MODAL_SEGMENTS,
+        MAX_NODAL_MASS,
+    };
+    let origin = json!({"type":"object","additionalProperties":false,"required":["source","justification"],"properties":{
+        "source":{"type":"string","minLength":1,"maxLength":MAX_JUSTIFICATION_CHARACTERS},
+        "justification":{"type":"string","minLength":1,"maxLength":MAX_JUSTIFICATION_CHARACTERS}}});
+    let triple = json!({"type":"array","items":{"type":"number","minimum":0,"maximum":MAX_NODAL_MASS},"minItems":3,"maxItems":3});
+    json!({"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,
+        "required":["modes","mass_matrix","participation"],
+        "properties":{
+        "modes":{"type":"integer","minimum":1,"maximum":MAX_MODAL_MODES,
+            "description":"Modos mais baixos pedidos; um autovalor múltiplo nunca é dividido (podem voltar mais modos)."},
+        "mass_matrix":{"type":"string","enum":["consistent","lumped"]},
+        "segments_per_member":{"type":"integer","minimum":1,"maximum":MAX_MODAL_SEGMENTS},
+        "max_iterations":{"type":"integer","minimum":1,"maximum":MAX_MODAL_ITERATIONS},
+        "material_density":{"type":"boolean",
+            "description":"Massa própria de barras e superfícies pela densidade do material do projeto (padrão true)."},
+        "nodal_masses":{"type":"array","maxItems":prumo_app::analysis::MAX_MODAL_NODAL_MASSES,"items":{"type":"object","additionalProperties":false,
+            "required":["node_id","translational_kg","origin"],"properties":{
+            "node_id":{"type":"string","format":"uuid"},
+            "translational_kg":triple.clone(),
+            "rotational_kg_m2":triple,
+            "origin":origin.clone()}}},
+        "actions_as_mass":{"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,
+            "required":["nature","factor","origin"],"properties":{
+            "nature":{"type":"string","enum":["self_weight","permanent","variable"]},
+            "factor":{"type":"number","exclusiveMinimum":0,"maximum":1,
+                "description":"1 para peso próprio e permanente; para variável, fator declarado pelo usuário com fonte (o Prumo não fornece valor normativo)."},
+            "origin":origin.clone()}}],
+            "description":"Ações nodais do modelo (caso 'acoes', só forças verticais para baixo) convertidas em massa m = fator·W/g, g = 9,80665 m/s²."},
+        "participation":{"type":"object","additionalProperties":false,"required":["directions","minimum_ratio","origin"],"properties":{
+            "directions":{"type":"array","minItems":1,"maxItems":3,"uniqueItems":true,"items":{"type":"string","enum":["x","y","z"]}},
+            "minimum_ratio":{"type":"number","exclusiveMinimum":0,"maximum":1},
+            "origin":origin}}
+    }}]})
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AnalysisArgs {
@@ -191,6 +234,9 @@ struct AnalysisArgs {
     /// Tirantes, escoras e cabos protendidos como hipótese desta análise.
     #[serde(default)]
     member_states: Vec<prumo_app::MemberStateHypothesis>,
+    /// Modos próprios, massas e participação modal (PRU-028).
+    #[serde(default)]
+    modal: Option<prumo_app::ModalOptions>,
 }
 
 impl AnalysisArgs {
@@ -214,6 +260,7 @@ impl AnalysisArgs {
                 surfaces: self.surfaces.unwrap_or(defaults.surfaces),
                 second_order: self.second_order,
                 member_states: self.member_states,
+                modal: self.modal,
             },
         )
     }
@@ -641,6 +688,7 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
                 "required":["name","node_ids"]},
                 "description":"Subsistemas condensados na solução (superelementos); os nós internos são recuperados após a solução do contorno."},
             "second_order": second_order_schema(),
+            "modal": modal_schema(),
             "member_states":{"type":"array","maxItems":prumo_app::MAX_MEMBER_STATES,"items":{"type":"object","additionalProperties":false,
                 "required":["member_id","behavior","justification"],
                 "properties":{

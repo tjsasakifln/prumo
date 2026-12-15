@@ -845,6 +845,7 @@ impl Desktop {
                 ..Default::default()
             },
             second_order: request.second_order.as_ref().map(second_order_settings),
+            modal: request.modal.as_ref().map(modal_options),
             ..Default::default()
         };
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1031,6 +1032,51 @@ pub fn read_ifc_file(path: &std::path::Path) -> Result<(String, String), String>
 }
 
 /// Converte as escolhas do painel no contrato de segunda ordem do motor.
+/// Escolhas modais do painel no mesmo pedido do serviço usado pelo MCP.
+fn modal_options(request: &prumo_ui::analysis::ModalRequest) -> prumo_app::ModalOptions {
+    let origin = |source: &str, justification: &str| prumo_solver::ValueOrigin {
+        source: source.to_owned(),
+        justification: justification.to_owned(),
+    };
+    prumo_app::ModalOptions {
+        modes: request.modes,
+        mass_matrix: if request.lumped {
+            prumo_solver::MassMatrixKind::Lumped
+        } else {
+            prumo_solver::MassMatrixKind::Consistent
+        },
+        segments_per_member: request.segments_per_member,
+        max_iterations: prumo_app::analysis::DEFAULT_MODAL_ITERATIONS,
+        material_density: request.material_density,
+        nodal_masses: Vec::new(),
+        actions_as_mass: request
+            .actions
+            .as_ref()
+            .map(|actions| prumo_app::ActionsAsMass {
+                nature: if actions.nature == "variable" {
+                    prumo_solver::LoadMassNature::Variable
+                } else {
+                    prumo_solver::LoadMassNature::Permanent
+                },
+                factor: actions.factor,
+                origin: origin(&actions.source, &actions.justification),
+            }),
+        participation: prumo_solver::ParticipationCriterion {
+            directions: [
+                prumo_solver::Direction::X,
+                prumo_solver::Direction::Y,
+                prumo_solver::Direction::Z,
+            ]
+            .into_iter()
+            .zip(request.directions)
+            .filter_map(|(d, on)| on.then_some(d))
+            .collect(),
+            minimum_ratio: request.minimum_ratio,
+            origin: origin(&request.source, &request.justification),
+        },
+    }
+}
+
 fn second_order_settings(
     request: &prumo_ui::analysis::SecondOrderRequest,
 ) -> prumo_solver::NonlinearSettings {

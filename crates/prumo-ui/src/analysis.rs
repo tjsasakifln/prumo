@@ -26,7 +26,42 @@ pub struct AnalysisRequest {
     pub section_connection: bool,
     /// Segunda ordem (PRU-026); `None` = análise linear.
     pub second_order: Option<SecondOrderRequest>,
+    /// Análise modal (PRU-028); `None` = sem modos.
+    pub modal: Option<ModalRequest>,
 }
+
+/// Escolhas modais do painel, convertidas pelo hospedeiro no mesmo pedido
+/// do serviço usado pelo MCP.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModalRequest {
+    pub modes: u32,
+    pub lumped: bool,
+    pub segments_per_member: u32,
+    /// Massa própria pela densidade do material.
+    pub material_density: bool,
+    /// Direções do critério de participação (X, Y, Z).
+    pub directions: [bool; 3],
+    pub minimum_ratio: f64,
+    pub source: String,
+    pub justification: String,
+    /// Ações nodais como massa: natureza (`permanent` ou `variable`) e fator.
+    pub actions: Option<ActionsMassRequest>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActionsMassRequest {
+    pub nature: &'static str,
+    pub factor: f64,
+    pub source: String,
+    pub justification: String,
+}
+
+/// Ações como massa oferecidas no painel: (valor do contrato, rótulo).
+pub const ACTIONS_MASS_CHOICES: [(&str, &str); 3] = [
+    ("", "Não"),
+    ("permanent", "Permanentes (fator 1)"),
+    ("variable", "Variáveis (fator declarado)"),
+];
 
 /// Escolhas de segunda ordem do painel, convertidas pelo hospedeiro.
 #[derive(Clone, Debug, PartialEq)]
@@ -87,6 +122,21 @@ pub struct AnalysisPanel {
     pub sway_along_y: bool,
     pub sway_source: String,
     pub sway_justification: String,
+    /// Análise modal ligada.
+    pub modal: bool,
+    pub modal_modes: String,
+    pub modal_lumped: bool,
+    pub modal_segments: String,
+    /// Verdadeiro: sem massa própria pela densidade do material.
+    pub modal_without_density: bool,
+    pub modal_directions: [bool; 3],
+    pub modal_ratio: String,
+    pub modal_source: String,
+    pub modal_justification: String,
+    pub modal_actions: &'static str,
+    pub modal_factor: String,
+    pub modal_actions_source: String,
+    pub modal_actions_justification: String,
 }
 
 fn parse_count(text: &str, default: u32, max: u32) -> Result<u32, ()> {
@@ -154,6 +204,7 @@ impl AnalysisPanel {
                 );
             }
             let second_order = self.second_order_controls(ui);
+            let modal = self.modal_controls(ui);
             if !self.message.is_empty() {
                 ui.colored_label(Color32::LIGHT_RED, &self.message);
             }
@@ -165,7 +216,9 @@ impl AnalysisPanel {
                         actions.push(UiAction::CancelAnalysis);
                     }
                 });
-            } else if let (Ok(mesh_size_m), Ok(second_order)) = (mesh_size_m, second_order) {
+            } else if let (Ok(mesh_size_m), Ok(second_order), Ok(modal)) =
+                (mesh_size_m, second_order, modal)
+            {
                 let justification = self.justification.trim();
                 let request = |mesh_study, condensed_nodes: Vec<uuid::Uuid>| AnalysisRequest {
                     expected_revision: project.revision,
@@ -175,13 +228,16 @@ impl AnalysisPanel {
                     refinement_level: self.refinement_level,
                     mesh_study,
                     second_order: second_order.clone(),
+                    modal: modal.clone(),
                     condensed_nodes,
                     section_connection: self.section_connection,
                 };
                 let condensed = condensed_nodes(project, &self.condensed);
                 let mut clicked = None;
                 ui.horizontal(|ui| {
-                    let label = if second_order.is_some() {
+                    let label = if modal.is_some() {
+                        "Executar análise modal"
+                    } else if second_order.is_some() {
                         "Executar análise de segunda ordem"
                     } else {
                         "Executar análise linear"
@@ -359,6 +415,7 @@ impl AnalysisPanel {
             }
             show_shells(ui, report, result);
             show_second_order(ui, project, result);
+            show_modal(ui, project, result);
             ui.collapsing("Diagnósticos do motor", |ui| {
                 for diagnostic in result["diagnostics"].as_array().into_iter().flatten() {
                     ui.label(format!(
@@ -462,6 +519,274 @@ impl AnalysisPanel {
                 Err(())
             }
         }
+    }
+}
+
+impl AnalysisPanel {
+    /// Controles da análise modal; `Err` quando um texto é inválido.
+    fn modal_controls(&mut self, ui: &mut egui::Ui) -> Result<Option<ModalRequest>, ()> {
+        ui.label(RichText::new("Modos próprios e participação modal").strong());
+        ui.checkbox(&mut self.modal, "Calcular modos próprios");
+        if !self.modal {
+            return Ok(None);
+        }
+        ui.horizontal(|ui| {
+            let label = ui.label("Modos (vazio = 6)");
+            ui.text_edit_singleline(&mut self.modal_modes)
+                .labelled_by(label.id);
+        });
+        ui.horizontal(|ui| {
+            ui.label("Matriz de massa");
+            ui.radio_value(&mut self.modal_lumped, false, "Consistente");
+            ui.radio_value(&mut self.modal_lumped, true, "Concentrada");
+        });
+        ui.horizontal(|ui| {
+            let label = ui.label("Subelementos por barra (vazio = 4)");
+            ui.text_edit_singleline(&mut self.modal_segments)
+                .labelled_by(label.id);
+        });
+        ui.checkbox(
+            &mut self.modal_without_density,
+            "Sem massa própria pela densidade do material",
+        );
+        ui.horizontal(|ui| {
+            ui.label("Ações nodais como massa");
+            for (value, label) in ACTIONS_MASS_CHOICES {
+                ui.radio_value(&mut self.modal_actions, value, label);
+            }
+        });
+        if !self.modal_actions.is_empty() {
+            ui.horizontal(|ui| {
+                let label = ui.label("Fator das ações (0 a 1)");
+                ui.text_edit_singleline(&mut self.modal_factor)
+                    .labelled_by(label.id);
+            });
+            ui.horizontal(|ui| {
+                let label = ui.label("Origem do fator");
+                ui.text_edit_singleline(&mut self.modal_actions_source)
+                    .labelled_by(label.id);
+            });
+            ui.horizontal(|ui| {
+                let label = ui.label("Justificativa do fator");
+                ui.text_edit_singleline(&mut self.modal_actions_justification)
+                    .labelled_by(label.id);
+            });
+        }
+        ui.horizontal(|ui| {
+            ui.label("Critério de participação nas direções");
+            for (k, axis) in ["X", "Y", "Z"].iter().enumerate() {
+                ui.checkbox(&mut self.modal_directions[k], format!("Direção {axis}"));
+            }
+        });
+        ui.horizontal(|ui| {
+            let label = ui.label("Razão mínima de massa efetiva (0 a 1)");
+            ui.text_edit_singleline(&mut self.modal_ratio)
+                .labelled_by(label.id);
+        });
+        ui.horizontal(|ui| {
+            let label = ui.label("Origem do critério");
+            ui.text_edit_singleline(&mut self.modal_source)
+                .labelled_by(label.id);
+        });
+        ui.horizontal(|ui| {
+            let label = ui.label("Justificativa do critério");
+            ui.text_edit_singleline(&mut self.modal_justification)
+                .labelled_by(label.id);
+        });
+        let ratio = |text: &str| {
+            text.trim()
+                .replace(',', ".")
+                .parse::<f64>()
+                .ok()
+                .filter(|r| r.is_finite() && *r > 0.0 && *r <= 1.0)
+        };
+        let modes = parse_count(&self.modal_modes, 6, 100);
+        let segments = parse_count(&self.modal_segments, 4, 200);
+        let minimum_ratio = ratio(&self.modal_ratio);
+        let actions = match self.modal_actions {
+            "" => Ok(None),
+            nature => {
+                let factor = if nature == "permanent" && self.modal_factor.trim().is_empty() {
+                    Some(1.0)
+                } else {
+                    ratio(&self.modal_factor)
+                };
+                match factor {
+                    Some(factor)
+                        if !self.modal_actions_source.trim().is_empty()
+                            && !self.modal_actions_justification.trim().is_empty() =>
+                    {
+                        Ok(Some(ActionsMassRequest {
+                            nature,
+                            factor,
+                            source: self.modal_actions_source.trim().to_owned(),
+                            justification: self.modal_actions_justification.trim().to_owned(),
+                        }))
+                    }
+                    _ => Err(()),
+                }
+            }
+        };
+        match (modes, segments, minimum_ratio, actions) {
+            (Ok(modes), Ok(segments_per_member), Some(minimum_ratio), Ok(actions))
+                if self.modal_directions.iter().any(|d| *d)
+                    && !self.modal_source.trim().is_empty()
+                    && !self.modal_justification.trim().is_empty() =>
+            {
+                Ok(Some(ModalRequest {
+                    modes,
+                    lumped: self.modal_lumped,
+                    segments_per_member,
+                    material_density: !self.modal_without_density,
+                    directions: self.modal_directions,
+                    minimum_ratio,
+                    source: self.modal_source.trim().to_owned(),
+                    justification: self.modal_justification.trim().to_owned(),
+                    actions,
+                }))
+            }
+            _ => {
+                ui.colored_label(
+                    Color32::LIGHT_RED,
+                    "Análise modal: 1 a 100 modos, 1 a 200 subelementos, ao menos uma direção, razão mínima em (0, 1] com origem e justificativa, e fator das ações em (0, 1] com origem e justificativa. O Prumo não fornece critério nem fator normativo.",
+                );
+                Err(())
+            }
+        }
+    }
+}
+
+/// Texto do motor com notação que a fonte da interface não desenha
+/// (transposta, potência negativa, norma) escrito em caracteres simples.
+fn plain(text: &str) -> String {
+    text.replace('ᵀ', "^T")
+        .replace('⁻', "^-")
+        .replace('‖', "|")
+        .replace('\u{304}', "")
+}
+
+/// Relatório modal: massas declaradas por origem, frequências, períodos,
+/// multiplicidade, participação e conferências. Um estado bloqueado não
+/// mostra nenhum valor, só o diagnóstico.
+fn show_modal(ui: &mut egui::Ui, project: &Project, result: &Value) {
+    let report = &result["modal"];
+    if report.is_null() {
+        return;
+    }
+    ui.label(RichText::new("Análise modal").strong());
+    let state = report["state"].as_str().unwrap_or("");
+    let solved = result["status"] == "solved" && state == "converged";
+    ui.small(format!(
+        "Método: {} | matriz de massa {} | {} subelementos por barra",
+        plain(report["method"].as_str().unwrap_or("")),
+        report["mass_matrix"].as_str().unwrap_or(""),
+        report["segments_per_member"]
+    ));
+    ui.collapsing("Domínio e tolerâncias do motor", |ui| {
+        for line in report["domain"].as_array().into_iter().flatten() {
+            ui.small(plain(line.as_str().unwrap_or("")));
+        }
+        ui.small(report["tolerances"].to_string());
+    });
+    if !solved {
+        ui.colored_label(
+            Color32::LIGHT_RED,
+            format!(
+                "Análise modal bloqueada ({}): nenhuma frequência, modo ou participação é resultado; veja os diagnósticos.",
+                match state {
+                    "not_converged" => "não convergiu",
+                    "no_mass" => "sem massa",
+                    "mechanism" => "mecanismo",
+                    "limit_exceeded" => "limite excedido",
+                    "cancelled" => "cancelada",
+                    "refused" => "recusada",
+                    "converged" => "análise bloqueada por outro motivo",
+                    _ => "estado desconhecido",
+                }
+            ),
+        );
+        return;
+    }
+    ui.colored_label(
+        Color32::LIGHT_GREEN,
+        format!(
+            "{} modos convergidos ({} iterações; conferência de Sturm {}).",
+            report["modes"].as_array().map_or(0, Vec::len),
+            report["iterations"],
+            if report["sturm"]["passed"] == true {
+                "aprovada"
+            } else {
+                "não aprovada"
+            }
+        ),
+    );
+    let mass = &report["mass"];
+    let triple = |v: &Value| {
+        format!(
+            "X {:.4e}, Y {:.4e}, Z {:.4e}",
+            number(&v[0]).unwrap_or(f64::NAN),
+            number(&v[1]).unwrap_or(f64::NAN),
+            number(&v[2]).unwrap_or(f64::NAN)
+        )
+    };
+    ui.label(format!(
+        "Massa declarada (kg): {} | mobilizada nos graus livres: {}",
+        triple(&mass["total_kg"]),
+        triple(&mass["mobilized_kg"])
+    ));
+    ui.collapsing("Origens de massa", |ui| {
+        for source in mass["sources"].as_array().into_iter().flatten() {
+            ui.label(format!(
+                "{} ({}, {}): {} kg | fonte: {} | {}",
+                source["id"].as_str().unwrap_or(""),
+                source["kind"].as_str().unwrap_or(""),
+                source["target"].as_str().unwrap_or(""),
+                triple(&source["mass_kg"]),
+                source["source"].as_str().unwrap_or(""),
+                source["justification"].as_str().unwrap_or("")
+            ));
+        }
+    });
+    for mode in report["modes"].as_array().into_iter().flatten() {
+        let ratios = &mode["cumulative_ratio"];
+        let ratio = |k: usize| {
+            number(&ratios[k]).map_or_else(|| "sem massa".into(), |r| format!("{:.1}%", 100.0 * r))
+        };
+        ui.label(format!(
+            "Modo {}: f = {:.4} Hz, T = {:.4} s, ω = {:.4} rad/s (multiplicidade {}) | participação acumulada X {}, Y {}, Z {}",
+            mode["index"],
+            number(&mode["frequency_hz"]).unwrap_or(f64::NAN),
+            number(&mode["period_s"]).unwrap_or(f64::NAN),
+            number(&mode["angular_frequency_rad_per_s"]).unwrap_or(f64::NAN),
+            mode["multiplicity"],
+            ratio(0),
+            ratio(1),
+            ratio(2)
+        ));
+        if let Some(node) = mode["dominant_node"].as_str() {
+            ui.small(format!(
+                "  nó dominante {} ({:.0}% da energia cinética modal)",
+                node_name(project, node),
+                100.0 * number(&mode["dominant_share"]).unwrap_or(f64::NAN)
+            ));
+        }
+    }
+    if let Some(units) = report["modes"][0]["units"].as_str() {
+        ui.small(format!("Unidades e normalização: {}", plain(units)));
+    }
+    for direction in report["participation"].as_array().into_iter().flatten() {
+        ui.label(format!(
+            "Direção {}: razão de massa efetiva {} para o mínimo {} declarado: {}",
+            direction["direction"].as_str().unwrap_or(""),
+            number(&direction["ratio"])
+                .map_or_else(|| "sem massa".into(), |r| format!("{:.1}%", 100.0 * r)),
+            direction["minimum_ratio"],
+            if direction["met"] == true {
+                "atendido"
+            } else {
+                "não atendido (modos truncados)"
+            }
+        ));
     }
 }
 

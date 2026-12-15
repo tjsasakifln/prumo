@@ -158,6 +158,8 @@ pub(crate) struct SurfaceTranslation {
     pub summaries: Vec<SurfaceMeshSummary>,
     /// Raio fixo das regiões singulares, igual em todos os níveis de refinamento.
     pub singular_radius_m: Option<f64>,
+    /// Material de cada casca, na ordem de `shells` (massa própria, PRU-028).
+    pub shell_materials: Vec<Uuid>,
 }
 
 fn issue(code: &str, message: impl Into<String>, ids: &[Uuid]) -> TranslationIssue {
@@ -217,6 +219,7 @@ pub(crate) fn translate_surfaces(
         links: Vec::new(),
         summaries: Vec::new(),
         singular_radius_m: None,
+        shell_materials: Vec::new(),
     };
     // Opções recusadas: nenhuma malha é gerada.
     if !validate_options(mesh_options, &mut Vec::new()) {
@@ -532,6 +535,7 @@ pub(crate) fn translate_surfaces(
         }
         let normal = spec.frame.normal();
         for (k, quad) in m.quads.iter().enumerate() {
+            out.shell_materials.push(material.id);
             out.shells.push(solver::Shell {
                 id: format!("{}:e{k}", region.id),
                 region: region.id.to_string(),
@@ -1132,6 +1136,10 @@ impl ProjectService {
         };
         if base + 2 > MAX_REFINEMENT_LEVEL {
             report.translation_issues.push(issue("invalid_mesh_options", format!("O estudo usa os níveis n, n+1 e n+2; o nível de partida deve ser no máximo {}.", MAX_REFINEMENT_LEVEL - 2), &[]));
+            return Ok(report);
+        }
+        if options.modal.is_some() {
+            report.translation_issues.push(issue("modal_mesh_study_not_supported", "O estudo de malha compara grandezas estáticas; a convergência dos modos é estudada pela opção modal com subelementos por barra e níveis de refinamento em análises separadas.", &[]));
             return Ok(report);
         }
         let worker = match &self.solver_worker {

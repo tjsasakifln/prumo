@@ -85,6 +85,79 @@ pub struct LinearAnalysisOptions {
     /// (hipótese de cálculo com justificativa; o modelo não é alterado).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub member_states: Vec<MemberStateHypothesis>,
+    /// Modos próprios, massas e participação modal (PRU-028). Ausente: sem
+    /// análise modal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modal: Option<ModalOptions>,
+}
+
+/// Limite de massas nodais adicionais por análise (o mesmo do esquema MCP).
+pub const MAX_MODAL_NODAL_MASSES: usize = 10_000;
+pub const DEFAULT_MODAL_SEGMENTS: u32 = 4;
+pub const DEFAULT_MODAL_ITERATIONS: u32 = 300;
+
+/// Pedido de análise modal no serviço comum (interface, CLI e MCP).
+///
+/// Origens de massa, todas declaradas e somadas uma única vez:
+/// - `material_density`: massa própria de barras e superfícies pela
+///   densidade do material do projeto (origem: o próprio material);
+/// - `nodal_masses`: massas concentradas com fonte e justificativa;
+/// - `actions_as_mass`: as ações nodais do modelo (caso `acoes`) convertidas
+///   em massa m = fator · W / g, com natureza e fator declarados.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModalOptions {
+    pub modes: u32,
+    pub mass_matrix: solver::MassMatrixKind,
+    #[serde(default = "default_modal_segments")]
+    pub segments_per_member: u32,
+    #[serde(default = "default_modal_iterations")]
+    pub max_iterations: u32,
+    #[serde(default = "default_true")]
+    pub material_density: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodal_masses: Vec<ModalNodalMass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actions_as_mass: Option<ActionsAsMass>,
+    /// Critério de participação registrado pelo usuário (o Prumo não fornece
+    /// valor normativo).
+    pub participation: solver::ParticipationCriterion,
+}
+
+/// Massa concentrada num nó analítico, nos eixos de engenharia.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModalNodalMass {
+    pub node_id: Uuid,
+    /// kg em X, Y e Z.
+    pub translational_kg: [f64; 3],
+    /// kg·m² em torno de X, Y e Z.
+    #[serde(default)]
+    pub rotational_kg_m2: [f64; 3],
+    pub origin: solver::ValueOrigin,
+}
+
+/// Ações nodais do modelo convertidas em massa.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionsAsMass {
+    pub nature: solver::LoadMassNature,
+    /// 1 para peso próprio e permanente; em (0, 1] para variável, declarado
+    /// pelo usuário com a fonte (pendência normativa registrada).
+    pub factor: f64,
+    pub origin: solver::ValueOrigin,
+}
+
+const fn default_modal_segments() -> u32 {
+    DEFAULT_MODAL_SEGMENTS
+}
+
+const fn default_modal_iterations() -> u32 {
+    DEFAULT_MODAL_ITERATIONS
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 const fn default_deformation_ratio() -> f64 {
@@ -137,6 +210,7 @@ impl Default for LinearAnalysisOptions {
             surfaces: crate::shells::SurfaceMeshOptions::default(),
             second_order: None,
             member_states: Vec::new(),
+            modal: None,
         }
     }
 }
@@ -371,6 +445,7 @@ pub fn translate_with_cancel(
     }
     let catalogue = project_catalogue(project).map_err(invalid_input)?;
     let mut members = Vec::new();
+    let mut member_materials = Vec::new();
     for member in &project.model.analytical_members {
         sources.insert(key(SourceKind::AnalyticalMember, member.id));
         let Some(owner) = owners.get(&member.id) else {
@@ -528,6 +603,7 @@ pub fn translate_with_cancel(
             continue;
         };
         let elastic = material.elastic_modulus.si();
+        member_materials.push(material.id);
         members.push(solver::Member {
             id: member.id.to_string(),
             start_node: member.start_node_id.to_string(),
@@ -611,10 +687,22 @@ pub fn translate_with_cancel(
     }
     nodes.extend(surface_translation.nodes);
     coupling.rigid_links.extend(surface_translation.links);
+    let modal = options.modal.as_ref().map(|modal| {
+        modal_settings(
+            project,
+            modal,
+            &members,
+            &member_materials,
+            &surface_translation.shells,
+            &surface_translation.shell_materials,
+            &mut issues,
+        )
+    });
     let settings = solver::SolverSettings {
         shell_drilling_factor: options.surfaces.drilling_factor,
         shell_singular_radius_m: surface_translation.singular_radius_m,
         nonlinear: options.second_order.clone(),
+        modal,
         ..Default::default()
     };
     let input = solver::AnalysisInput {
@@ -638,6 +726,97 @@ pub fn translate_with_cancel(
         issues,
         surfaces: surface_translation.summaries,
     })
+}
+
+/// Origens de massa do pedido modal no contrato do motor. A conferência
+/// completa (origem, sinal, duplicidade, limites) é a do motor; aqui só se
+/// recusa o que o motor não pode localizar (nó inexistente, limite de lista).
+fn modal_settings(
+    project: &Project,
+    modal: &ModalOptions,
+    members: &[solver::Member],
+    member_materials: &[Uuid],
+    shells: &[solver::Shell],
+    shell_materials: &[Uuid],
+    issues: &mut Vec<TranslationIssue>,
+) -> solver::ModalSettings {
+    let mut mass = solver::MassModel::default();
+    let material = |id: Uuid| project.model.materials.iter().find(|m| m.id == id);
+    let origin = |m: &prumo_domain::model::Material| solver::ValueOrigin {
+        source: format!("Material do projeto '{}' ({})", m.name, m.id),
+        justification:
+            "Massa própria pela densidade do material (kg/m³) e pela geometria analítica.".into(),
+    };
+    if modal.material_density {
+        for (member, id) in members.iter().zip(member_materials) {
+            let Some(m) = material(*id) else {
+                continue;
+            };
+            mass.density.push(solver::DensityMass {
+                id: format!("densidade:{}", member.id),
+                target: solver::MassTarget::Member(member.id.clone()),
+                density_kg_per_m3: m.density.si(),
+                origin: origin(m),
+            });
+        }
+        for (shell, id) in shells.iter().zip(shell_materials) {
+            if let Some(m) = material(*id) {
+                mass.density.push(solver::DensityMass {
+                    id: format!("densidade:{}", shell.id),
+                    target: solver::MassTarget::Shell(shell.id.clone()),
+                    density_kg_per_m3: m.density.si(),
+                    origin: origin(m),
+                });
+            }
+        }
+    }
+    if modal.nodal_masses.len() > MAX_MODAL_NODAL_MASSES {
+        issues.push(issue(
+            "too_many_nodal_masses",
+            format!("Informe no máximo {MAX_MODAL_NODAL_MASSES} massas nodais por análise."),
+            &[],
+        ));
+    } else {
+        for (k, nodal) in modal.nodal_masses.iter().enumerate() {
+            if !project
+                .model
+                .analytical_nodes
+                .iter()
+                .any(|n| n.id == nodal.node_id)
+            {
+                issues.push(issue(
+                    "unknown_mass_node",
+                    "A massa nodal cita um nó analítico que não existe no projeto.",
+                    &[nodal.node_id],
+                ));
+                continue;
+            }
+            mass.nodal.push(solver::NodalMass {
+                id: format!("massa:{}", k + 1),
+                node: nodal.node_id.to_string(),
+                translational_kg: nodal.translational_kg,
+                rotational_kg_m2: nodal.rotational_kg_m2,
+                origin: nodal.origin.clone(),
+            });
+        }
+    }
+    if let Some(actions) = &modal.actions_as_mass {
+        mass.load_cases.push(solver::LoadCaseMass {
+            id: format!("acoes:{ACTIONS_CASE_ID}"),
+            case: ACTIONS_CASE_ID.into(),
+            nature: actions.nature,
+            factor: actions.factor,
+            origin: actions.origin.clone(),
+        });
+    }
+    solver::ModalSettings {
+        modes: modal.modes,
+        mass_matrix: modal.mass_matrix,
+        segments_per_member: modal.segments_per_member,
+        max_iterations: modal.max_iterations,
+        participation: modal.participation.clone(),
+        mass,
+    }
 }
 
 /// Hipóteses de comportamento por barra, conferidas antes do cálculo.
@@ -946,7 +1125,43 @@ pub(crate) fn summary(
         condition_estimate: result.condition_estimate,
         shell_elements: input.shells.len(),
         second_order: second_order_summary(result, input).map(Box::new),
+        modal: modal_summary(result, input).map(Box::new),
     }
+}
+
+/// Origens de massa (pelo hash), modos e participação de uma análise modal.
+/// Valores só quando o relatório convergiu e foi conferido pelo cliente.
+fn modal_summary(
+    result: &solver::AnalysisResult,
+    input: &solver::AnalysisInput,
+) -> Option<prumo_domain::dependencies::ModalSummary> {
+    let settings = input.settings.modal.as_ref()?;
+    let canonical = serde_json::to_vec(settings).ok()?;
+    let report = result.modal.as_ref();
+    let converged = report.filter(|r| r.state == solver::ModalState::Converged);
+    Some(prumo_domain::dependencies::ModalSummary {
+        state: report
+            .map(|r| enum_name(&r.state))
+            .unwrap_or_else(|| "refused".into()),
+        mass_matrix: enum_name(&settings.mass_matrix),
+        settings_sha256: hash_bytes(&canonical),
+        requested_modes: settings.modes,
+        modes: converged.map_or(0, |r| r.modes.len()),
+        mass_sources: settings.mass.sources(),
+        total_mass_kg: converged.and_then(|r| r.mass.as_ref()).map(|m| m.total_kg),
+        first_frequency_hz: converged
+            .and_then(|r| r.modes.first())
+            .map(|m| m.frequency_hz),
+        participation_criterion_met: converged.map(|r| r.participation_criterion_met),
+    })
+}
+
+/// Nome serializado (snake_case) de um enum do contrato do motor.
+fn enum_name<T: Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".into())
 }
 
 /// Formulação, imperfeições com origem (pelo hash), hipóteses de barra e
@@ -1096,6 +1311,13 @@ impl ProjectService {
                         solver::GeometricFormulation::Corotational => "corrotacional",
                     },
                     report.status
+                ),
+                None if translation.input.settings.modal.is_some() => format!(
+                    "Análise modal {}",
+                    result
+                        .modal
+                        .as_ref()
+                        .map_or_else(|| "refused".into(), |r| enum_name(&r.state))
                 ),
                 None => format!("Análise linear {}", report.status),
             };
