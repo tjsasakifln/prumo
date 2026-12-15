@@ -113,10 +113,14 @@ pub struct SectionLinkSummary {
     pub support_object_id: Uuid,
     pub analytical_node_id: Uuid,
     pub section_id: Uuid,
-    /// `rectangle` ou `circle` (polígono de oito vértices na malha).
+    /// `rectangle` ou `circle` (polígono regular inscrito de
+    /// `CIRCLE_VERTICES` vértices, o mesmo na malha e na pertinência).
     pub shape: String,
     pub linked_nodes: usize,
     pub footprint_local_m: Vec<[f64; 2]>,
+    /// Avisos da ligação, por exemplo seção parcialmente fora da laje.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 /// Malha gerada para uma superfície, com a qualidade medida.
@@ -345,7 +349,9 @@ pub(crate) fn translate_surfaces(
                 refine: true,
             });
             if let (Some(catalogue), Some(framing)) = (&catalogue, &framing) {
-                match footprint(project, catalogue, framing, node, spec) {
+                match footprint(project, catalogue, framing, node, spec).and_then(|f| {
+                    same_section_across(project, catalogue, support.object_id, node, spec, f)
+                }) {
                     Ok(f) => {
                         sources.insert(SourceKey {
                             kind: prumo_domain::dependencies::SourceKind::CatalogEntry,
@@ -355,6 +361,13 @@ pub(crate) fn translate_surfaces(
                             .chain(spec.openings.iter().map(|o| &o.outline))
                             .map(|ring| ring.iter().map(|p| [p.x_m, p.y_m]).collect())
                             .collect();
+                        // Seção maior que a laje: a região rígida cobriria
+                        // toda a superfície; recusada.
+                        if rings[0].iter().all(|p| f.contains(*p)) {
+                            issues.push(issue("section_link_covers_surface", format!("Superfície '{}', apoio na peça {}: a seção da barra cobre toda a superfície; a laje inteira seria rígida e a ligação pela seção não se aplica.", spec.name, support.object_id), &[object.id, support.object_id]));
+                            refused = true;
+                            continue;
+                        }
                         for (k, corner) in
                             clipped_vertices(&f.corners, &rings).into_iter().enumerate()
                         {
@@ -483,11 +496,47 @@ pub(crate) fn translate_surfaces(
         // Ligação pela seção: todo nó da malha dentro da seção segue o nó da
         // barra (seis graus). Sem nó além do próprio apoio, nada é presumido.
         let mut section_links = Vec::new();
+        let support_nodes: BTreeMap<String, Uuid> = footprints
+            .iter()
+            .map(|(object, node, _)| (node.to_string(), *object))
+            .chain(
+                shared
+                    .iter()
+                    .map(|s| (s.analytical_node_id.to_string(), s.support_object_id)),
+            )
+            .collect();
+        let rings: Vec<Vec<[f64; 2]>> = std::iter::once(&spec.outline)
+            .chain(spec.openings.iter().map(|o| &o.outline))
+            .map(|ring| ring.iter().map(|p| [p.x_m, p.y_m]).collect())
+            .collect();
+        let mut owner: BTreeMap<usize, Uuid> = BTreeMap::new();
+        let mut reported: BTreeSet<(Uuid, Uuid)> = BTreeSet::new();
         for (support_object_id, node_id, f) in &footprints {
             let master = node_id.to_string();
             let mut linked = 0;
+            let mut notes = Vec::new();
+            let outside = f
+                .corners
+                .iter()
+                .filter(|p| !inside_material(**p, &rings))
+                .count();
+            if outside > 0 {
+                notes.push(format!("{outside} de {} vértices da seção ficam fora do material da laje (borda ou abertura); a região rígida considera só a parte dentro da laje.", f.corners.len()));
+            }
             for (i, p) in m.nodes.iter().enumerate() {
                 if names[i] == master || !f.contains(*p) {
+                    continue;
+                }
+                if let Some(other) = support_nodes.get(&names[i]) {
+                    if reported.insert((*support_object_id, *other)) {
+                        issues.push(issue("section_link_contains_other_support", format!("Superfície '{}': o nó de apoio '{}' da peça {other} fica dentro da seção da peça {support_object_id}; um pilar não pode seguir outro por vínculo rígido. Afaste os apoios ou use a ligação por nó.", spec.name, names[i]), &[object.id, *support_object_id, *other]));
+                    }
+                    continue;
+                }
+                if let Some(first) = owner.insert(i, *support_object_id) {
+                    if reported.insert((first, *support_object_id)) {
+                        issues.push(issue("section_link_overlap", format!("Superfície '{}': o nó '{}' da malha está dentro das seções das peças {first} e {support_object_id}; um nó não segue dois pilares. Afaste os pilares ou use a ligação por nó.", spec.name, names[i]), &[object.id, first, *support_object_id]));
+                    }
                     continue;
                 }
                 out.links.push(solver::RigidLink {
@@ -505,6 +554,7 @@ pub(crate) fn translate_surfaces(
                 shape: f.shape.into(),
                 linked_nodes: linked,
                 footprint_local_m: f.corners.clone(),
+                notes,
             });
         }
         let normal = spec.frame.normal();
@@ -589,6 +639,10 @@ struct Footprint {
     radius: Option<f64>,
 }
 
+/// Vértices do polígono regular inscrito que representa a seção circular na
+/// malha e no teste de pertinência (área 97,4 % do círculo).
+pub const CIRCLE_VERTICES: usize = 16;
+
 /// Tolerância relativa do teste de pertinência ao contorno da seção.
 const FOOTPRINT_TOLERANCE: f64 = 1.0e-7;
 
@@ -596,7 +650,22 @@ impl Footprint {
     fn contains(&self, p: [f64; 2]) -> bool {
         let d = [p[0] - self.centre[0], p[1] - self.centre[1]];
         match self.radius {
-            Some(r) => d[0].hypot(d[1]) <= r * (1.0 + FOOTPRINT_TOLERANCE),
+            // Círculo: o mesmo polígono inscrito usado como contorno na malha.
+            Some(r) => {
+                let n = self.corners.len();
+                let area: f64 = (0..n)
+                    .map(|k| {
+                        let (a, b) = (self.corners[k], self.corners[(k + 1) % n]);
+                        a[0] * b[1] - a[1] * b[0]
+                    })
+                    .sum();
+                let sign = area.signum();
+                (0..n).all(|k| {
+                    let (a, b) = (self.corners[k], self.corners[(k + 1) % n]);
+                    let cross = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+                    sign * cross >= -FOOTPRINT_TOLERANCE * r * r
+                })
+            }
             None => (0..2).all(|k| {
                 let a = self.axes[k];
                 (d[0] * a[0] + d[1] * a[1]).abs() <= self.half[k] * (1.0 + FOOTPRINT_TOLERANCE)
@@ -646,23 +715,18 @@ fn footprint(
     }
     let y = unit(sub(member.local_y, scale(x, dot(x, member.local_y))));
     let z = cross(x, y);
-    // Estação de seção mais próxima do nó ao longo da peça.
-    let at = framing
+    // Seção no nó pela abscissa ao longo da linha analítica da peça.
+    let k = framing
         .node_ids
         .iter()
         .position(|id| *id == node.id)
-        .map_or(0.0, |k| {
-            k as f64 / (framing.node_ids.len().max(2) - 1) as f64
-        });
-    let station = framing
-        .input
-        .sections
-        .iter()
-        .min_by(|p, q| (p.fraction - at).abs().total_cmp(&(q.fraction - at).abs()))
         .ok_or((
-            "section_link_without_section",
-            "a peça não tem seção.".to_owned(),
+            "section_link_without_member",
+            "o nó não pertence à peça.".to_owned(),
         ))?;
+    let at = node_fraction(&framing.analytical_points_m, k);
+    let section_id = section_at(&framing.input, at)?;
+    let station = SectionAt { section_id };
     let entry = catalogue.latest(station.section_id).map_err(|_| {
         (
             "unknown_section",
@@ -693,9 +757,9 @@ fn footprint(
         }
         SectionShape::Circle { diameter_m } => {
             let r = 0.5 * diameter_m;
-            let corners = (0..8)
+            let corners = (0..CIRCLE_VERTICES)
                 .map(|k| {
-                    let t = std::f64::consts::FRAC_PI_4 * k as f64;
+                    let t = std::f64::consts::TAU * k as f64 / CIRCLE_VERTICES as f64;
                     at_offset(r * t.cos(), r * t.sin())
                 })
                 .collect();
@@ -703,6 +767,142 @@ fn footprint(
         }
         _ => Err(("section_link_shape_unsupported", "a ligação pela seção só é qualificada para seções retangulares e circulares maciças; nenhuma região rígida é presumida para outras formas.".into())),
     }
+}
+
+struct SectionAt {
+    section_id: Uuid,
+}
+
+/// Abscissa relativa (0 a 1) do ponto `k` da polilinha analítica.
+fn node_fraction(points: &[prumo_domain::units::Point3], k: usize) -> f64 {
+    let length = |range: &[prumo_domain::units::Point3]| {
+        range.windows(2).map(|w| w[0].distance(w[1])).sum::<f64>()
+    };
+    let total = length(points);
+    if total <= 0.0 || k >= points.len() {
+        return 0.0;
+    }
+    length(&points[..=k]) / total
+}
+
+/// Seção da peça na abscissa `at`. Recusa nó em trecho de seção variável
+/// (linear entre seções diferentes) e nó interno onde a seção muda em degrau:
+/// a região rígida não seria um prisma único.
+fn section_at(
+    input: &prumo_domain::framing::FramingInput,
+    at: f64,
+) -> Result<Uuid, (&'static str, String)> {
+    const TOL: f64 = 1.0e-9;
+    let mut stations: Vec<&prumo_domain::framing::SectionStation> = input.sections.iter().collect();
+    stations.sort_by(|a, b| a.fraction.total_cmp(&b.fraction));
+    let first = stations.first().ok_or((
+        "section_link_without_section",
+        "a peça não tem seção.".to_owned(),
+    ))?;
+    let before = stations
+        .iter()
+        .rev()
+        .find(|s| s.fraction <= at + TOL)
+        .copied()
+        .unwrap_or(first);
+    let after = stations.iter().find(|s| s.fraction >= at - TOL).copied();
+    let interior = at > TOL && at < 1.0 - TOL;
+    match input.variation {
+        prumo_domain::framing::SectionVariation::Constant => Ok(first.section_id),
+        prumo_domain::framing::SectionVariation::Stepped => {
+            // Degrau exatamente no nó interno: seções diferentes dos dois lados.
+            let below = stations
+                .iter()
+                .rev()
+                .find(|s| s.fraction < at - TOL)
+                .copied();
+            if interior
+                && (before.fraction - at).abs() <= TOL
+                && below.is_some_and(|b| b.section_id != before.section_id)
+            {
+                return Err(("section_link_section_change", "a seção da peça muda em degrau no nó de apoio; a região rígida não é um prisma único.".into()));
+            }
+            Ok(before.section_id)
+        }
+        prumo_domain::framing::SectionVariation::Linear => match after {
+            Some(after) if after.section_id != before.section_id && (after.fraction - at).abs() > TOL && (before.fraction - at).abs() > TOL => {
+                Err(("section_link_section_change", "o nó de apoio está em trecho de seção variável; a seção no nó não é qualificada para a ligação pela seção.".into()))
+            }
+            Some(after) if (after.fraction - at).abs() <= TOL => Ok(after.section_id),
+            _ => Ok(before.section_id),
+        },
+    }
+}
+
+/// Outra peça perpendicular à superfície que chega ao mesmo nó (pilar que
+/// atravessa a laje) precisa ter a mesma seção no nó; senão a região rígida
+/// seria ambígua e a ligação é recusada citando as duas peças.
+fn same_section_across(
+    project: &Project,
+    catalogue: &ProjectCatalogue,
+    support_object: Uuid,
+    node: &prumo_domain::model::AnalyticalNode,
+    spec: &surfaces::SurfaceSpec,
+    f: Footprint,
+) -> Result<Footprint, (&'static str, String)> {
+    for object in &project.objects {
+        if object.id == support_object {
+            continue;
+        }
+        let Ok(Some(other)) = prumo_domain::framing::metadata(object) else {
+            continue;
+        };
+        if !other.node_ids.contains(&node.id) {
+            continue;
+        }
+        match footprint(project, catalogue, &other, node, spec) {
+            Ok(g) => {
+                let matched = f.corners.len() == g.corners.len()
+                    && f.corners.iter().all(|p| {
+                        g.corners
+                            .iter()
+                            .any(|q| (p[0] - q[0]).hypot(p[1] - q[1]) <= 1.0e-6)
+                    });
+                if !matched {
+                    return Err((
+                        "section_link_section_change",
+                        format!(
+                            "a peça {} também chega ao nó com outra seção ou orientação (pilar que atravessa a laje com mudança de seção); a região rígida seria ambígua.",
+                            object.id
+                        ),
+                    ));
+                }
+            }
+            // Peça não perpendicular (viga) ou sem seção qualificada: não
+            // define região na laje.
+            Err(("section_link_axis_not_normal" | "section_link_without_member", _)) => {}
+            Err((code, message)) => {
+                return Err((code, format!("peça {} no mesmo nó: {message}", object.id)));
+            }
+        }
+    }
+    Ok(f)
+}
+
+/// Ponto no material da superfície: dentro do contorno e fora das aberturas
+/// (bordas incluídas, com tolerância).
+fn inside_material(p: [f64; 2], rings: &[Vec<[f64; 2]>]) -> bool {
+    let extent = rings
+        .iter()
+        .flatten()
+        .fold(0.0_f64, |m, q| m.max(q[0].abs()).max(q[1].abs()))
+        .max(1.0);
+    let eps = 1.0e-9 * extent;
+    let on_edge = rings.iter().any(|ring| {
+        (0..ring.len()).any(|k| {
+            let (a, b) = (ring[k], ring[(k + 1) % ring.len()]);
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let len2 = dx * dx + dy * dy;
+            let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0);
+            (p[0] - a[0] - t * dx).hypot(p[1] - a[1] - t * dy) <= eps
+        })
+    });
+    on_edge || (point_in_ring(p, &rings[0]) && !rings[1..].iter().any(|h| point_in_ring(p, h)))
 }
 
 /// Vértices do contorno da seção dentro do material (contorno externo menos
@@ -1145,5 +1345,97 @@ impl ProjectService {
         if let Ok(mut last) = self.last_study.lock() {
             *last = Some(report.clone());
         }
+    }
+}
+
+#[cfg(test)]
+mod section_link_tests {
+    use super::*;
+
+    fn circle(r: f64) -> Footprint {
+        let corners: Vec<[f64; 2]> = (0..CIRCLE_VERTICES)
+            .map(|k| {
+                let t = std::f64::consts::TAU * k as f64 / CIRCLE_VERTICES as f64;
+                [r * t.cos(), r * t.sin()]
+            })
+            .collect();
+        Footprint {
+            section_id: Uuid::nil(),
+            shape: "circle",
+            corners,
+            centre: [0.0, 0.0],
+            axes: [[1.0, 0.0], [0.0, 1.0]],
+            half: [r, r],
+            radius: Some(r),
+        }
+    }
+
+    /// Revisão: o círculo era um polígono na malha e um círculo verdadeiro na
+    /// pertinência. Agora os dois usam o mesmo polígono inscrito.
+    #[test]
+    fn circle_membership_uses_the_same_polygon_as_the_mesh() {
+        let r = 0.3;
+        let f = circle(r);
+        let half = std::f64::consts::PI / CIRCLE_VERTICES as f64;
+        let apothem = r * half.cos();
+        // Entre o polígono e o círculo, no meio de uma aresta: fora.
+        let between = 0.5 * (apothem + r);
+        assert!(!f.contains([between * half.cos(), between * half.sin()]));
+        // Logo dentro do apótema: dentro. Vértices: dentro.
+        let inner = 0.999 * apothem;
+        assert!(f.contains([inner * half.cos(), inner * half.sin()]));
+        assert!(f.corners.iter().all(|p| f.contains(*p)));
+        // Orientação inversa dos vértices não muda a resposta.
+        let mut reversed = circle(r);
+        reversed.corners.reverse();
+        assert!(!reversed.contains([between * half.cos(), between * half.sin()]));
+        assert!(reversed.contains([inner * half.cos(), inner * half.sin()]));
+    }
+
+    /// Revisão: a estação era escolhida pela posição do nó na lista; agora pela
+    /// abscissa ao longo da linha analítica (mesmo resultado com pontos
+    /// uniformes, diferente com pontos não uniformes).
+    #[test]
+    fn station_fraction_follows_the_abscissa_not_the_node_index() {
+        let point = |z: f64| prumo_domain::units::Point3::try_from([0.0, 0.0, z]).unwrap();
+        let points = [point(0.0), point(1.0), point(10.0)];
+        assert!((node_fraction(&points, 1) - 0.1).abs() < 1e-12);
+        assert!((node_fraction(&points, 2) - 1.0).abs() < 1e-12);
+        let a = Uuid::from_u128(1);
+        let b = Uuid::from_u128(2);
+        let input = |variation: &str,
+                     sections: serde_json::Value|
+         -> prumo_domain::framing::FramingInput {
+            let p = |z: f64| serde_json::json!({"point":"coordinates","position":{"values":[0,0,z],"unit":"metre"}});
+            serde_json::from_value(serde_json::json!({"name":"P","kind":"column",
+                "path":{"kind":"straight","start":p(0.0),"end":p(10.0)},"material_id":Uuid::nil(),
+                "sections":sections,"variation":variation,"alignment":"centroid",
+                "eccentricity":{"values":[0,0,0],"unit":"metre"},"roll_degrees":0,"connections":[null,null]}))
+            .unwrap()
+        };
+        let stepped = input(
+            "stepped",
+            serde_json::json!([{"fraction":0,"section_id":a},{"fraction":0.6,"section_id":b}]),
+        );
+        // Abscissa 0,1 pertence ao trecho da seção A; pelo índice (1 de 3 nós,
+        // 0,5) a estação mais próxima seria a de B.
+        assert_eq!(section_at(&stepped, 0.1).unwrap(), a);
+        assert_eq!(section_at(&stepped, 1.0).unwrap(), b);
+        // Degrau exatamente num nó interno: recusado.
+        assert_eq!(
+            section_at(&stepped, 0.6).unwrap_err().0,
+            "section_link_section_change"
+        );
+        // Trecho de seção variável linear: recusado; nas estações, aceito.
+        let linear = input(
+            "linear",
+            serde_json::json!([{"fraction":0,"section_id":a},{"fraction":1,"section_id":b}]),
+        );
+        assert_eq!(
+            section_at(&linear, 0.5).unwrap_err().0,
+            "section_link_section_change"
+        );
+        assert_eq!(section_at(&linear, 1.0).unwrap(), b);
+        assert_eq!(section_at(&linear, 0.0).unwrap(), a);
     }
 }

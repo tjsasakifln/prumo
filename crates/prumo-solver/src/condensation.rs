@@ -7,6 +7,14 @@
 //!   S·u_r = f*,  u_s = K_ss⁻¹·(f_s − K_sr·u_r).
 //! Subsystems must not be coupled to one another directly (that would make
 //! K_ss block-coupled); such a partition is refused before solving.
+//!
+//! The memory of the condensation, dominated by the dense Schur block of
+//! each boundary (b²/2), is estimated before any allocation and refused above
+//! the limit (`memory_limit_exceeded`). The caller passes the budget left
+//! after the full factorization it keeps for the mechanism diagnosis, the
+//! condition estimate and the diaphragm flexibility: both factorizations are
+//! alive together, so the condensation is a verification and organization
+//! tool, not a saving of memory or time.
 use crate::sparse::{self, FactorOutcome, SkylineFactor, SymmetricTriplets};
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
@@ -28,6 +36,9 @@ pub enum CondensationError {
     Cancelled,
     Memory(u64),
 }
+
+/// Bytes estimated per stored symmetric triplet (ordered map node).
+pub const TRIPLET_BYTES: u64 = 64;
 
 struct Block {
     /// Free-equation numbers of the internal equations.
@@ -118,13 +129,34 @@ impl Condensed {
                 (None, None) => schur.add_upper(retained_index[r], retained_index[c], v),
             }
         }
-        let mut memory = 0u64;
+        // Memory before any factorization or dense product: for each block
+        // its skyline profile, K_rs and K_ss⁻¹·K_sr (|internal|·|boundary|
+        // each) and the dense boundary × boundary block it adds to the Schur
+        // complement (b·(b+1)/2 stored triplets plus at least as many profile
+        // coefficients); then the triplets already in the retained system.
+        let mut memory = (schur.nonzeros() as u64).saturating_mul(TRIPLET_BYTES);
         for (s, group) in groups.iter().enumerate() {
-            let boundary: std::collections::BTreeSet<usize> =
-                couplings[s].keys().map(|(b, _)| *b).collect();
-            memory = memory.saturating_add(
-                (group.len() as u64).saturating_mul(boundary.len() as u64 + 1) * 16,
-            );
+            let boundary = couplings[s]
+                .keys()
+                .map(|(b, _)| *b)
+                .collect::<std::collections::BTreeSet<usize>>()
+                .len() as u64;
+            let order = sparse::reverse_cuthill_mckee(&internal_k[s]);
+            let mut inverse = vec![0; order.len()];
+            for (new, &old) in order.iter().enumerate() {
+                inverse[old] = new;
+            }
+            let profile =
+                sparse::profile_entries(&sparse::profile(&internal_k[s], &inverse)) as u64;
+            let dense = boundary.saturating_mul(boundary + 1) / 2;
+            memory = memory
+                .saturating_add(profile.saturating_mul(8))
+                .saturating_add(
+                    (group.len() as u64)
+                        .saturating_mul(boundary)
+                        .saturating_mul(16),
+                )
+                .saturating_add(dense.saturating_mul(TRIPLET_BYTES + 8));
         }
         if memory > max_memory_bytes {
             return Err(CondensationError::Memory(memory));

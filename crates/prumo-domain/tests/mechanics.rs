@@ -697,3 +697,58 @@ fn library_lists_every_template_with_justification_prompt() {
     );
     assert!(support_template(HypothesisTemplate::Hinge).is_none());
 }
+
+/// Review M1 of PRU-024: a rigid or semi-rigid diaphragm acts only in the
+/// horizontal plane XY. Nodes of different levels or an inclined floor are
+/// refused by the domain (the same service of UI, CLI and MCP), not only by
+/// the interface; a flexible floor adds no constraint and is accepted.
+#[test]
+fn diaphragm_out_of_the_horizontal_plane_is_refused_by_the_domain() {
+    let mut project = empty();
+    let master = node(&mut project, "Mestre", [3.0, 2.0, 3.0]);
+    let level = node(&mut project, "Mesmo nível", [6.0, 0.0, 3.0]);
+    let upper = node(&mut project, "Pavimento acima", [0.0, 4.0, 6.0]);
+    let inclined = node(&mut project, "Rampa", [0.0, 0.0, 3.05]);
+    let put = |kind: DiaphragmKind, nodes: Vec<Uuid>| MechanicsEdit::PutDiaphragm {
+        id: Uuid::new_v4(),
+        diaphragm: DiaphragmInput {
+            name: "Piso".into(),
+            kind,
+            master_node_id: master,
+            node_ids: nodes,
+            slab: None,
+            mass_centre: None,
+            justification: "Laje maciça contínua.".into(),
+        },
+    };
+    for kind in [DiaphragmKind::Rigid, DiaphragmKind::SemiRigid] {
+        for out_of_plane in [upper, inclined] {
+            let error = try_mech(&mut project, put(kind, vec![level, out_of_plane])).unwrap_err();
+            assert!(error.contains("plano horizontal XY"), "{error}");
+        }
+    }
+    try_mech(
+        &mut project,
+        put(DiaphragmKind::Flexible, vec![level, upper]),
+    )
+    .unwrap();
+    let mut flat = empty();
+    let m = node(&mut flat, "Mestre", [3.0, 2.0, 3.0]);
+    let n = node(&mut flat, "Canto", [6.0, 0.0, 3.0]);
+    try_mech(
+        &mut flat,
+        MechanicsEdit::PutDiaphragm {
+            id: Uuid::new_v4(),
+            diaphragm: DiaphragmInput {
+                name: "Piso".into(),
+                kind: DiaphragmKind::Rigid,
+                master_node_id: m,
+                node_ids: vec![n],
+                slab: None,
+                mass_centre: None,
+                justification: "Laje maciça contínua.".into(),
+            },
+        },
+    )
+    .unwrap();
+}
