@@ -898,6 +898,79 @@ fn releases_and_offsets_keep_the_total_mass() {
     assert!(e < 1.0e-3, "{e}");
 }
 
+/// A released end carries mass through the static shape of the element.
+/// One sub-element, rotation free at A, clamped node B with the member
+/// rotations released there: the only free degrees are the rotations at A.
+/// The hinged-end static shape for a unit rotation at A is
+/// w(ξ) = L (ξ − 3ξ²/2 + ξ³/2), so m = ρA L³ ∫w̃² = 2ρA L³/105 and
+/// k = 3EI/L: ω² = 157.5 EI/(ρA L⁴) (without the shape the Hermite term
+/// 4ρA L³/105 would give half of it).
+#[test]
+fn released_end_mass_follows_the_static_shape() {
+    let i = 8.33e-6;
+    let mut model = input(
+        vec![node("A", [0.0; 3]), node("B", [L, 0.0, 0.0])],
+        vec![frame(
+            "b",
+            "A",
+            "B",
+            [0.0, 1.0, 0.0],
+            props(AREA, i, i, 1.4e-5),
+        )],
+        vec![support("A", [F, F, F, F, O, O]), fixed("B")],
+        vec![],
+    );
+    model.members[0].releases[1][4] = EndCondition::Released;
+    model.members[0].releases[1][5] = EndCondition::Released;
+    let model = modal_input(
+        model,
+        settings(
+            2,
+            MassMatrixKind::Consistent,
+            1,
+            MassModel {
+                density: vec![density("aço", "b", RHO)],
+                ..Default::default()
+            },
+        ),
+    );
+    let result = run(&model);
+    let modes = modes(&result);
+    let exact = 157.5 * E * i / (RHO * AREA * L.powi(4));
+    assert_eq!(modes.len(), 2);
+    for mode in modes {
+        assert!(
+            rel(mode.eigenvalue_rad2_per_s2, exact) < EXACT,
+            "{} contra {exact}",
+            mode.eigenvalue_rad2_per_s2
+        );
+        assert_eq!(mode.multiplicity, 2);
+    }
+}
+
+/// A converged modal report inside an analysis that is not solved (another
+/// part failed) is emptied by the blocking step.
+#[test]
+fn blocking_empties_a_converged_report_of_an_unsolved_analysis() {
+    let model = simply_supported(4, MassMatrixKind::Consistent, 8.33e-6);
+    let good = run(&model);
+    for status in [
+        AnalysisStatus::NotConverged,
+        AnalysisStatus::IllConditioned,
+        AnalysisStatus::SingularMechanism,
+        AnalysisStatus::Cancelled,
+    ] {
+        let mut bad = good.clone();
+        bad.status = status;
+        prumo_solver::modal::block(&model, &mut bad);
+        let report = bad.modal.as_ref().unwrap();
+        assert_ne!(report.state, ModalState::Converged, "{status:?}");
+        assert!(report.modes.is_empty(), "{status:?}");
+        assert!(report.mass.is_none() && report.sturm.is_none());
+        assert!(report.participation.is_empty() && !report.participation_criterion_met);
+    }
+}
+
 #[test]
 fn unsupported_combinations_are_refused_explicitly() {
     let base = || simply_supported(4, MassMatrixKind::Consistent, 8.33e-6);
@@ -1029,6 +1102,20 @@ fn client_refuses_altered_frequency_omitted_mode_participation_shape_and_mass() 
         error.contains("Rayleigh") || error.contains("resíduo"),
         "{error}"
     );
+    // Derived fields altered alone, the eigenvalue kept: the client
+    // recomputes them from the modes.
+    for change in [
+        &(|r: &mut ModalReport| r.modes[0].frequency_hz *= 1.01) as &dyn Fn(&mut ModalReport),
+        &|r| r.modes[0].period_s *= 1.01,
+        &|r| r.modes[0].multiplicity = 3,
+        &|r| r.modes[0].cumulative_ratio[1] = 1.0,
+        &|r| r.modes[0].effective_mass_ratio[2] += 0.1,
+        &|r| r.modes[0].dominant_node = "A".into(),
+        &|r| r.modes[0].units = "Hz".into(),
+    ] {
+        let error = check(change).unwrap_err();
+        assert!(error.contains("recalculada não confere"), "{error}");
+    }
     // Mass ledger altered.
     let error = check(&|r| r.mass.as_mut().unwrap().sources[0].mass_kg[0] *= 0.5).unwrap_err();
     assert!(error.contains("massas"), "{error}");
