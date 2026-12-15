@@ -128,12 +128,57 @@ pub enum InspectionPayload {
         /// Flat shell elements generated from analytical surfaces (PRU-023).
         #[serde(default)]
         shell_elements: usize,
+        /// Second-order option of the run (PRU-026); absent for a linear run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        second_order: Option<SecondOrderSummary>,
     },
     /// Metadata for future producers; no public command accepts or approves this evidence.
     ExternalEvidence {
         artifact_sha256: String,
         media_type: String,
     },
+}
+
+/// What a second-order run assumed (PRU-026), recorded with its summary so
+/// that the graph never shows it as a linear analysis.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecondOrderSummary {
+    /// `first_order`, `p_delta` or `corotational`.
+    pub formulation: String,
+    /// SHA-256 of the canonical JSON of the nonlinear settings (imperfections
+    /// with their origin and justification included) and of the member
+    /// behaviours sent to the engine.
+    pub settings_sha256: String,
+    /// Kinds of the imperfections applied, in the order given.
+    pub imperfections: Vec<String>,
+    /// Members with a state hypothesis (tension or compression only, cable).
+    pub member_states: usize,
+    /// First critical factor of each case, when a buckling analysis was
+    /// requested and gave one; never a resistance check.
+    pub first_critical_factors: Vec<Option<f64>>,
+}
+
+impl SecondOrderSummary {
+    fn validate(&self) -> Result<(), DomainError> {
+        validate_hash(&self.settings_sha256)?;
+        if !["first_order", "p_delta", "corotational"].contains(&self.formulation.as_str())
+            || self.imperfections.len() > 1_000
+            || self.imperfections.iter().any(|k| {
+                !["global_sway", "member_bow", "modal", "notional_loads"].contains(&k.as_str())
+            })
+            || self.member_states > 10_000_000
+            || self.first_critical_factors.len() > 10_000_000
+            || self
+                .first_critical_factors
+                .iter()
+                .flatten()
+                .any(|f| !f.is_finite() || *f <= 0.0)
+        {
+            return Err(invalid("Resumo de segunda ordem inválido."));
+        }
+        Ok(())
+    }
 }
 
 impl InspectionPayload {
@@ -189,8 +234,12 @@ impl InspectionPayload {
                 max_equilibrium_error,
                 condition_estimate,
                 shell_elements,
+                second_order,
             } => {
                 validate_hash(result_sha256)?;
+                if let Some(second_order) = second_order {
+                    second_order.validate()?;
+                }
                 validate_hash(input_sha256)?;
                 validate_name(engine)?;
                 validate_name(engine_version)?;

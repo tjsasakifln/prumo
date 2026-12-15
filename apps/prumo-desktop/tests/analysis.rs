@@ -576,3 +576,48 @@ fn second_order_buckling_and_instability_are_driven_by_real_widgets() {
     assert_eq!(report["status"], "unstable");
     assert!(report["result"]["cases"].as_array().unwrap().is_empty());
 }
+
+/// Revisão da PRU-026 (M4): um relatório bloqueado nunca é mostrado como
+/// resultado, mesmo que traga um caso convergido com valores preenchidos.
+#[test]
+fn blocked_second_order_report_shows_no_values() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("bloqueada.prumo");
+    let (host, _, tip) = cantilever(&path);
+    let (e, l) = (200.0e9, 4.0);
+    let weak = 0.4 * 0.2_f64.powi(3) / 12.0;
+    let pcr = std::f64::consts::PI.powi(2) * e * weak / (4.0 * l * l);
+    add_axial(&host, tip, 0.5 * pcr);
+    drop(host);
+    let mut desktop = Desktop::new(path.clone());
+    assert!(second_order_panel(
+        &mut desktop,
+        false,
+        "Resolvido. Confira equilíbrio, condicionamento e diagnósticos."
+    ));
+    let report = desktop.view.analysis.report.clone().unwrap();
+    let case = &report["result"]["nonlinear"]["cases"][0];
+    let amplification = format!(
+        "Amplificação da maior translação: {:.4}",
+        case["amplification"].as_f64().unwrap()
+    );
+    let visible = |desktop: &mut Desktop, label: &str| {
+        let mut harness = Harness::builder()
+            .with_size(eframe::egui::vec2(1400.0, 5000.0))
+            .build_ui(|ui| desktop.render(ui));
+        harness.get_by_label("Análise linear").click();
+        harness.run();
+        harness.query_by_label(label).is_some()
+    };
+    assert!(visible(&mut desktop, &amplification));
+    // O mesmo relatório com estado bloqueado (como se outro caso fosse instável).
+    let mut forged = report.clone();
+    forged["status"] = json!("unstable");
+    forged["result"]["status"] = json!("unstable");
+    desktop.view.analysis.report = Some(forged);
+    assert!(!visible(&mut desktop, &amplification));
+    assert!(visible(
+        &mut desktop,
+        "Análise bloqueada: nenhum valor de segunda ordem é resultado; só o diagnóstico é mostrado."
+    ));
+}

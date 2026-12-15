@@ -134,12 +134,13 @@ pub(super) struct IfcPreviewArgs {
 /// origem obrigatória. Limites do motor publicados no próprio esquema.
 fn second_order_schema() -> serde_json::Value {
     use prumo_solver::{
-        MAX_BUCKLING_ITERATIONS, MAX_BUCKLING_MODES, MAX_IMPERFECTIONS, MAX_ITERATIONS,
-        MAX_LOAD_STEPS, MAX_SEGMENTS_PER_MEMBER,
+        MAX_ACTIVE_SET_ITERATIONS, MAX_BUCKLING_ITERATIONS, MAX_BUCKLING_MODES,
+        MAX_DISPLACEMENT_TOLERANCE, MAX_ENERGY_TOLERANCE, MAX_FORCE_TOLERANCE, MAX_IMPERFECTIONS,
+        MAX_ITERATIONS, MAX_JUSTIFICATION_CHARACTERS, MAX_LOAD_STEPS, MAX_SEGMENTS_PER_MEMBER,
     };
     let origin = json!({"type":"object","additionalProperties":false,"required":["source","justification"],"properties":{
         "source":{"type":"string","minLength":1,"maxLength":500},
-        "justification":{"type":"string","minLength":1,"maxLength":2000}}});
+        "justification":{"type":"string","minLength":1,"maxLength":MAX_JUSTIFICATION_CHARACTERS}}});
     let direction = json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3});
     let tagged = |name: &str, body: serde_json::Value| json!({"type":"object","additionalProperties":false,"required":[name],"properties":{name: body}});
     json!({"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,"properties":{
@@ -147,10 +148,10 @@ fn second_order_schema() -> serde_json::Value {
         "segments_per_member":{"type":"integer","minimum":1,"maximum":MAX_SEGMENTS_PER_MEMBER},
         "load_steps":{"type":"integer","minimum":1,"maximum":MAX_LOAD_STEPS},
         "max_iterations":{"type":"integer","minimum":1,"maximum":MAX_ITERATIONS},
-        "force_tolerance":{"type":"number","exclusiveMinimum":0},
-        "displacement_tolerance":{"type":"number","exclusiveMinimum":0},
-        "energy_tolerance":{"type":"number","exclusiveMinimum":0},
-        "max_active_set_iterations":{"type":"integer","minimum":1},
+        "force_tolerance":{"type":"number","exclusiveMinimum":0,"maximum":MAX_FORCE_TOLERANCE},
+        "displacement_tolerance":{"type":"number","exclusiveMinimum":0,"maximum":MAX_DISPLACEMENT_TOLERANCE},
+        "energy_tolerance":{"type":"number","exclusiveMinimum":0,"maximum":MAX_ENERGY_TOLERANCE},
+        "max_active_set_iterations":{"type":"integer","minimum":1,"maximum":MAX_ACTIVE_SET_ITERATIONS},
         "buckling":{"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,"properties":{
             "modes":{"type":"integer","minimum":1,"maximum":MAX_BUCKLING_MODES},
             "max_iterations":{"type":"integer","minimum":1,"maximum":MAX_BUCKLING_ITERATIONS},
@@ -644,7 +645,7 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
                 "required":["member_id","behavior","justification"],
                 "properties":{
                     "member_id":{"type":"string","format":"uuid"},
-                    "justification":{"type":"string","minLength":1,"maxLength":2000},
+                    "justification":{"type":"string","minLength":1,"maxLength":prumo_solver::MAX_JUSTIFICATION_CHARACTERS},
                     "behavior":{"oneOf":[
                         {"type":"string","enum":["tension_only","compression_only"]},
                         {"type":"object","additionalProperties":false,"required":["cable"],"properties":{"cable":{"type":"object","additionalProperties":false,"required":["pretension_n"],"properties":{"pretension_n":{"type":"number","minimum":0}}}}}

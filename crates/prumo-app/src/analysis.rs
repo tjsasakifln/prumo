@@ -627,6 +627,15 @@ fn member_state_map(
                 "Justifique por que a barra só trabalha num sentido.",
                 &[id],
             ));
+        } else if hypothesis.justification.chars().count() > solver::MAX_JUSTIFICATION_CHARACTERS {
+            issues.push(issue(
+                "member_state_justification_too_long",
+                format!(
+                    "A justificativa da hipótese de comportamento tem no máximo {} caracteres.",
+                    solver::MAX_JUSTIFICATION_CHARACTERS
+                ),
+                &[id],
+            ));
         }
         if let MemberStateBehavior::Cable { pretension_n } = hypothesis.behavior
             && !(pretension_n.is_finite() && pretension_n >= 0.0)
@@ -880,7 +889,72 @@ pub(crate) fn summary(
         }),
         condition_estimate: result.condition_estimate,
         shell_elements: input.shells.len(),
+        second_order: second_order_summary(result, input),
     }
+}
+
+/// Formulação, imperfeições com origem (pelo hash), hipóteses de barra e
+/// fator crítico de cada caso de uma análise de segunda ordem (PRU-026).
+fn second_order_summary(
+    result: &solver::AnalysisResult,
+    input: &solver::AnalysisInput,
+) -> Option<prumo_domain::dependencies::SecondOrderSummary> {
+    let settings = input.settings.nonlinear.as_ref()?;
+    let behaviours: Vec<(&str, solver::MemberBehavior)> = input
+        .members
+        .iter()
+        .map(|m| (m.id.as_str(), m.behavior))
+        .collect();
+    let canonical = serde_json::to_vec(&(settings, &behaviours)).ok()?;
+    Some(prumo_domain::dependencies::SecondOrderSummary {
+        formulation: match settings.formulation {
+            solver::GeometricFormulation::FirstOrder => "first_order",
+            solver::GeometricFormulation::PDelta => "p_delta",
+            solver::GeometricFormulation::Corotational => "corotational",
+        }
+        .into(),
+        settings_sha256: hash_bytes(&canonical),
+        imperfections: settings
+            .imperfections
+            .iter()
+            .map(|i| {
+                match i {
+                    solver::Imperfection::GlobalSway { .. } => "global_sway",
+                    solver::Imperfection::MemberBow { .. } => "member_bow",
+                    solver::Imperfection::Modal { .. } => "modal",
+                    solver::Imperfection::NotionalLoads { .. } => "notional_loads",
+                }
+                .to_string()
+            })
+            .collect(),
+        member_states: input
+            .members
+            .iter()
+            .filter(|m| {
+                !matches!(
+                    m.behavior,
+                    solver::MemberBehavior::Frame | solver::MemberBehavior::Truss
+                )
+            })
+            .count(),
+        first_critical_factors: result
+            .nonlinear
+            .as_ref()
+            .map(|report| {
+                report
+                    .cases
+                    .iter()
+                    .map(|case| {
+                        case.buckling
+                            .as_ref()
+                            .and_then(|b| b.modes.first())
+                            .map(|m| m.load_factor)
+                            .filter(|f| f.is_finite() && *f > 0.0)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    })
 }
 
 impl ProjectService {
@@ -956,6 +1030,19 @@ impl ProjectService {
         report.status = status_name(result.status);
         if self.grant.allows(AccessScope::Model) && self.access == AccessMode::ReadWrite {
             let payload = summary(&result, &result_sha256, &translation.input);
+            let title = match translation.input.settings.nonlinear.as_ref() {
+                Some(s) => format!(
+                    "Análise de segunda ordem ({}) {}",
+                    match s.formulation {
+                        solver::GeometricFormulation::FirstOrder =>
+                            "primeira ordem com estabilidade",
+                        solver::GeometricFormulation::PDelta => "P-Δ",
+                        solver::GeometricFormulation::Corotational => "corrotacional",
+                    },
+                    report.status
+                ),
+                None => format!("Análise linear {}", report.status),
+            };
             let request = serde_json::json!({
                 "operation": "analysis.linear",
                 "input_sha256": result.input_sha256,
@@ -966,13 +1053,8 @@ impl ProjectService {
                 "analysis.linear",
                 request,
                 |project| {
-                    record_linear_analysis(
-                        project,
-                        format!("Análise linear {}", report.status),
-                        payload,
-                        &translation.sources,
-                    )
-                    .map_err(invalid_input)
+                    record_linear_analysis(project, title, payload, &translation.sources)
+                        .map_err(invalid_input)
                 },
             )?;
             report.record_id = Some(id);

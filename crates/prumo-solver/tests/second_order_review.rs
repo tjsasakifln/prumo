@@ -374,6 +374,24 @@ fn released_segment_overloaded_is_reported_unstable() {
 }
 
 #[test]
+fn released_segment_failure_is_located_without_buckling_request() {
+    // P-Δ without a buckling request: only the condensation of the released
+    // segment (N above its own Euler load) can see the instability.
+    let iw = 1.0e-8;
+    let euler_w = PI * PI * E * iw / (L * L);
+    let mut model = parallel(2.0 * 3.0 * euler_w, GeometricFormulation::PDelta);
+    model.settings.nonlinear.as_mut().unwrap().buckling = None;
+    let r = analyse(&model);
+    assert_ne!(r.status, AnalysisStatus::Solved);
+    let d = r
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "released_segment_unstable")
+        .unwrap_or_else(|| panic!("{:?}", codes(&r)));
+    assert_eq!(d.member.as_deref(), Some("w"));
+}
+
+#[test]
 fn reference_mechanism_keeps_its_located_diagnostic() {
     let mut model = column([F; 6], vec![nodal("B", [0.0, 0.0, -1000.0], [0.0; 3])]);
     model.members[0].releases[1][4] = EndCondition::Released;
@@ -382,10 +400,11 @@ fn reference_mechanism_keeps_its_located_diagnostic() {
     s.buckling = Some(BucklingSettings::default());
     let r = analyse(&with(model, s));
     assert_eq!(r.status, AnalysisStatus::SingularMechanism);
+    // The mechanism of the reference is located at the free node B.
     let located = r
         .diagnostics
         .iter()
-        .any(|d| d.code != "buckling_not_converged" && (d.node.is_some() || d.member.is_some()));
+        .any(|d| d.code == "singular_mechanism" && d.node.as_deref() == Some("B"));
     assert!(located, "{:?}", r.diagnostics);
 }
 
@@ -572,4 +591,14 @@ fn corotational_result_does_not_depend_on_the_origin() {
     let near = run(0.0);
     let far = run(1.0e6);
     assert!((far - near).abs() <= 1.0e-6 * near.abs(), "{near} {far}");
+}
+
+#[test]
+fn recheck_refuses_a_solved_answer_for_settings_outside_the_domain() {
+    // A stale or hostile worker that solved with a loose tolerance.
+    let (model, r) = pdelta_cantilever();
+    let mut loose = model.clone();
+    loose.settings.nonlinear.as_mut().unwrap().force_tolerance = 0.5;
+    let error = nonlinear::recheck(&loose, &r).unwrap_err();
+    assert!(error.contains("domínio"), "{error}");
 }

@@ -483,10 +483,19 @@ fn show_second_order(ui: &mut egui::Ui, project: &Project, result: &Value) {
         }
         ui.small(report["convergence_criteria"].as_str().unwrap_or(""));
     });
+    // Um caso convergido de uma análise bloqueada por outro caso não é
+    // resultado: nada de amplificação, barras ou apoios é mostrado.
+    let solved = result["status"] == "solved";
+    if !solved {
+        ui.colored_label(
+            Color32::LIGHT_RED,
+            "Análise bloqueada: nenhum valor de segunda ordem é resultado; só o diagnóstico é mostrado.",
+        );
+    }
     for case in report["cases"].as_array().into_iter().flatten() {
         let state = case["state"].as_str().unwrap_or("");
         ui.colored_label(
-            if state == "converged" {
+            if solved && state == "converged" {
                 Color32::LIGHT_GREEN
             } else {
                 Color32::LIGHT_RED
@@ -495,7 +504,8 @@ fn show_second_order(ui: &mut egui::Ui, project: &Project, result: &Value) {
                 "Caso {}: {} | fator de carga alcançado {:.4} | {} incrementos registrados",
                 case["case"].as_str().unwrap_or(""),
                 match state {
-                    "converged" => "convergido",
+                    "converged" if solved => "convergido",
+                    "converged" => "convergido, sem resultado (análise bloqueada)",
                     "not_converged" => "não convergido, sem resultado",
                     "unstable" => "instável, sem resultado",
                     "mechanism" => "mecanismo, sem resultado",
@@ -507,6 +517,15 @@ fn show_second_order(ui: &mut egui::Ui, project: &Project, result: &Value) {
                 case["steps"].as_array().map_or(0, Vec::len)
             ),
         );
+        if !solved {
+            if let Some(buckling) = case["buckling"].as_object() {
+                ui.label(format!(
+                    "Flambagem elástica ({}): diagnóstico do bloqueio.",
+                    buckling.get("state").and_then(Value::as_str).unwrap_or("")
+                ));
+            }
+            continue;
+        }
         if let Some(amplification) = number(&case["amplification"]) {
             ui.label(format!(
                 "Amplificação da maior translação: {amplification:.4}"

@@ -43,6 +43,23 @@ fn tip_uz(report: &Value, tip: Uuid) -> f64 {
         .unwrap()
 }
 
+/// Serviço com escopo de cálculo (o mesmo usado pela interface).
+fn calculation(path: &std::path::Path) -> ProjectService {
+    ProjectService::open_scoped(
+        path,
+        prumo_app::ProjectGrant {
+            project_id: None,
+            scopes: vec![
+                prumo_app::AccessScope::Read,
+                prumo_app::AccessScope::Calculation,
+            ],
+            disciplines: None,
+        },
+        "ui",
+    )
+    .unwrap()
+}
+
 #[tokio::test]
 async fn second_order_through_mcp_matches_closed_form_and_the_ui_service() {
     let directory = tempfile::tempdir().unwrap();
@@ -85,6 +102,56 @@ async fn second_order_through_mcp_matches_closed_form_and_the_ui_service() {
     assert_eq!(buckling["lateral_torsional_covered"], false);
     let lambda = buckling["modes"][0]["load_factor"].as_f64().unwrap();
     assert!((lambda - 2.0).abs() <= 1.0e-4 * 2.0, "{lambda}");
+
+    // Registro no grafo: nunca intitulado "Análise linear"; o resumo traz a
+    // formulação, as imperfeições (pelo hash das opções) e λ₁ por caso.
+    let record = report["record_id"].as_str().unwrap();
+    let project = host.read().unwrap();
+    let trace = project
+        .dependencies
+        .results
+        .iter()
+        .find(|t| t.id.to_string() == record)
+        .unwrap();
+    assert!(
+        trace.name.starts_with("Análise de segunda ordem (P-Δ)"),
+        "{}",
+        trace.name
+    );
+    let payload = serde_json::to_value(&trace.payload).unwrap();
+    assert_eq!(
+        payload["second_order"]["formulation"], "p_delta",
+        "{payload}"
+    );
+    assert_eq!(
+        payload["second_order"]["settings_sha256"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    let recorded = payload["second_order"]["first_critical_factors"][0]
+        .as_f64()
+        .unwrap();
+    assert_eq!(recorded, lambda);
+    drop(project);
+    // Tolerância acima do teto do motor: publicada no esquema e recusada.
+    assert!(
+        schema.contains("\"force_tolerance\":{\"exclusiveMinimum\":0,\"maximum\""),
+        "{schema}"
+    );
+    let options: prumo_app::LinearAnalysisOptions = serde_json::from_value(
+        json!({"formulation":"euler_bernoulli","second_order":{"formulation":"p_delta","force_tolerance":0.5}}),
+    )
+    .unwrap();
+    let loose = calculation(&path)
+        .run_linear_analysis(
+            host.read().unwrap().revision,
+            options,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+    assert_eq!(loose.status, "refused", "{}", loose.status);
 
     // O mesmo serviço chamado diretamente dá a mesma resposta numérica.
     let options: prumo_app::LinearAnalysisOptions = serde_json::from_value(
@@ -149,6 +216,26 @@ async fn second_order_through_mcp_matches_closed_form_and_the_ui_service() {
             .unwrap()
             .iter()
             .any(|i| i["code"] == "member_state_requires_second_order")
+    );
+    // Justificativa acima do limite: recusada pelo serviço (não só pelo esquema).
+    let options: prumo_app::LinearAnalysisOptions = serde_json::from_value(json!({
+        "formulation":"euler_bernoulli","second_order":{"formulation":"first_order"},
+        "member_states":[{"member_id":member,"behavior":"tension_only",
+            "justification":"j".repeat(prumo_domain::mechanics::MAX_JUSTIFICATION_CHARACTERS + 1)}]}))
+    .unwrap();
+    let long = calculation(&path)
+        .run_linear_analysis(
+            host.read().unwrap().revision,
+            options,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+    assert!(
+        long.translation_issues
+            .iter()
+            .any(|i| i.code == "member_state_justification_too_long"),
+        "{:?}",
+        long.translation_issues
     );
     let revision = host.read().unwrap().revision;
     let refused = call(

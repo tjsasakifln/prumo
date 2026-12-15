@@ -3743,6 +3743,14 @@ pub fn recheck(input: &AnalysisInput, result: &AnalysisResult) -> Result<(), Str
             "resultado não linear incompleto, instável ou não convergido: nada a aceitar".into(),
         );
     }
+    // Settings outside the engine domain (tolerance above its cap, missing
+    // origin) are never accepted, whatever the worker answered.
+    if validate_nonlinear(input, settings)
+        .iter()
+        .any(|d| d.severity == Severity::Error)
+    {
+        return Err("opções não lineares fora do domínio do motor: nada a aceitar".into());
+    }
     let mut diagnostics = Vec::new();
     let Some(model) = analysis::discretize(input, &mut diagnostics) else {
         return Err("a entrada não pôde ser discretizada no cliente".into());
