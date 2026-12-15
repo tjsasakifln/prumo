@@ -351,6 +351,13 @@ fn error(code: &str, message: String) -> Diagnostic {
     diag(Severity::Error, code, message)
 }
 
+/// Fim de etapa convergida: etapa, deslocamentos, avaliação, forças
+/// externas e piso do equilíbrio.
+type StageEnd = (usize, Vec<f64>, Evaluation, Vec<f64>, f64);
+/// Etapa refeita pelo cliente: deslocamentos, avaliação, forças externas,
+/// fração alcançada e piso do equilíbrio.
+type ReplayedStage = (Vec<f64>, Evaluation, Vec<f64>, f64, f64);
+
 fn gauss(points: u32) -> Vec<(f64, f64)> {
     // Abscissas on [0, 1] and weights summing to 1.
     let raw: &[(f64, f64)] = match points {
@@ -361,7 +368,7 @@ fn gauss(points: u32) -> Vec<(f64, f64)> {
         ],
         3 => &[
             (-0.774_596_669_241_483_4, 0.555_555_555_555_555_6),
-            (0.0, 0.888_888_888_888_888_9),
+            (0.0, 0.888_888_888_888_888_8),
             (0.774_596_669_241_483_4, 0.555_555_555_555_555_6),
         ],
         4 => &[
@@ -1800,7 +1807,7 @@ fn solve_step(
 
 struct PathRun {
     report: PathReport,
-    cases: Vec<(usize, Vec<f64>, Evaluation, Vec<f64>, f64)>,
+    cases: Vec<StageEnd>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -2716,8 +2723,7 @@ pub fn recheck(input: &AnalysisInput, result: &AnalysisResult) -> Result<(), Str
         let mut stage_fraction = 0.0;
         let mut inelastic_history = false;
         let history_dependent = nl.laws.iter().any(|l| l.model.path_dependent());
-        let mut finals: BTreeMap<usize, (Vec<f64>, Evaluation, Vec<f64>, f64, f64)> =
-            BTreeMap::new();
+        let mut finals: BTreeMap<usize, ReplayedStage> = BTreeMap::new();
         let mut outside_seen = false;
         for (k, step) in run.steps.iter().enumerate() {
             if outside_seen {
@@ -2792,7 +2798,8 @@ pub fn recheck(input: &AnalysisInput, result: &AnalysisResult) -> Result<(), Str
             let peak_step = peak.max(active_norm(&model, &external));
             let eval = evaluate(&model, &nl.laws, &committed, &u, false, true);
             let (_, ratio) = residual(&model, &external, &eval.internal, peak_step);
-            if !(ratio <= nl.controls.residual_tolerance)
+            if ratio.is_nan()
+                || ratio > nl.controls.residual_tolerance
                 || (ratio - step.residual_ratio).abs()
                     > 1.0e-6 * nl.controls.residual_tolerance + 1.0e-14
             {

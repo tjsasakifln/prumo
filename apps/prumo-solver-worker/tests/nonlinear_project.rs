@@ -385,7 +385,7 @@ fn elastic_range_matches_the_closed_form_and_collapse_is_not_converged() {
     assert!(nl.simplified_coefficients.is_empty());
     assert_eq!(nl.laws[0].law.source, steel(FY).source);
     let status = |id: &str| {
-        serde_json::to_value(&nl.paths.iter().find(|p| p.id == id).unwrap().status).unwrap()
+        serde_json::to_value(nl.paths.iter().find(|p| p.id == id).unwrap().status).unwrap()
     };
     assert_eq!(status("elastico"), "converged");
     assert_eq!(status("colapso"), "not_converged");

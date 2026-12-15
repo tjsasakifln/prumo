@@ -373,10 +373,14 @@ fn verify(
             WorkerError::Protocol(format!("Relatório de vínculos não confere: {e}."))
         })?;
         // Element residual K·u − F with reactions and constraint forces, and
-        // the strain energy, recomputed without factorization.
-        crate::analysis::recheck_residual(input, result).map_err(|e| {
-            WorkerError::Protocol(format!("Resíduo recalculado no cliente não confere: {e}."))
-        })?;
+        // the strain energy, recomputed without factorization. The elastic
+        // K does not describe a nonlinear state: that residual is replayed
+        // from the declared laws by `nonlinear::recheck` below.
+        if input.nonlinear.is_none() {
+            crate::analysis::recheck_residual(input, result).map_err(|e| {
+                WorkerError::Protocol(format!("Resíduo recalculado no cliente não confere: {e}."))
+            })?;
+        }
         // Shell resultants, singular zones and peaks are recomputed here from
         // the returned displacements; the worker is not trusted for them.
         crate::analysis::recheck_shells(input, result).map_err(|e| {

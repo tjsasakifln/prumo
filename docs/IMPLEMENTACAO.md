@@ -24,7 +24,8 @@ O planejamento integral permanece nas 250 issues. Esta página identifica o incr
 | PRU-018 | Importação IFC como referência, reimportação por GUID com conflitos e promoção controlada (incremento na branch, issue aberta) | [Matriz PRU-018](evidencias/PRU-018.md) |
 | PRU-019 | Conjuntos com vínculo e exceções, cópia de pavimento, edição em lote com prévia e modelos de partida (incremento na branch, issue aberta) | [Matriz PRU-019](evidencias/PRU-019.md) |
 | PRU-020 | Revisão guiada por etapas com impedimentos, confirmações justificadas e emissão validada impedida (incremento na branch, issue aberta) | [Matriz PRU-020](evidencias/PRU-020.md) |
-| PRU-021 a PRU-250 | Planejadas | [Roadmap](../ROADMAP.md) |
+| PRU-027 | Não linearidade física: leis uniaxiais com origem declarada, seções de fibras, barras por fibras e molas, Newton com controle de carga ou de deslocamento, convergência por resíduo, deslocamento e energia, trajetórias sem superposição; depende da PRU-026, ainda não integrada (incremento na branch, issue aberta) | [Matriz PRU-027](evidencias/PRU-027.md) |
+| Demais PRU-021 a PRU-250 | Planejadas ou em incremento nas suas branches | [Roadmap](../ROADMAP.md) |
 
 O primeiro incremento das PRU-011 a PRU-015 foi integrado pela PR #259. A PR #262 consolidou a base e os aceites das PRU-006 a PRU-010. A [PR #263](https://github.com/tjsasakifln/prumo/pull/263) e o [registro conjunto PRU-011 a PRU-015](evidencias/PRU-011-015.md) distinguem a matriz inicial, as correções e os ensaios da versão revisada. A ordem de aceite segue os estados registrados nas issues.
 
