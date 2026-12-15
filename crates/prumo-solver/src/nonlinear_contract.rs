@@ -19,6 +19,18 @@ pub const MAX_IMPERFECTIONS: usize = 1_000;
 pub const MAX_INCREMENT_CUTS: u32 = 10;
 /// Largest local (deformational) rotation accepted by the co-rotational bar.
 pub const MAX_LOCAL_ROTATION_RAD: f64 = 0.2;
+/// Upper bounds of the convergence tolerances accepted from the caller. A
+/// looser value is refused, not clipped.
+pub const MAX_FORCE_TOLERANCE: f64 = 1.0e-6;
+pub const MAX_DISPLACEMENT_TOLERANCE: f64 = 1.0e-3;
+pub const MAX_ENERGY_TOLERANCE: f64 = 1.0e-3;
+/// Relative tolerance of the global equilibrium of the analysed
+/// configuration, fixed by the engine (engine and client). The solver
+/// setting `equilibrium_tolerance` can only make it stricter.
+pub const NONLINEAR_EQUILIBRIUM_TOLERANCE: f64 = 1.0e-6;
+/// Relative tolerance with which the client compares the declared result
+/// with the one it recomputes from the declared state.
+pub const CLIENT_COMPARISON_TOLERANCE: f64 = 1.0e-9;
 
 /// Geometric description of the equilibrium.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -74,15 +86,22 @@ pub enum Imperfection {
         amplitude_m: f64,
         origin: ImperfectionOrigin,
     },
-    /// Shape of a buckling mode of the case (perfect structure), scaled so
-    /// that its largest nodal translation is `amplitude_m` (signed).
+    /// Shape of a buckling mode of the case, computed on the geometry with
+    /// the global sway and member bows of the same settings already applied
+    /// (the perfect geometry when there are none), scaled so that its largest
+    /// nodal translation is `amplitude_m` (signed; the mode is normalized with
+    /// its largest node component positive).
     Modal {
         mode: u32,
         amplitude_m: f64,
         origin: ImperfectionOrigin,
     },
     /// Horizontal notional loads: at each node, `ratio` times the downward
-    /// (−Z) part of the applied nodal force, along `direction`.
+    /// (−Z) part of the vertical load of the case at the node (nodal actions
+    /// plus equivalent nodal forces of the span loads; never thermal actions,
+    /// imposed strains or cable pretension), along `direction`. Combined with
+    /// a global sway in the same direction it counts the same imperfection
+    /// twice (warning `sway_and_notional_loads`).
     NotionalLoads {
         direction: [f64; 3],
         ratio: f64,
@@ -131,11 +150,14 @@ pub struct NonlinearSettings {
     pub load_steps: u32,
     /// Maximum equilibrium iterations per increment (and per active set).
     pub max_iterations: u32,
-    /// ‖R‖∞ / ‖F‖∞ on the free equations.
+    /// ‖R‖∞ / max(‖F‖∞, ‖f_int‖∞, reactions) on the free equations; at
+    /// most [`MAX_FORCE_TOLERANCE`].
     pub force_tolerance: f64,
-    /// ‖Δu‖∞ / ‖u‖∞ of the last iteration.
+    /// ‖Δu‖∞ / ‖u‖∞ of the last iteration; at most
+    /// [`MAX_DISPLACEMENT_TOLERANCE`].
     pub displacement_tolerance: f64,
-    /// |Δuᵀ R| / |Δu₁ᵀ R₀| (work of the residual).
+    /// |Δuᵀ R| / |Δu₁ᵀ R₀| (work of the residual); at most
+    /// [`MAX_ENERGY_TOLERANCE`].
     pub energy_tolerance: f64,
     /// Maximum changes of the set of active members and supports per increment.
     pub max_active_set_iterations: u32,
@@ -251,6 +273,10 @@ pub enum BucklingState {
     NoCompression,
     /// The elastic stiffness is singular: no reference state.
     Mechanism,
+    /// There is compression, but K − σB stays positive definite up to the
+    /// largest searched factor (1e12): no critical factor in range. It is
+    /// never reported as `no_compression`.
+    NoCriticalFactor,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -286,7 +312,8 @@ pub struct DiscreteNodeState {
     /// co-rotational formulation, where it is the total rotation vector.
     pub rotation_rad: [f64; 3],
     /// Equivalent nodal action applied at full load (global, without
-    /// notional loads), N and N·m.
+    /// notional loads; includes the equivalent forces of thermal actions,
+    /// imposed strains and pretension), N and N·m.
     pub applied_force_n: [f64; 3],
     pub applied_moment_nm: [f64; 3],
     pub notional_force_n: [f64; 3],

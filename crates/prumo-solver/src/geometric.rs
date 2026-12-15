@@ -77,42 +77,96 @@ pub struct CondensedTangent {
     internal: Option<(DMatrix<f64>, DMatrix<f64>, DMatrix<f64>)>,
 }
 
+/// Selectors of the node-side (P, 12×12) and internal (Q, 12×count) local
+/// dofs of a segment, with its end springs (local index, internal index,
+/// stiffness).
+#[allow(clippy::type_complexity)]
+fn internal_dofs(
+    bar: &BarSegment,
+) -> (DMatrix<f64>, DMatrix<f64>, Vec<(usize, usize, f64)>, usize) {
+    let mut internal_of = [None; 12];
+    let mut springs = Vec::new();
+    let mut count = 0;
+    for end in 0..2 {
+        for dof in 0..6 {
+            let index = 6 * end + dof;
+            if bar.kind == Kind::Truss && dof != 0 {
+                continue;
+            }
+            match bar.ends[end][dof] {
+                End::Continuous => {}
+                End::Released => {
+                    internal_of[index] = Some(count);
+                    count += 1;
+                }
+                End::Spring(stiffness) => {
+                    internal_of[index] = Some(count);
+                    springs.push((index, count, stiffness));
+                    count += 1;
+                }
+            }
+        }
+    }
+    let mut p = DMatrix::zeros(12, 12);
+    let mut q = DMatrix::zeros(12, count);
+    for (index, slot) in internal_of.iter().enumerate() {
+        match slot {
+            Some(b) => q[(index, *b)] = 1.0,
+            None => p[(index, index)] = 1.0,
+        }
+    }
+    (p, q, springs, count)
+}
+
+/// Local released or spring end dofs of a segment that are internal (not
+/// connected to the node), as (end, dof) pairs in the order of the internal
+/// unknowns of [`expanded`].
+pub fn internal_end_dofs(bar: &BarSegment) -> Vec<(usize, usize)> {
+    let (_, q, _, count) = internal_dofs(bar);
+    (0..count)
+        .map(|j| {
+            let index = (0..12).find(|i| q[(*i, j)] != 0.0).unwrap_or(0);
+            (index / 6, index % 6)
+        })
+        .collect()
+}
+
+/// Segment matrix without condensation: the 12 node-side local dofs followed
+/// by the internal (released or spring) end dofs as separate unknowns. Linear
+/// in `local`, so the eigenproblem K φ = λ B φ stays exact with released ends
+/// (condensing K + λKg would make it nonlinear in λ). End springs are added
+/// only when `springs` is true (elastic part).
+pub fn expanded(bar: &BarSegment, local: &Matrix12, springs: bool) -> DMatrix<f64> {
+    let (p, q, spring_list, count) = internal_dofs(bar);
+    let full = DMatrix::from_column_slice(12, 12, local.as_slice());
+    let mut out = DMatrix::zeros(12 + count, 12 + count);
+    out.view_mut((0, 0), (12, 12))
+        .copy_from(&(p.transpose() * &full * &p));
+    if count > 0 {
+        let kab = p.transpose() * &full * &q;
+        out.view_mut((0, 12), (12, count)).copy_from(&kab);
+        out.view_mut((12, 0), (count, 12))
+            .copy_from(&kab.transpose());
+        out.view_mut((12, 12), (count, count))
+            .copy_from(&(q.transpose() * &full * &q));
+    }
+    if springs {
+        for &(a, b, s) in &spring_list {
+            out[(a, a)] += s;
+            out[(a, 12 + b)] -= s;
+            out[(12 + b, a)] -= s;
+            out[(12 + b, 12 + b)] += s;
+        }
+    }
+    out
+}
+
 impl CondensedTangent {
     /// Condenses `local` (12×12) with the released and spring ends of `bar`.
     /// `None` when the internal block is not positive definite (mechanism or
     /// local instability of a released end): never stiffened.
     pub fn new(bar: &BarSegment, local: &Matrix12) -> Option<Self> {
-        let mut internal_of = [None; 12];
-        let mut springs = Vec::new();
-        let mut count = 0;
-        for end in 0..2 {
-            for dof in 0..6 {
-                let index = 6 * end + dof;
-                if bar.kind == Kind::Truss && dof != 0 {
-                    continue;
-                }
-                match bar.ends[end][dof] {
-                    End::Continuous => {}
-                    End::Released => {
-                        internal_of[index] = Some(count);
-                        count += 1;
-                    }
-                    End::Spring(stiffness) => {
-                        internal_of[index] = Some(count);
-                        springs.push((index, count, stiffness));
-                        count += 1;
-                    }
-                }
-            }
-        }
-        let mut p = DMatrix::zeros(12, 12);
-        let mut q = DMatrix::zeros(12, count);
-        for (index, slot) in internal_of.iter().enumerate() {
-            match slot {
-                Some(b) => q[(index, *b)] = 1.0,
-                None => p[(index, index)] = 1.0,
-            }
-        }
+        let (p, q, springs, count) = internal_dofs(bar);
         let full = DMatrix::from_column_slice(12, 12, local.as_slice());
         let mut kaa = p.transpose() * &full * &p;
         if count == 0 {

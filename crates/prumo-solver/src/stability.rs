@@ -2,20 +2,32 @@
 //! K φ = λ B φ with B = −Kg(N) built from the axial forces of a reference
 //! state. λ multiplies the loads of the case.
 //!
-//! Method: subspace iteration (Bathe) written for the Prumo. Each iteration
-//! solves K X̄ = B X with the skyline LDLᵀ factor of K, projects K and B on the
-//! subspace (Rayleigh-Ritz, dense symmetric eigenproblems of nalgebra on the
-//! projected matrices) and converges on the requested factors. B is
-//! indefinite, so the iteration targets the largest |1/λ|; positive and
-//! negative factors are kept apart. A Sturm check (positive definiteness of
-//! K − σB just below and above λ₁, by the same LDLᵀ without pivoting)
-//! confirms that no smaller positive factor was missed.
+//! Method: shift-invert subspace iteration (Bathe) written for the Prumo.
+//! B is indefinite: tension members give negative factors, which may be much
+//! closer to zero than the first positive one and would dominate a plain
+//! inverse iteration. The positive factors are therefore separated first by
+//! Sturm counts: σ is bracketed (doubling, halving and bisection) so that
+//! K − σB is positive definite (no factor in (0, σ]) while K − 1,25σB is
+//! not (λ₁ ∈ (σ, 1,25σ]). The iteration then works with (K − σB)⁻¹B, whose
+//! eigenvalues are ν = 1/(λ − σ): the first positive factor gives ν₁ ≥ 4/σ,
+//! every negative factor gives |ν| < 1/σ, so the positive end dominates.
+//! Each iteration projects K − σB and B on the subspace (Rayleigh-Ritz,
+//! dense symmetric eigenproblems of nalgebra on the projected matrices).
+//! A final Sturm check (positive definiteness of K − σB just below and just
+//! above λ₁, by the same LDLᵀ without pivoting) confirms that no smaller
+//! positive factor was missed. Negative factors are reported only when they
+//! converged; they are never used to accept a result.
 use crate::nonlinear_contract::{BucklingSettings, BucklingState};
 use crate::sparse::{self, FactorOutcome, SkylineFactor, SymmetricTriplets};
 use nalgebra::{DMatrix, SymmetricEigen};
 use std::sync::atomic::AtomicBool;
 
-pub const METHOD: &str = "Iteração de subespaço (Bathe) com fatoração LDLᵀ em perfil de K, projeção de Rayleigh-Ritz e conferência de Sturm por definição positiva de K − σB";
+pub const METHOD: &str = "Iteração de subespaço (Bathe) com deslocamento espectral: σ separado por contagens de Sturm (K − σB definida positiva e K − 1,25σB não), fatoração LDLᵀ em perfil de K − σB, projeção de Rayleigh-Ritz e conferência de Sturm por definição positiva de K − σB abaixo e acima de λ₁";
+/// Largest factor searched: above it the case is reported without a
+/// critical factor (`no_critical_factor`), never as without compression.
+pub const MAX_SEARCHED_FACTOR: f64 = 1.0e12;
+/// Smallest factor bracketed; below it the search is declared not converged.
+pub const MIN_SEARCHED_FACTOR: f64 = 1.0e-12;
 /// Relative distance under which two factors are reported as one multiple factor.
 pub const MULTIPLICITY_TOLERANCE: f64 = 1.0e-6;
 
@@ -78,14 +90,63 @@ pub fn buckling(
         sturm_check_passed: false,
     };
     if n == 0 || b.nonzeros() == 0 {
-        return empty(BucklingState::NoCompression);
+        return empty(BucklingState::NoCriticalFactor);
     }
-    let Some(factor) = factor_spd(k, pivot_tolerance) else {
+    if factor_spd(k, pivot_tolerance).is_none() {
         return empty(BucklingState::Mechanism);
+    }
+    // Sturm bracketing of λ₁: K − σB positive definite ⇔ no factor in (0, σ]
+    // (K itself is positive definite).
+    let pd = |sigma: f64| positive_definite_shift(k, b, sigma, pivot_tolerance);
+    let (mut lo, mut hi) = if pd(1.0) {
+        let (mut lo, mut hi) = (1.0, 2.0);
+        while pd(hi) {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return empty(BucklingState::NotConverged);
+            }
+            lo = hi;
+            hi *= 2.0;
+            if hi > MAX_SEARCHED_FACTOR {
+                return empty(BucklingState::NoCriticalFactor);
+            }
+        }
+        (lo, hi)
+    } else {
+        let (mut lo, mut hi) = (0.5, 1.0);
+        while !pd(lo) {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return empty(BucklingState::NotConverged);
+            }
+            hi = lo;
+            lo *= 0.5;
+            if lo < MIN_SEARCHED_FACTOR {
+                return empty(BucklingState::NotConverged);
+            }
+        }
+        (lo, hi)
+    };
+    while hi > 1.25 * lo {
+        let mid = (lo * hi).sqrt();
+        if pd(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let sigma = lo;
+    let mut shifted = SymmetricTriplets::new(n);
+    for (r, c, v) in k.entries() {
+        shifted.add_upper(r, c, v);
+    }
+    for (r, c, v) in b.entries() {
+        shifted.add_upper(r, c, -sigma * v);
+    }
+    let Some(factor) = factor_spd(&shifted, pivot_tolerance) else {
+        return empty(BucklingState::NotConverged);
     };
     let q = (settings.modes as usize).min(n);
     let p = n.min((2 * q).max(q + 8));
-    let kd = k.diagonal();
+    let kd = shifted.diagonal();
     let bd = b.diagonal();
     // Start vectors: diag(|B|), then unit vectors at the largest |B_ii|/K_ii,
     // the last one pseudo-random.
@@ -109,6 +170,7 @@ pub fn buckling(
     }
     let mut previous: Vec<f64> = Vec::new();
     let mut previous_negative: Option<f64> = None;
+    let mut negative_converged = false;
     let mut iterations = 0;
     let mut converged = false;
     let mut ritz: Vec<(f64, Vec<f64>)> = Vec::new();
@@ -199,25 +261,27 @@ pub fn buckling(
             .copied()
             .filter(|m| *m < -1.0e-12 * mumax)
             .fold(None::<f64>, |acc, m| Some(acc.map_or(m, |a| a.min(m))));
-        let factors: Vec<f64> = positive.iter().map(|(m, _)| 1.0 / m).collect();
+        // ν = 1/(λ − σ) ⇒ λ = σ + 1/ν.
+        let factors: Vec<f64> = positive.iter().map(|(m, _)| sigma + 1.0 / m).collect();
         ritz = positive
             .iter()
-            .map(|(m, i)| (1.0 / m, x_new.column(*i).iter().copied().collect()))
+            .map(|(m, i)| (sigma + 1.0 / m, x_new.column(*i).iter().copied().collect()))
             .collect();
         let close = |a: f64, b: f64| (a - b).abs() <= settings.tolerance * a.abs().max(b.abs());
         let same_count = factors.len() == previous.len();
         let positive_converged =
             same_count && factors.iter().zip(&previous).all(|(a, b)| close(*a, *b));
-        let negative_value = negative.map(|m| 1.0 / m);
-        let negative_converged = match (negative_value, previous_negative) {
-            (None, None) => true,
+        let negative_value = negative.map(|m| sigma + 1.0 / m);
+        negative_converged = match (negative_value, previous_negative) {
             (Some(a), Some(b)) => close(a, b),
             _ => false,
         };
         previous = factors;
         previous_negative = negative_value;
         x = x_new;
-        if positive_converged && negative_converged && iterations > 1 {
+        // The negative end is not dominant after the shift: it is reported
+        // when it converged, and never waited for.
+        if positive_converged && iterations > 1 {
             converged = true;
             break;
         }
@@ -231,20 +295,21 @@ pub fn buckling(
             sturm_check_passed: false,
         };
     }
+    let negative = previous_negative.filter(|_| negative_converged);
+    // λ₁ ∈ (σ, 1,25σ] was bracketed: a subspace without a positive factor
+    // did not find it.
     if ritz.is_empty() {
         return EigenOutcome {
-            state: BucklingState::NoCompression,
+            state: BucklingState::NotConverged,
             iterations,
             positive: Vec::new(),
-            negative: previous_negative,
+            negative,
             sturm_check_passed: false,
         };
     }
     let lambda1 = ritz[0].0;
     let delta = (100.0 * settings.tolerance).max(1.0e-6);
-    let sturm_check_passed =
-        positive_definite_shift(k, b, lambda1 * (1.0 - delta), pivot_tolerance)
-            && !positive_definite_shift(k, b, lambda1 * (1.0 + delta), pivot_tolerance);
+    let sturm_check_passed = sturm_confirms_first(k, b, lambda1, delta, pivot_tolerance);
     EigenOutcome {
         state: if sturm_check_passed {
             BucklingState::Converged
@@ -253,9 +318,25 @@ pub fn buckling(
         },
         iterations,
         positive: ritz,
-        negative: previous_negative,
+        negative,
         sturm_check_passed,
     }
+}
+
+/// Sturm confirmation that `lambda1` is the first positive factor: no factor
+/// in (0, λ₁(1 − δ)] (K − λ₁(1 − δ)B positive definite) and at least one in
+/// (0, λ₁(1 + δ)] (K − λ₁(1 + δ)B not positive definite).
+pub fn sturm_confirms_first(
+    k: &SymmetricTriplets,
+    b: &SymmetricTriplets,
+    lambda1: f64,
+    delta: f64,
+    pivot_tolerance: f64,
+) -> bool {
+    lambda1.is_finite()
+        && lambda1 > 0.0
+        && positive_definite_shift(k, b, lambda1 * (1.0 - delta), pivot_tolerance)
+        && !positive_definite_shift(k, b, lambda1 * (1.0 + delta), pivot_tolerance)
 }
 
 /// Multiplicity of each factor: number of factors within the relative tolerance.
@@ -269,4 +350,59 @@ pub fn multiplicities(factors: &[f64]) -> Vec<u32> {
                 .count() as u32
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// K = I, B = diag(1/2, 1/5, −1): factors 2, 5 and −1, known in closed form.
+    fn diagonal() -> (SymmetricTriplets, SymmetricTriplets) {
+        let mut k = SymmetricTriplets::new(3);
+        let mut b = SymmetricTriplets::new(3);
+        for (i, v) in [0.5, 0.2, -1.0].into_iter().enumerate() {
+            k.add_upper(i, i, 1.0);
+            b.add_upper(i, i, v);
+        }
+        (k, b)
+    }
+
+    #[test]
+    fn sturm_check_rejects_a_factor_that_is_not_the_first() {
+        let (k, b) = diagonal();
+        assert!(sturm_confirms_first(&k, &b, 2.0, 1.0e-6, 1.0e-12));
+        // The second factor, or a value between factors, is refused.
+        assert!(!sturm_confirms_first(&k, &b, 5.0, 1.0e-6, 1.0e-12));
+        assert!(!sturm_confirms_first(&k, &b, 3.0, 1.0e-6, 1.0e-12));
+        assert!(!sturm_confirms_first(&k, &b, 1.0, 1.0e-6, 1.0e-12));
+        assert!(!sturm_confirms_first(&k, &b, -1.0, 1.0e-6, 1.0e-12));
+    }
+
+    #[test]
+    fn shift_separates_the_first_positive_factor_from_a_closer_negative_one() {
+        let (k, b) = diagonal();
+        let outcome = buckling(
+            &k,
+            &b,
+            &BucklingSettings::default(),
+            1.0e-12,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(outcome.state, BucklingState::Converged);
+        assert!(outcome.sturm_check_passed);
+        assert!((outcome.positive[0].0 - 2.0).abs() < 1.0e-8);
+        // Without any compression there is no critical factor, never "no compression".
+        let mut tension = SymmetricTriplets::new(3);
+        for i in 0..3 {
+            tension.add_upper(i, i, -1.0);
+        }
+        let outcome = buckling(
+            &k,
+            &tension,
+            &BucklingSettings::default(),
+            1.0e-12,
+            &AtomicBool::new(false),
+        );
+        assert_eq!(outcome.state, BucklingState::NoCriticalFactor);
+    }
 }
