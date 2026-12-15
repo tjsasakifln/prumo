@@ -1,7 +1,8 @@
 //! Painel "Análise linear" (PRU-021/022/023/024). Executa pelo serviço do
 //! hospedeiro em segundo plano; mostra estado, equilíbrio, condicionamento,
 //! diagnósticos, malha de cascas, pontos singulares, estudo de malha,
-//! vínculos, diafragmas e condensação.
+//! vínculos, diafragmas e condensação; ações transferidas e livro de
+//! balanço de cargas (PRU-025).
 use crate::UiAction;
 use egui::{Color32, RichText};
 use prumo_domain::Project;
@@ -23,6 +24,8 @@ pub struct AnalysisRequest {
     pub mesh_study: bool,
     /// Verdadeiro: barras de apoio ligadas à malha pela seção (PRU-024).
     pub section_connection: bool,
+    /// Ações transferidas (contrato `LoadModelOptions` do serviço, PRU-025).
+    pub loads: Value,
 }
 
 #[derive(Default)]
@@ -44,6 +47,12 @@ pub struct AnalysisPanel {
     /// Último estudo de malha (`MeshStudyReport`) em JSON.
     pub study: Option<Value>,
     pub study_current: bool,
+    /// Peso próprio automático pela densidade do material.
+    pub self_weight: bool,
+    /// Sobrecarga uniforme (kPa) em todas as superfícies analíticas; vazio = nenhuma.
+    pub live_load: String,
+    /// Ações a rastrear até os apoios, separadas por vírgula.
+    pub trace: String,
 }
 
 fn number(value: &Value) -> Option<f64> {
@@ -53,7 +62,7 @@ fn number(value: &Value) -> Option<f64> {
 impl AnalysisPanel {
     pub fn show(&mut self, ui: &mut egui::Ui, project: &Project, actions: &mut Vec<UiAction>) {
         ui.collapsing("Análise linear", |ui| {
-            ui.label("Análise estática linear de pórticos e treliças, num processo separado, com a soma das ações nodais como caso único. Em qualificação: não dimensiona, não verifica normas e não libera emissão.");
+            ui.label("Análise estática linear de pórticos, treliças e cascas, num processo separado: caso 'acoes' (ações nodais) e casos das ações transferidas (peso próprio, sobrecarga, rastreios). Em qualificação: não dimensiona, não verifica normas e não libera emissão.");
             ui.horizontal(|ui| {
                 ui.label("Formulação");
                 ui.radio_value(&mut self.timoshenko, false, "Euler-Bernoulli");
@@ -84,6 +93,24 @@ impl AnalysisPanel {
                 &mut self.section_connection,
                 "Ligar barras de apoio às cascas pela seção (vínculos rígidos)",
             );
+            ui.separator();
+            ui.label("Ações transferidas pelos elementos analíticos (nunca direto aos apoios).");
+            ui.checkbox(
+                &mut self.self_weight,
+                "Peso próprio automático (densidade do material do projeto, g = 9,80665 m/s²)",
+            );
+            ui.horizontal(|ui| {
+                let label = ui.label("Sobrecarga nas superfícies analíticas (kPa, vazio = nenhuma)");
+                ui.text_edit_singleline(&mut self.live_load).labelled_by(label.id);
+            });
+            ui.horizontal(|ui| {
+                let label = ui.label("Rastrear ações (identificadores separados por vírgula)");
+                ui.text_edit_singleline(&mut self.trace).labelled_by(label.id);
+            });
+            let loads = loads_request(project, self.self_weight, &self.live_load, &self.trace);
+            if let Err(message) = &loads {
+                ui.colored_label(Color32::LIGHT_RED, message);
+            }
             let size = self.mesh_size.trim().replace(',', ".");
             let mesh_size_m = if size.is_empty() {
                 Ok(None)
@@ -110,7 +137,7 @@ impl AnalysisPanel {
                         actions.push(UiAction::CancelAnalysis);
                     }
                 });
-            } else if let Ok(mesh_size_m) = mesh_size_m {
+            } else if let (Ok(mesh_size_m), Ok(loads)) = (mesh_size_m, loads) {
                 let justification = self.justification.trim();
                 let request = |mesh_study, condensed_nodes: Vec<uuid::Uuid>| AnalysisRequest {
                     expected_revision: project.revision,
@@ -121,6 +148,7 @@ impl AnalysisPanel {
                     mesh_study,
                     condensed_nodes,
                     section_connection: self.section_connection,
+                    loads: loads.clone(),
                 };
                 let condensed = condensed_nodes(project, &self.condensed);
                 let mut clicked = None;
@@ -176,6 +204,16 @@ impl AnalysisPanel {
             ));
             if let Some(note) = report["record_note"].as_str() {
                 ui.small(note);
+            }
+            for warning in report["translation_warnings"].as_array().into_iter().flatten() {
+                ui.colored_label(
+                    Color32::YELLOW,
+                    format!(
+                        "Aviso {}: {}",
+                        warning["code"].as_str().unwrap_or(""),
+                        warning["message"].as_str().unwrap_or("")
+                    ),
+                );
             }
             for issue in report["translation_issues"].as_array().into_iter().flatten() {
                 ui.label(
@@ -295,6 +333,7 @@ impl AnalysisPanel {
                 });
             }
             show_shells(ui, report, result);
+            show_ledger(ui, project, &report["load_balance"], self.current);
             ui.collapsing("Diagnósticos do motor", |ui| {
                 for diagnostic in result["diagnostics"].as_array().into_iter().flatten() {
                     ui.label(format!(
@@ -307,6 +346,165 @@ impl AnalysisPanel {
             });
         });
     }
+}
+
+/// Monta o pedido de ações transferidas a partir dos controles do painel.
+pub fn loads_request(
+    project: &Project,
+    self_weight: bool,
+    live_load_kpa: &str,
+    trace: &str,
+) -> Result<Value, String> {
+    let mut loads = serde_json::Map::new();
+    if self_weight {
+        loads.insert("self_weight".into(), serde_json::json!({}));
+    }
+    let text = live_load_kpa.trim().replace(',', ".");
+    if !text.is_empty() {
+        let kpa = text
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0e4)
+            .ok_or("Sobrecarga inválida: informe kPa positivo.")?;
+        let mut area = Vec::new();
+        for object in &project.objects {
+            let Ok(Some(record)) = prumo_domain::surfaces::metadata(object) else {
+                continue;
+            };
+            if record.surface.role != prumo_domain::model::PhysicalRole::AnalyticalSource
+                || record.region.is_none()
+            {
+                continue;
+            }
+            area.push(serde_json::json!({
+                "id": format!("sobrecarga_{}", area.len() + 1),
+                "case_id": "sobrecarga",
+                "origin": "sobrecarga uniforme",
+                "surface_id": object.id,
+                "pressure_pa": kpa * 1.0e3,
+                "direction": [0.0, 0.0, -1.0],
+            }));
+        }
+        if area.is_empty() {
+            return Err("Não há superfície analítica para receber a sobrecarga.".into());
+        }
+        loads.insert("area_loads".into(), Value::Array(area));
+    }
+    let traced: Vec<Value> = trace
+        .split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| Value::String(t.to_owned()))
+        .collect();
+    if !traced.is_empty() {
+        loads.insert("trace".into(), Value::Array(traced));
+    }
+    Ok(Value::Object(loads))
+}
+
+fn component_name(ledger: &Value, id: &str) -> String {
+    ledger["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| c["id"] == id)
+        .and_then(|c| c["name"].as_str())
+        .map_or_else(|| id.to_owned(), str::to_owned)
+}
+
+/// Livro de balanço: fechamento por caso, origem e pavimento; parcelas dos
+/// apoios; caminho das ações rastreadas.
+fn show_ledger(ui: &mut egui::Ui, project: &Project, ledger: &Value, current: bool) {
+    if !ledger.is_object() {
+        return;
+    }
+    ui.collapsing("Livro de balanço de cargas", |ui| {
+        let status = ledger["status"].as_str().unwrap_or("");
+        ui.colored_label(
+            if status == "closed" { Color32::LIGHT_GREEN } else { Color32::LIGHT_RED },
+            match status {
+                "closed" => "Balanço fechado em todos os casos e pavimentos dentro da tolerância.",
+                "not_closed" => "Balanço NÃO fechado: veja os casos marcados.",
+                _ => "Sem resultado resolvido: nada foi fechado nem aprovado.",
+            },
+        );
+        if !current {
+            ui.colored_label(Color32::YELLOW, "Livro obsoleto: o modelo mudou depois do cálculo.");
+        }
+        ui.small(format!(
+            "Tolerância relativa {:.0e}; momentos em relação a ({:.3}; {:.3}; {:.3}) m. Não libera dimensionamento.",
+            number(&ledger["tolerance"]).unwrap_or(f64::NAN),
+            number(&ledger["reference_m"][0]).unwrap_or(f64::NAN),
+            number(&ledger["reference_m"][1]).unwrap_or(f64::NAN),
+            number(&ledger["reference_m"][2]).unwrap_or(f64::NAN),
+        ));
+        for case in ledger["cases"].as_array().into_iter().flatten() {
+            let id = case["case"].as_str().unwrap_or("");
+            ui.label(format!(
+                "Caso {id}: aplicado Fz {:.4e} N, reações Fz {:.4e} N, erro {:.2e} ({})",
+                number(&case["applied_force_n"][2]).unwrap_or(f64::NAN),
+                number(&case["reactions_force_n"][2]).unwrap_or(f64::NAN),
+                number(&case["relative_error"]).unwrap_or(f64::NAN),
+                if case["passed"] == true { "fechado" } else { "não fechado" }
+            ));
+            ui.collapsing(format!("Detalhes do caso {id}"), |ui| {
+                for origin in case["by_origin"].as_array().into_iter().flatten() {
+                    ui.label(format!(
+                        "Origem {}: Fz {:.4e} N",
+                        origin["origin"].as_str().unwrap_or(""),
+                        number(&origin["force_n"][2]).unwrap_or(f64::NAN)
+                    ));
+                }
+                for storey in case["storeys"].as_array().into_iter().flatten() {
+                    ui.label(format!(
+                        "Pavimento {}: próprio Fz {:.4e} N, acumulado {:.4e} N, reações {:.4e} N, transmitido abaixo {:.4e} N, erro {:.2e}",
+                        storey["name"].as_str().unwrap_or(""),
+                        number(&storey["own_applied_force_n"][2]).unwrap_or(f64::NAN),
+                        number(&storey["applied_force_n"][2]).unwrap_or(f64::NAN),
+                        number(&storey["reactions_force_n"][2]).unwrap_or(f64::NAN),
+                        number(&storey["transmitted_below_force_n"][2]).unwrap_or(f64::NAN),
+                        number(&storey["relative_error"]).unwrap_or(f64::NAN),
+                    ));
+                }
+                for support in case["supports"].as_array().into_iter().flatten() {
+                    ui.label(format!(
+                        "Apoio {}: Fz {:.4e} N, parcela {:.2}%",
+                        node_name(project, support["node"].as_str().unwrap_or("")),
+                        number(&support["reaction_force_n"][2]).unwrap_or(f64::NAN),
+                        100.0 * number(&support["share"]).unwrap_or(f64::NAN)
+                    ));
+                }
+            });
+        }
+        for trace in ledger["traces"].as_array().into_iter().flatten() {
+            let path: Vec<String> = trace["path"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|id| component_name(ledger, id))
+                .collect();
+            let supports: Vec<String> = trace["supports"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|id| node_name(project, id))
+                .collect();
+            ui.label(format!(
+                "Caminho de {}: {} -> apoios {} ({})",
+                trace["load_id"].as_str().unwrap_or(""),
+                path.join(" -> "),
+                supports.join(", "),
+                if trace["closed"] == true { "fechado" } else { "não fechado" }
+            ));
+        }
+        ui.collapsing("Regras de distribuição", |ui| {
+            for rule in ledger["rules"].as_array().into_iter().flatten() {
+                ui.small(rule.as_str().unwrap_or(""));
+            }
+        });
+    });
 }
 
 /// Resolve os nomes digitados para identidades de nós analíticos.

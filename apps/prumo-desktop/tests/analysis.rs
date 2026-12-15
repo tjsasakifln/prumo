@@ -447,3 +447,88 @@ fn section_connection_and_condensation_are_driven_by_real_widgets() {
             .is_some()
     );
 }
+
+const LIVE_LABEL: &str = "Sobrecarga nas superfícies analíticas (kPa, vazio = nenhuma)";
+const TRACE_LABEL: &str = "Rastrear ações (identificadores separados por vírgula)";
+
+/// PRU-025: peso próprio e rastreio pelos widgets reais, livro de balanço
+/// exibido, mesmo serviço do MCP.
+#[test]
+fn ledger_panel_shows_self_weight_and_the_traced_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("ledger.prumo");
+    let (host, _, _) = cantilever(&path);
+    let action = host.read().unwrap().model.actions[0].id;
+    drop(host);
+    let mut desktop = Desktop::new(path.clone());
+    {
+        let mut harness = Harness::builder()
+            .with_size(eframe::egui::vec2(1400.0, 6000.0))
+            .build_ui(|ui| desktop.render(ui));
+        harness.get_by_label("Análise linear").click();
+        harness.run();
+        // Sobrecarga sem superfície analítica: recusa no painel, sem botão.
+        harness.get_by_label(LIVE_LABEL).click();
+        harness.run();
+        harness.get_by_label(LIVE_LABEL).type_text("2");
+        harness.run();
+        assert!(
+            harness
+                .query_by_label("Não há superfície analítica para receber a sobrecarga.")
+                .is_some()
+        );
+        assert!(harness.query_by_label("Executar análise linear").is_none());
+        harness.key_press(eframe::egui::Key::Backspace);
+        harness.run();
+        harness
+            .get_by_label(
+                "Peso próprio automático (densidade do material do projeto, g = 9,80665 m/s²)",
+            )
+            .click();
+        harness.run();
+        harness.get_by_label(TRACE_LABEL).click();
+        harness.run();
+        harness
+            .get_by_label(TRACE_LABEL)
+            .type_text(&action.to_string());
+        harness.run();
+        harness.get_by_label("Executar análise linear").click();
+        harness.step();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while harness
+            .query_by_label("Livro de balanço de cargas")
+            .is_none()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+            harness.step();
+        }
+        harness.get_by_label("Livro de balanço de cargas").click();
+        harness.run();
+        assert!(
+            harness
+                .query_by_label(
+                    "Balanço fechado em todos os casos e pavimentos dentro da tolerância."
+                )
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_by_label_contains(&format!("Caminho de {action}: Viga -> apoios"))
+                .is_some()
+        );
+    }
+    let report = desktop.view.analysis.report.clone().unwrap();
+    assert_eq!(report["status"], "solved", "{report}");
+    let ledger = &report["load_balance"];
+    let pp = ledger["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["case"] == "peso_proprio")
+        .unwrap();
+    let expected = 7850.0 * 9.80665 * 0.2 * 0.4 * 4.0;
+    let fz = pp["applied_force_n"][2].as_f64().unwrap();
+    assert!((fz + expected).abs() <= 1e-9 * expected, "{fz}");
+    assert_eq!(report["options"]["loads"]["trace"][0], action.to_string());
+}

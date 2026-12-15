@@ -771,15 +771,15 @@ fn props_at(member: &Member, fraction: f64) -> SectionProperties {
     }
 }
 
-struct MemberModel<'a> {
-    member: &'a Member,
-    start: Vector3<f64>,
-    rotation: Matrix3<f64>,
-    length: f64,
+pub(crate) struct MemberModel<'a> {
+    pub(crate) member: &'a Member,
+    pub(crate) start: Vector3<f64>,
+    pub(crate) rotation: Matrix3<f64>,
+    pub(crate) length: f64,
     /// Element indices of its segments, in order.
-    segments: Vec<usize>,
+    pub(crate) segments: Vec<usize>,
     /// Member-level span actions per case (local axes, whole flexible length).
-    loads: Vec<Vec<SpanLoad>>,
+    pub(crate) loads: Vec<Vec<SpanLoad>>,
 }
 
 fn member_span_loads(
@@ -887,13 +887,13 @@ fn segment_loads(loads: &[SpanLoad], length: f64, x0: f64, x1: f64, last: bool) 
         .collect()
 }
 
-struct Discrete<'a> {
-    positions: Vec<Vector3<f64>>,
-    labels: Vec<String>,
-    user_nodes: usize,
-    elements: Vec<AssembledBar>,
-    shells: Vec<ShellElement>,
-    members: Vec<MemberModel<'a>>,
+pub(crate) struct Discrete<'a> {
+    pub(crate) positions: Vec<Vector3<f64>>,
+    pub(crate) labels: Vec<String>,
+    pub(crate) user_nodes: usize,
+    pub(crate) elements: Vec<AssembledBar>,
+    pub(crate) shells: Vec<ShellElement>,
+    pub(crate) members: Vec<MemberModel<'a>>,
 }
 
 impl Discrete<'_> {
@@ -905,7 +905,7 @@ impl Discrete<'_> {
     }
 }
 
-fn discretize<'a>(
+pub(crate) fn discretize<'a>(
     input: &'a AnalysisInput,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<Discrete<'a>> {

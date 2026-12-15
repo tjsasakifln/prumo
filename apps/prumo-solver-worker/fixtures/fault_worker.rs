@@ -92,6 +92,19 @@ fn main() {
                 out.replace_range(rs..re, &singular);
                 out.replace_range(ss..se, &regular);
             }
+        } else if name.starts_with("tamper_member_forces") {
+            // PRU-025: altera o primeiro esforço de extremidade da última
+            // barra do último caso (um caso de carga transferida ou de
+            // rastreio); reações e deslocamentos ficam intactos.
+            let at = out.rfind("\"end_forces_local\":[[").unwrap() + 21;
+            let end = at + out[at..].find(',').unwrap();
+            out.replace_range(at..end, "12345.0");
+        } else if name.starts_with("tamper_last_reaction") {
+            // PRU-025: retira a reação vertical de um apoio no último caso.
+            let at = out.rfind("\"reactions\":[{").unwrap();
+            let force = at + out[at..].find("\"force_n\":[").unwrap() + 11;
+            let end = force + out[force..].find(']').unwrap();
+            out.replace_range(force..end, "0.0,0.0,0.0");
         } else if name.starts_with("tamper_shell_load") {
             // Retira a contribuição de uma casca: a pressão continua na
             // entrada, mas a reação de um apoio é alterada.

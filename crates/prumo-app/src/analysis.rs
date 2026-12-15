@@ -76,6 +76,12 @@ pub struct LinearAnalysisOptions {
     /// Subsistemas condensados na solução, com recuperação dos internos.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub substructures: Vec<SubstructureRequest>,
+    /// Ações transferidas aos elementos (PRU-025). Vazio: só ações nodais.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::loads::LoadModelOptions::is_empty"
+    )]
+    pub loads: crate::loads::LoadModelOptions,
 }
 
 const fn default_deformation_ratio() -> f64 {
@@ -100,6 +106,7 @@ impl Default for LinearAnalysisOptions {
             diaphragm_max_opening_ratio: DEFAULT_DIAPHRAGM_MAX_OPENING_RATIO,
             substructures: Vec::new(),
             surfaces: crate::shells::SurfaceMeshOptions::default(),
+            loads: crate::loads::LoadModelOptions::default(),
         }
     }
 }
@@ -121,6 +128,11 @@ pub struct Translation {
     pub issues: Vec<TranslationIssue>,
     /// Malhas geradas para as superfícies analíticas.
     pub surfaces: Vec<crate::shells::SurfaceMeshSummary>,
+    /// Avisos que não impedem o cálculo (por exemplo, nó de barra sobre uma
+    /// casca sem ligação declarada).
+    pub warnings: Vec<TranslationIssue>,
+    /// Ações distribuídas e a sua origem (PRU-025).
+    pub(crate) loads: Option<crate::loads::LoadPlan>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -142,8 +154,28 @@ pub struct LinearAnalysisReport {
     pub record_id: Option<Uuid>,
     pub recorded_revision: Option<u64>,
     pub record_note: Option<String>,
+    /// Avisos da tradução que não impedem o cálculo (PRU-025).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub translation_warnings: Vec<TranslationIssue>,
+    /// Livro de balanço de cargas (PRU-025).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_balance: Option<crate::ledger::LoadBalanceReport>,
     /// Sempre falso: análise linear não libera dimensionamento nem emissão.
     pub engineering_release: bool,
+}
+
+/// Livro de balanço com o estado do cálculo de origem.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LastLoadBalance {
+    pub ledger: crate::ledger::LoadBalanceReport,
+    /// Estado do motor no cálculo de origem.
+    pub status: String,
+    /// Falso quando o modelo mudou depois do cálculo: o livro não vale mais.
+    pub current: bool,
+    pub project_revision: u64,
+    pub analysed_revision: u64,
+    pub result_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -512,7 +544,7 @@ pub fn translate_with_cancel(
         shell_singular_radius_m: surface_translation.singular_radius_m,
         ..Default::default()
     };
-    let input = solver::AnalysisInput {
+    let mut input = solver::AnalysisInput {
         schema_version: solver::SCHEMA_VERSION,
         units: solver::UNITS.into(),
         label: format!("{}@{}", project.id, project.revision),
@@ -527,11 +559,21 @@ pub fn translate_with_cancel(
         shells: surface_translation.shells,
         coupling,
     };
+    let plan = crate::loads::translate_loads(
+        project,
+        &options.loads,
+        &mut input,
+        &surface_translation.meshes,
+        &mut sources,
+        &mut issues,
+    )?;
     Ok(Translation {
         input,
         sources,
         issues,
         surfaces: surface_translation.summaries,
+        warnings: plan.warnings.clone(),
+        loads: Some(plan),
     })
 }
 
@@ -826,6 +868,8 @@ impl ProjectService {
             record_id: None,
             recorded_revision: None,
             record_note: None,
+            translation_warnings: translation.warnings.clone(),
+            load_balance: None,
             engineering_release: false,
         };
         if !translation.issues.is_empty() {
@@ -869,6 +913,10 @@ impl ProjectService {
                 "Sessão sem escopo de modelo: o resumo não foi registrado no grafo de dependências; a atualidade é conferida pelo snapshot.".into(),
             );
         }
+        report.load_balance = translation
+            .loads
+            .as_ref()
+            .map(|plan| crate::ledger::build(&translation.input, plan, Some(&result)));
         report.result_sha256 = Some(result_sha256);
         report.result = Some(result);
         self.store_last(&report);
@@ -911,6 +959,26 @@ impl ProjectService {
             current,
             project_revision: project.revision,
         }))
+    }
+
+    /// Livro de balanço de cargas do último cálculo desta sessão, com a
+    /// indicação de atualidade (PRU-025).
+    pub fn last_load_balance(&self) -> Result<Option<LastLoadBalance>, AppError> {
+        let Some(last) = self.last_linear_analysis()? else {
+            return Ok(None);
+        };
+        Ok(last
+            .report
+            .load_balance
+            .clone()
+            .map(|ledger| LastLoadBalance {
+                ledger,
+                status: last.report.status.clone(),
+                current: last.current,
+                project_revision: last.project_revision,
+                analysed_revision: last.report.project_revision,
+                result_sha256: last.report.result_sha256.clone(),
+            }))
     }
 
     fn store_last(&self, report: &LinearAnalysisReport) {

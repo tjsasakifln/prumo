@@ -148,6 +148,9 @@ struct AnalysisArgs {
     /// Malha das superfícies analíticas (cascas). Sem caminhos de arquivo.
     #[serde(default)]
     surfaces: Option<prumo_app::SurfaceMeshOptions>,
+    /// Ações transferidas aos elementos (PRU-025).
+    #[serde(default)]
+    loads: Option<prumo_app::loads::LoadModelOptions>,
 }
 
 impl AnalysisArgs {
@@ -169,6 +172,7 @@ impl AnalysisArgs {
                     .unwrap_or(defaults.diaphragm_max_opening_ratio),
                 substructures: self.substructures,
                 surfaces: self.surfaces.unwrap_or(defaults.surfaces),
+                loads: self.loads.unwrap_or(defaults.loads),
             },
         )
     }
@@ -208,6 +212,7 @@ pub(super) enum Operation {
     AnalysisLast,
     MeshStudy(u64, LinearAnalysisOptions),
     MeshStudyLast,
+    LoadBalance,
 }
 impl Operation {
     pub(super) fn parse(name: &str, args: Value) -> Option<Result<Self, ErrorData>> {
@@ -280,6 +285,7 @@ impl Operation {
             }),
             "prumo.analysis.mesh_study_last" => decode::<Empty>(args).map(|_| Self::MeshStudyLast),
             "prumo.analysis.last" => decode::<Empty>(args).map(|_| Self::AnalysisLast),
+            "prumo.analysis.load_balance" => decode::<Empty>(args).map(|_| Self::LoadBalance),
             _ => return None,
         })
     }
@@ -292,7 +298,8 @@ impl Operation {
             | Self::AnalysisRun(..)
             | Self::AnalysisLast
             | Self::MeshStudy(..)
-            | Self::MeshStudyLast => AccessScope::Calculation,
+            | Self::MeshStudyLast
+            | Self::LoadBalance => AccessScope::Calculation,
             _ => AccessScope::Read,
         }
     }
@@ -358,6 +365,7 @@ impl Operation {
                 serde_json::to_value(service.run_linear_analysis(revision, options, cancel)?)?
             }
             Self::AnalysisLast => serde_json::to_value(service.last_linear_analysis()?)?,
+            Self::LoadBalance => serde_json::to_value(service.last_load_balance()?)?,
             Self::MeshStudy(revision, options) => {
                 serde_json::to_value(service.run_mesh_study(revision, options, cancel)?)?
             }
@@ -371,6 +379,61 @@ impl Operation {
         })
     }
 }
+/// Esquema das ações transferidas (PRU-025). Coordenadas locais da
+/// superfície em metros; forças em N, pressões em Pa, eixos de engenharia.
+fn loads_schema() -> Value {
+    let id = json!({"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"});
+    let label = json!({"type":"string","minLength":1,"maxLength":64});
+    let uuid = json!({"type":"string","format":"uuid"});
+    let vec3 = json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3});
+    let local = json!({"type":"object","additionalProperties":false,
+        "properties":{"x_m":{"type":"number"},"y_m":{"type":"number"}},"required":["x_m","y_m"]});
+    let max = prumo_app::loads::MAX_LOAD_REQUESTS;
+    json!({"type":"object","additionalProperties":false,
+    "description":"Ações transferidas aos elementos analíticos, sempre na posição real. Sem caminhos de arquivo. Cargas sobre abertura, fora do contorno, em superfície não analítica ou fora da barra são recusadas com código.",
+    "properties":{
+        "self_weight":{"type":"object","additionalProperties":false,
+            "description":"Peso próprio de barras e superfícies pela densidade do material do projeto e gravidade padrão 9,80665 m/s²; cada objeto conta uma vez e as sobreposições declaradas são deduzidas.",
+            "properties":{"case_id":id,"direction":vec3}},
+        "area_loads":{"type":"array","maxItems":max,"items":{"type":"object","additionalProperties":false,
+            "properties":{"id":id,"case_id":id,"origin":label,"surface_id":uuid,"pressure_pa":{"type":"number"},
+                "direction":vec3,"region":{"type":"array","minItems":3,"maxItems":prumo_app::loads::MAX_REGION_VERTICES,"items":local}},
+            "required":["id","case_id","surface_id","pressure_pa"]}},
+        "line_loads":{"type":"array","maxItems":max,"items":{"type":"object","additionalProperties":false,
+            "properties":{"id":id,"case_id":id,"origin":label,
+                "target":{"oneOf":[
+                    {"type":"object","additionalProperties":false,"properties":{"surface":{"type":"object","additionalProperties":false,
+                        "properties":{"surface_id":uuid,"start":local,"end":local},"required":["surface_id","start","end"]}},"required":["surface"]},
+                    {"type":"object","additionalProperties":false,"properties":{"member":{"type":"object","additionalProperties":false,
+                        "properties":{"member_id":uuid,"start_m":{"type":"number","minimum":0},"end_m":{"type":"number","minimum":0},"eccentricity_m":vec3},
+                        "required":["member_id","start_m","end_m"]}},"required":["member"]}]},
+                "start_n_per_m":vec3,"end_n_per_m":vec3},
+            "required":["id","case_id","target","start_n_per_m","end_n_per_m"]}},
+        "point_loads":{"type":"array","maxItems":max,"items":{"type":"object","additionalProperties":false,
+            "properties":{"id":id,"case_id":id,"origin":label,
+                "target":{"oneOf":[
+                    {"type":"object","additionalProperties":false,"properties":{"surface":{"type":"object","additionalProperties":false,
+                        "properties":{"surface_id":uuid,"point":local},"required":["surface_id","point"]}},"required":["surface"]},
+                    {"type":"object","additionalProperties":false,"properties":{"member":{"type":"object","additionalProperties":false,
+                        "properties":{"member_id":uuid,"distance_m":{"type":"number","minimum":0},"eccentricity_m":vec3},
+                        "required":["member_id","distance_m"]}},"required":["member"]}]},
+                "force_n":vec3},
+            "required":["id","case_id","target","force_n"]}},
+        "wall_loads":{"type":"array","maxItems":max,"items":{"type":"object","additionalProperties":false,
+            "properties":{"id":id,"case_id":id,"wall_id":uuid,
+                "target":{"oneOf":[
+                    {"type":"object","additionalProperties":false,"properties":{"surface":{"type":"object","additionalProperties":false,
+                        "properties":{"surface_id":uuid},"required":["surface_id"]}},"required":["surface"]},
+                    {"type":"object","additionalProperties":false,"properties":{"member":{"type":"object","additionalProperties":false,
+                        "properties":{"member_id":uuid},"required":["member_id"]}},"required":["member"]}]}},
+            "required":["id","case_id","wall_id","target"]}},
+        "tributary_surfaces":{"type":"array","maxItems":1000,"items":uuid,
+            "description":"Lajes distribuídas por área tributária (bissetrizes), em vez de casca: convexas, sem aberturas, com todas as bordas apoiadas em vigas declaradas."},
+        "trace":{"type":"array","maxItems":prumo_app::loads::MAX_TRACES,"items":{"type":"string","minLength":1,"maxLength":128},
+            "description":"Ações (identificador do pedido, UUID da ação nodal ou 'peso_proprio:<objeto>') calculadas isoladamente e rastreadas até os apoios."}
+    }})
+}
+
 pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
     if !grant.allows(AccessScope::Read) || !grant.all_disciplines() {
         return vec![];
@@ -594,11 +657,12 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
                 "properties":{"name":{"type":"string","minLength":1,"maxLength":128},
                     "node_ids":{"type":"array","minItems":1,"maxItems":50000,"items":{"type":"string","format":"uuid"}}},
                 "required":["name","node_ids"]},
-                "description":"Subsistemas condensados na solução (superelementos); os nós internos são recuperados após a solução do contorno."}
+                "description":"Subsistemas condensados na solução (superelementos); os nós internos são recuperados após a solução do contorno."},
+            "loads":loads_schema()
         });
         result.push(definition(
             "prumo.analysis.run",
-            "Executa a análise estática linear de pórticos, treliças e cascas da revisão informada num processo isolado, com o caso único 'acoes' (soma das ações nodais). Superfícies analíticas viram cascas MITC4 com malha própria (aberturas, pontos obrigatórios nos apoios, refinamento local). Vínculos rígidos, equações de vínculo e diafragmas do modelo entram como restrições exatas (eliminação mestre–escravo, sem penalidade); restrições redundantes, conflitantes ou circulares são recusadas antes do cálculo com nó, grau e vínculo. Diafragma rígido informa centro de rigidez, excentricidade e critério de uso. Subsistemas podem ser condensados com recuperação dos internos. Recusa apoios unilaterais, seções excêntricas, apoios de borda e regiões de espessura ainda não suportadas, com código e entidade. Retorna estado, deslocamentos, reações, esforços, resultantes de casca, forças nos vínculos, energia, qualidade de malha, pontos singulares, equilíbrio e hash. Picos singulares nunca são valores de dimensionamento. Com escopo de modelo registra o resumo no grafo de dependências; não altera o modelo e não libera dimensionamento.",
+            "Executa a análise estática linear de pórticos, treliças e cascas da revisão informada num processo isolado, com o caso 'acoes' (ações nodais) e os casos das ações em 'loads' (peso próprio pela densidade do material, cargas de área, linha, ponto e parede na posição real, lajes por área tributária e ações rastreadas isoladamente), sempre transferidas pelos elementos analíticos e nunca direto aos apoios; devolve o livro de balanço (load_balance) com fechamento por caso, origem e pavimento. Superfícies analíticas viram cascas MITC4 com malha própria (aberturas, pontos obrigatórios nos apoios, refinamento local). Vínculos rígidos, equações de vínculo e diafragmas do modelo entram como restrições exatas (eliminação mestre–escravo, sem penalidade); restrições redundantes, conflitantes ou circulares são recusadas antes do cálculo com nó, grau e vínculo. Diafragma rígido informa centro de rigidez, excentricidade e critério de uso. Subsistemas podem ser condensados com recuperação dos internos. Recusa apoios unilaterais, seções excêntricas, apoios de borda e regiões de espessura ainda não suportadas, com código e entidade. Retorna estado, deslocamentos, reações, esforços, resultantes de casca, forças nos vínculos, energia, qualidade de malha, pontos singulares, equilíbrio e hash. Picos singulares nunca são valores de dimensionamento. Com escopo de modelo registra o resumo no grafo de dependências; não altera o modelo e não libera dimensionamento.",
             analysis_args.clone(),
             &["expected_revision"],
             false,
@@ -613,6 +677,13 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
         result.push(definition(
             "prumo.analysis.mesh_study_last",
             "Consulta o último estudo de malha desta sessão e se ele ainda corresponde ao modelo atual.",
+            json!({}),
+            &[],
+            true,
+        ));
+        result.push(definition(
+            "prumo.analysis.load_balance",
+            "Consulta o livro de balanço de cargas do último cálculo desta sessão: ações por caso, origem e pavimento, reações, fechamento global e por pavimento dentro da tolerância fixada, forças que cada componente troca com vizinhos, apoios e vínculos, e o caminho das ações rastreadas até os apoios. Informa se o livro ainda corresponde ao modelo atual. Não libera dimensionamento.",
             json!({}),
             &[],
             true,

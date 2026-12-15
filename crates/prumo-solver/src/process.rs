@@ -354,6 +354,12 @@ fn verify(
                 "Recuperação de esforços das cascas não confere: {e}."
             ))
         })?;
+        // PRU-025: equilíbrio de cada nó e de cada grupo de vínculos a partir
+        // dos deslocamentos devolvidos, e esforços de extremidade das barras
+        // recalculados; o livro de balanço usa essas forças.
+        crate::load_flow::recheck_load_flow(input, result).map_err(|e| {
+            WorkerError::Protocol(format!("Fluxo de forças do resultado não confere: {e}."))
+        })?;
     }
     Ok(())
 }

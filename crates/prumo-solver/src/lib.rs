@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Prumo linear static engine (PRU-021, PRU-022 and PRU-024).
+//! Prumo linear static engine (PRU-021 to PRU-025).
 //!
 //! Pure Rust, independent of the BIM model: the product translates an immutable
 //! project snapshot into [`AnalysisInput`] and receives an [`AnalysisResult`]
@@ -14,6 +14,7 @@ pub mod convergence;
 pub mod coupling;
 pub mod element;
 pub mod grillage;
+pub mod load_flow;
 pub mod mesh;
 pub mod process;
 pub mod shell;

@@ -844,6 +844,13 @@ impl Desktop {
                 },
                 ..Default::default()
             },
+            loads: match serde_json::from_value(request.loads) {
+                Ok(loads) => loads,
+                Err(error) => {
+                    self.view.report(format!("Ações inválidas: {error}"), true);
+                    return;
+                }
+            },
             ..Default::default()
         };
         let cancel = Arc::new(AtomicBool::new(false));
