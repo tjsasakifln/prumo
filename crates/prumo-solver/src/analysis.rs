@@ -1368,6 +1368,19 @@ fn solve(
     // Exact elimination K* = Tᵀ·K·T; `full_ext` keeps the extended matrix for
     // the constraint forces and the strain energy.
     let full_ext = full;
+    if dependent > 0 {
+        // Estimate K* before assembling it: the extended matrix plus every
+        // product term of Tᵀ·K·T (an upper bound, duplicates not merged).
+        let products = transformation.product_entries(&full_ext);
+        let estimate = (full_ext.nonzeros() as u64)
+            .saturating_add(products)
+            .saturating_mul(crate::condensation::TRIPLET_BYTES);
+        if estimate > settings.max_memory_bytes {
+            result.dofs.estimated_memory_bytes = estimate;
+            diagnostics.push(diagnostic(Severity::Error, "memory_limit_exceeded", format!("A matriz transformada K* = Tᵀ·K·T exigiria cerca de {estimate} bytes ({products} produtos de termos), acima do limite de {} bytes; nada foi montado. Reduza os vínculos com muitos termos ou o tamanho do modelo.", settings.max_memory_bytes)));
+            return AnalysisStatus::LimitExceeded;
+        }
+    }
     let full = if dependent > 0 {
         transformation.matrix(&full_ext)
     } else {
@@ -1566,7 +1579,8 @@ fn solve(
             &kff,
             &groups,
             settings.pivot_tolerance,
-            settings.max_memory_bytes,
+            // The full factor stays alive: only the remaining budget.
+            settings.max_memory_bytes.saturating_sub(memory),
             cancel,
         ) {
             Ok(condensed) => {
@@ -1603,7 +1617,8 @@ fn solve(
                     Severity::Error,
                     "memory_limit_exceeded",
                     format!(
-                        "A condensação exige cerca de {bytes} bytes, acima do limite de {} bytes.",
+                        "A condensação exige cerca de {bytes} bytes (complemento de Schur denso do contorno, perfis e acoplamentos), acima dos {} bytes que restam do limite de {} bytes após a fatoração completa ({memory} bytes). Nada foi alocado; reduza o contorno dos subsistemas.",
+                        settings.max_memory_bytes.saturating_sub(memory),
                         settings.max_memory_bytes
                     ),
                 ));
@@ -2391,6 +2406,249 @@ pub fn recheck_equilibrium(input: &AnalysisInput, result: &AnalysisResult) -> Re
                 "caso '{}': ações aplicadas declaradas diferem das ações da entrada",
                 case.id
             ));
+        }
+    }
+    Ok(())
+}
+
+/// Relative tolerance of the client residual check K·u − F (per row, relative
+/// to the sum of the absolute contributions to that row).
+pub const RESIDUAL_RECHECK_TOLERANCE: f64 = 1.0e-8;
+
+/// Client check of a solved result by the element residual, without any
+/// factorization: from the input and the returned displacements it assembles
+/// K·u − F node by node (elements and equivalent loads, global axes) and
+/// requires, on every active degree,
+/// (K·u − F)ᵢ + Σ c·r (masters) − r (dependents) − reactionᵢ = 0,
+/// where r are the returned constraint forces. It also recomputes the strain
+/// energy ½·uᵀ·K·u (springs included) and compares it with the declared one
+/// and, without imposed displacements, with the external work. The cost is
+/// one pass over the elements (no matrix is stored).
+///
+/// Limitation: members of variable section have interior nodes whose
+/// displacements are not returned; models with them skip this check (the
+/// other client checks still apply).
+pub fn recheck_residual(input: &AnalysisInput, result: &AnalysisResult) -> Result<(), String> {
+    if interior_nodes(input) > 0 {
+        return Ok(());
+    }
+    let mut scratch = Vec::new();
+    let Some(model) = discretize(input, &mut scratch) else {
+        return Err("a entrada não pôde ser discretizada no cliente".into());
+    };
+    let n = model.positions.len();
+    let index: BTreeMap<&str, usize> = input
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, node)| (node.id.as_str(), i))
+        .collect();
+    let plan = if input.coupling.is_empty() {
+        crate::constraints::Plan::default()
+    } else {
+        crate::constraints::plan(input, &index, &mut scratch)
+            .ok_or("os vínculos da entrada são inconsistentes")?
+    };
+    let mut frames = vec![Matrix3::identity(); n];
+    let mut springs = vec![[0.0; 6]; n];
+    for support in &input.supports {
+        let i = index[support.node.as_str()];
+        if let Some(rows) = &support.axes {
+            frames[i] = axes_matrix(rows);
+        }
+        for (dof, c) in support.conditions.iter().enumerate() {
+            if let SupportCondition::Spring { stiffness_si } = c {
+                springs[i][dof] = *stiffness_si;
+            }
+        }
+    }
+    for ((case_index, case), declared) in input.load_cases.iter().enumerate().zip(&result.cases) {
+        let mut u = vec![[0.0; 6]; n];
+        let mut active = vec![[false; 2]; n];
+        for d in &declared.displacements {
+            let Some(&i) = index.get(d.node.as_str()) else {
+                return Err(format!("nó '{}' desconhecido no resultado", d.node));
+            };
+            if let Some(t) = d.translation_m {
+                u[i][..3].copy_from_slice(&t);
+                active[i][0] = true;
+            }
+            if let Some(r) = d.rotation_rad {
+                u[i][3..].copy_from_slice(&r);
+                active[i][1] = true;
+            }
+        }
+        let mut residual = vec![[0.0; 6]; n];
+        let mut weight = vec![[0.0; 6]; n];
+        let mut energy = 0.0;
+        let mut energy_weight = 0.0;
+        for element in model.all_elements() {
+            let nodes = element.nodes();
+            let k = element.stiffness();
+            let f = element.fixed_end_forces(case_index);
+            let mut ue = DVector::zeros(6 * nodes.len());
+            for (a, node) in nodes.iter().enumerate() {
+                for dof in 0..6 {
+                    ue[6 * a + dof] = u[*node][dof];
+                }
+            }
+            for r in 0..ue.len() {
+                let (node, dof) = (nodes[r / 6], r % 6);
+                let mut row = f[r];
+                let mut abs = f[r].abs();
+                for c in 0..ue.len() {
+                    let v = k[(r, c)] * ue[c];
+                    row += v;
+                    abs += v.abs();
+                    energy += 0.5 * ue[r] * v;
+                    energy_weight += 0.5 * (ue[r] * v).abs();
+                }
+                residual[node][dof] += row;
+                weight[node][dof] += abs;
+            }
+        }
+        for i in 0..n {
+            let local = [
+                frames[i] * Vector3::new(u[i][0], u[i][1], u[i][2]),
+                frames[i] * Vector3::new(u[i][3], u[i][4], u[i][5]),
+            ];
+            for dof in 0..6 {
+                let value = local[dof / 3][dof % 3];
+                energy += 0.5 * springs[i][dof] * value * value;
+                energy_weight += 0.5 * springs[i][dof] * value * value;
+            }
+        }
+        let mut subtract = |i: usize, values: [f64; 6]| {
+            for dof in 0..6 {
+                residual[i][dof] -= values[dof];
+                weight[i][dof] += values[dof].abs();
+            }
+        };
+        for load in &case.loads {
+            if let Load::Nodal {
+                node,
+                force_n,
+                moment_nm,
+            } = load
+            {
+                let [fx, fy, fz] = *force_n;
+                let [mx, my, mz] = *moment_nm;
+                subtract(index[node.as_str()], [fx, fy, fz, mx, my, mz]);
+            }
+        }
+        for reaction in &declared.reactions {
+            let Some(&i) = index.get(reaction.node.as_str()) else {
+                return Err(format!("reação no nó desconhecido '{}'", reaction.node));
+            };
+            let [fx, fy, fz] = reaction.force_n;
+            let [mx, my, mz] = reaction.moment_nm;
+            subtract(i, [fx, fy, fz, mx, my, mz]);
+        }
+        // Constraint forces: exactly one entry per (constraint, dependent
+        // node), non-zero only on dependent degrees.
+        let mut forces: BTreeMap<(&str, &str), [f64; 6]> = BTreeMap::new();
+        for force in &declared.constraint_forces {
+            let [fx, fy, fz] = force.force_n;
+            let [mx, my, mz] = force.moment_nm;
+            let values = [fx, fy, fz, mx, my, mz];
+            if values.iter().any(|v| !v.is_finite())
+                || forces
+                    .insert((force.constraint.as_str(), force.node.as_str()), values)
+                    .is_some()
+            {
+                return Err(format!(
+                    "caso '{}': força de vínculo de '{}' no nó '{}' repetida ou não finita",
+                    case.id, force.constraint, force.node
+                ));
+            }
+        }
+        let mut used: BTreeMap<(&str, &str), [bool; 6]> = BTreeMap::new();
+        for ((node, dof), (constraint, terms)) in &plan.dependents {
+            let key = (constraint.as_str(), model.labels[*node].as_str());
+            let Some(values) = forces.get(&key) else {
+                return Err(format!(
+                    "caso '{}': força de vínculo de '{constraint}' no nó '{}' ausente",
+                    case.id, key.1
+                ));
+            };
+            used.entry(key).or_insert([false; 6])[*dof] = true;
+            let r = values[*dof];
+            residual[*node][*dof] -= r;
+            weight[*node][*dof] += r.abs();
+            for ((master, component), c) in terms {
+                residual[*master][*component] += c * r;
+                weight[*master][*component] += (c * r).abs();
+            }
+        }
+        for (key, values) in &forces {
+            let Some(mask) = used.get(key) else {
+                return Err(format!(
+                    "caso '{}': força de vínculo de '{}' no nó '{}' sem grau dependente",
+                    case.id, key.0, key.1
+                ));
+            };
+            if values.iter().zip(mask).any(|(v, m)| !m && *v != 0.0) {
+                return Err(format!(
+                    "caso '{}': força de vínculo de '{}' no nó '{}' em grau independente",
+                    case.id, key.0, key.1
+                ));
+            }
+        }
+        let largest = |group: usize| {
+            weight
+                .iter()
+                .flat_map(|w| w[3 * group..3 * group + 3].iter().copied())
+                .fold(0.0_f64, f64::max)
+        };
+        let floor = [largest(0), largest(1)].map(|w| 1.0e-12 * w);
+        for i in 0..n {
+            for dof in 0..6 {
+                if !active[i][dof / 3] {
+                    continue;
+                }
+                let tolerance = RESIDUAL_RECHECK_TOLERANCE * weight[i][dof] + floor[dof / 3];
+                if residual[i][dof].is_nan() || residual[i][dof].abs() > tolerance {
+                    return Err(format!(
+                        "caso '{}': K·u − F recalculado no nó '{}', grau {}, deixa resíduo {:.3e} (tolerância {:.3e}); deslocamentos, reações ou forças de vínculo não conferem",
+                        case.id, model.labels[i], DOF_LABELS[dof], residual[i][dof], tolerance
+                    ));
+                }
+            }
+        }
+        let close = |a: f64, b: f64| {
+            (a - b).abs() <= RESIDUAL_RECHECK_TOLERANCE * energy_weight.max(a.abs()).max(b.abs())
+        };
+        match declared.strain_energy_j {
+            Some(declared_energy) if close(declared_energy, energy) => {}
+            _ => {
+                return Err(format!(
+                    "caso '{}': energia de deformação declarada difere de ½·uᵀ·K·u recalculada ({energy:.6e} J)",
+                    case.id
+                ));
+            }
+        }
+        let imposed = case
+            .loads
+            .iter()
+            .any(|l| matches!(l, Load::SupportDisplacement { value, .. } if *value != 0.0));
+        if !imposed && !close(declared.external_work_j, energy) {
+            return Err(format!(
+                "caso '{}': trabalho externo declarado {:.6e} J difere da energia {energy:.6e} J sem deslocamento imposto",
+                case.id, declared.external_work_j
+            ));
+        }
+        match (
+            declared.condensed_work_j,
+            input.coupling.substructures.is_empty(),
+        ) {
+            (None, true) => {}
+            (Some(work), false) if close(work, declared.external_work_j) => {}
+            _ => {
+                return Err(format!(
+                    "caso '{}': trabalho do sistema condensado ausente, indevido ou diferente do trabalho externo",
+                    case.id
+                ));
+            }
         }
     }
     Ok(())

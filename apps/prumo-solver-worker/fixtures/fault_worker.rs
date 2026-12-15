@@ -42,6 +42,54 @@ fn main() {
             let start = out.find(key).unwrap() + key.len();
             let end = start + out[start..].find(',').unwrap();
             out.replace_range(start..end, "1.0e-2");
+        } else if name.starts_with("tamper_drop_warning") {
+            // Deletes the distortion warning of a flexible floor.
+            let code = out
+                .find("\"code\":\"rigid_hypothesis_would_hide_deformation\"")
+                .unwrap();
+            let start = out[..code].rfind('{').unwrap();
+            let end = object_end(&out, start);
+            if out[end..].starts_with(',') {
+                out.replace_range(start..end + 1, "");
+            } else {
+                out.replace_range(start - 1..end, "");
+            }
+        } else if name.starts_with("tamper_constraint_force") {
+            // Doubles the first component (ux, dependent) of the first
+            // constraint force; displacements and reactions are untouched.
+            let at = out.find("\"constraint_forces\":[{").unwrap();
+            let start = at + out[at..].find("\"force_n\":[").unwrap() + 11;
+            let end = start + out[start..].find(',').unwrap();
+            let value: f64 = out[start..end].parse().unwrap();
+            out.replace_range(start..end, &format!("{:?}", 2.0 * value + 1.0));
+        } else if name.starts_with("tamper_coupling_none") {
+            // Removes the coupling report.
+            let at = out.find("\"coupling\":{").unwrap();
+            let start = at + 11;
+            let end = object_end(&out, start);
+            out.replace_range(start..end, "null");
+        } else if name.starts_with("tamper_rigid_move") {
+            // Moves master and every node of the floor by the same rigid
+            // translation: constraints and global equilibrium still hold.
+            for node in ["M", "T1", "T2", "T3"] {
+                let key = format!("\"node\":\"{node}\",\"translation_m\":[");
+                let start = out.find(&key).unwrap() + key.len();
+                let end = start + out[start..].find(',').unwrap();
+                let value: f64 = out[start..end].parse().unwrap();
+                out.replace_range(start..end, &format!("{:?}", value + 1.0e-3));
+            }
+        } else if name.starts_with("tamper_null") {
+            // Declares the translations of a dependent node inactive.
+            let key = "\"node\":\"T2\",\"translation_m\":";
+            let start = out.find(key).unwrap() + key.len();
+            let end = start + out[start..].find(']').unwrap() + 1;
+            out.replace_range(start..end, "null");
+        } else if name.starts_with("tamper_energy") {
+            let key = "\"strain_energy_j\":";
+            let start = out.find(key).unwrap() + key.len();
+            let end = start + out[start..].find([',', '}']).unwrap();
+            let value: f64 = out[start..end].parse().unwrap();
+            out.replace_range(start..end, &format!("{:?}", 1.5 * value));
         } else if name.starts_with("tamper_shell_peak") {
             // Libera um pico de casca para dimensionamento.
             out = out.replacen(
@@ -140,4 +188,23 @@ fn main() {
     loop {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+}
+
+/// Index just after the JSON object that opens at `start` (no braces inside
+/// strings in the worker answer).
+fn object_end(out: &str, start: usize) -> usize {
+    let mut depth = 0;
+    for (k, c) in out[start..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return start + k + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("objeto JSON sem fechamento");
 }

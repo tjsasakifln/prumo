@@ -635,6 +635,9 @@ fn show_shells(ui: &mut egui::Ui, report: &Value, result: &Value) {
                 link["shape"].as_str().unwrap_or(""),
                 link["linked_nodes"],
             ));
+            for note in link["notes"].as_array().into_iter().flatten() {
+                ui.label(format!("Aviso da ligação: {}", note.as_str().unwrap_or("")));
+            }
         }
         draw_mesh(ui, surface);
     }

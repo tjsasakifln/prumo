@@ -573,9 +573,33 @@ fn semirigid_diaphragm_uses_the_slab_shells_and_refuses_nodes_outside_them() {
             .iter()
             .any(|d| d.code == "semirigid_diaphragm_hypothesis")
     );
-    // Um nó fora das cascas (base do pilar): recusado pelo motor com o nó.
+    // A base do pilar está em outro nível: o domínio recusa o diafragma na
+    // edição (plano horizontal), sem gravar.
     let mut nodes = tops.to_vec();
     nodes.push(base);
+    let before = host.read().unwrap().revision;
+    let edit_value: ModelEdit = serde_json::from_value(json!({"edit":"edit_mechanics","command":{"operation":"put_diaphragm","id":diaphragm,
+        "diaphragm":{"name":"Pavimento 1","kind":"semi_rigid","master_node_id":master,"node_ids":nodes,
+        "slab":null,"mass_centre":null,"justification":"Laje modelada em cascas."}}}))
+    .unwrap();
+    let error = host.edit_model(before, edit_value).unwrap_err();
+    assert!(
+        format!("{error}").contains("plano horizontal XY"),
+        "{error}"
+    );
+    assert_eq!(host.read().unwrap().revision, before);
+    // Um nó no mesmo nível, mas fora das cascas: recusado pelo motor com o nó.
+    let outside = edit(
+        &host,
+        json!({"edit":"add_analytical_node","name":"Fora da laje","position":{"values":[6.0,0.0,HEIGHT],"unit":"metre"}}),
+    )
+    .model
+    .analytical_nodes
+    .last()
+    .unwrap()
+    .id;
+    let mut nodes = tops.to_vec();
+    nodes.push(outside);
     put(&host, nodes);
     let revision = host.read().unwrap().revision;
     let report = host
@@ -590,7 +614,7 @@ fn semirigid_diaphragm_uses_the_slab_shells_and_refuses_nodes_outside_them() {
         .iter()
         .find(|d| d.code == "semirigid_diaphragm_requires_shells")
         .unwrap();
-    assert_eq!(refused.node.as_deref(), Some(base.to_string().as_str()));
+    assert_eq!(refused.node.as_deref(), Some(outside.to_string().as_str()));
 }
 
 fn recorded_status(host: &ProjectService, record: Uuid) -> String {
@@ -691,4 +715,177 @@ fn review_refusals_for_mesh_options_formulation_and_cancellation() {
             .is_err()
     );
     assert_eq!(host.read().unwrap().revision, revision);
+}
+
+/// Laje quadrada `size` x `size` m sobre pilares (x, y, lado da seção) de
+/// 3 m; `above`: lado da seção de um pilar que continua acima do primeiro,
+/// ligado ao mesmo nó do topo.
+fn columns_slab(host: &ProjectService, size: f64, columns: &[(f64, f64, f64)], above: Option<f64>) {
+    host.create("Ligação pela seção", prumo_domain::LengthUnit::Metre)
+        .unwrap();
+    let project = edit(
+        host,
+        json!({"edit":"add_material","material":{"name":"Concreto de ensaio","family":"concrete",
+        "elastic_modulus":{"value":E_GPA,"unit":"gigapascal"},"density":{"value":2500,"unit":"kilogram_per_cubic_metre"},"poisson_ratio":0.2}}),
+    );
+    let material = project.model.materials[0].id;
+    let section = |side: f64| {
+        let id = Uuid::new_v4();
+        edit(
+            host,
+            json!({"edit":"put_catalog_entry","entry":{"id":id,"revision":1,"name":format!("Pilar {side}"),
+            "source":{"publisher":"Prumo ensaio","reference":"Dimensões independentes","edition":"1","revision":"1","data_license":"Dado original","original_record":null},
+            "applicability":[],"customization":null,"payload":{"kind":"section","shape":{"kind":"rectangle","width_m":side,"height_m":side}}}}),
+        );
+        id
+    };
+    let point = |x: f64, y: f64, z: f64| json!({"point":"coordinates","position":{"values":[x,y,z],"unit":"metre"}});
+    let member = |name: String, start: Value, end: Value, side: f64, connections: Value| {
+        let id = Uuid::new_v4();
+        let section = section(side);
+        edit(
+            host,
+            json!({"edit":"edit_framing","command":{"operation":"put_member","id":id,"input":{
+            "name":name,"kind":"column","path":{"kind":"straight","start":start,"end":end},
+            "material_id":material,"sections":[{"fraction":0,"section_id":section}],"variation":"constant","alignment":"centroid",
+            "eccentricity":{"values":[0,0,0],"unit":"metre"},"roll_degrees":0,"connections":connections}}}),
+        );
+        id
+    };
+    let mut supports = Vec::new();
+    for (k, (x, y, side)) in columns.iter().enumerate() {
+        let id = member(
+            format!("P{k}"),
+            point(*x, *y, 0.0),
+            point(*x, *y, HEIGHT),
+            *side,
+            json!([null, null]),
+        );
+        supports.push(json!({"object_id":id,"point":{"x_m":x,"y_m":y}}));
+    }
+    if let Some(side) = above {
+        let (x, y, _) = columns[0];
+        let top = host
+            .read()
+            .unwrap()
+            .model
+            .analytical_nodes
+            .iter()
+            .find(|n| n.position_m.as_array() == [x, y, HEIGHT])
+            .unwrap()
+            .id;
+        member(
+            "Lance superior".into(),
+            point(x, y, HEIGHT),
+            point(x, y, 2.0 * HEIGHT),
+            side,
+            json!([top, null]),
+        );
+    }
+    let outline = [[0.0, 0.0], [size, 0.0], [size, size], [0.0, size]];
+    let surface = json!({"name":"Laje","role":"analytical_source","material_id":material,
+        "frame":{"origin_m":[0.0,0.0,HEIGHT],"u":[1.0,0.0,0.0],"v":[0.0,1.0,0.0]},"kind":{"kind":"solid_slab"},
+        "outline":outline.iter().map(|c| json!({"x_m":c[0],"y_m":c[1]})).collect::<Vec<_>>(),
+        "openings":[],"thickness_m":0.2,"regions":[],"supports":supports,"edge_conditions":[]});
+    edit(
+        host,
+        json!({"edit":"edit_surfaces","command":{"action":"create","surface":surface}}),
+    );
+}
+
+fn section_issues(
+    host: &ProjectService,
+) -> (String, Vec<String>, Vec<prumo_app::SurfaceMeshSummary>) {
+    let revision = host.read().unwrap().revision;
+    let mut options = section_options(0);
+    options.surfaces.target_size_m = Some(0.25);
+    let report = host
+        .run_linear_analysis(revision, options, &AtomicBool::new(false))
+        .unwrap();
+    let codes = report
+        .translation_issues
+        .iter()
+        .map(|i| format!("{} {}", i.code, i.message))
+        .collect();
+    (report.status, codes, report.surfaces)
+}
+
+/// Revisão da ligação pela seção: cada situação ambígua tem recusa própria
+/// antes do cálculo, citando as peças; a seção parcialmente fora da laje é
+/// aceita com aviso no resumo.
+#[test]
+fn ambiguous_section_links_are_refused_before_solving() {
+    let has = |issues: &[String], code: &str| issues.iter().any(|i| i.starts_with(code));
+    // Nó de outro pilar dentro da seção (pilares a 0,1 m, seção 0,3 m).
+    let directory = tempfile::tempdir().unwrap();
+    let host = service(&directory);
+    columns_slab(&host, 2.0, &[(0.8, 1.0, 0.3), (0.9, 1.0, 0.3)], None);
+    let (status, issues, _) = section_issues(&host);
+    assert_eq!(status, "refused_by_translation");
+    assert!(
+        has(&issues, "section_link_contains_other_support"),
+        "{issues:#?}"
+    );
+    // Seções sobrepostas sem nó de apoio dentro da outra: nós da malha na
+    // interseção seguiriam dois pilares; a mensagem cita os dois.
+    let directory = tempfile::tempdir().unwrap();
+    let host = service(&directory);
+    columns_slab(&host, 2.0, &[(0.8, 1.0, 0.3), (1.05, 1.0, 0.3)], None);
+    let (status, issues, _) = section_issues(&host);
+    assert_eq!(status, "refused_by_translation");
+    let overlap = issues
+        .iter()
+        .find(|i| i.starts_with("section_link_overlap"))
+        .unwrap_or_else(|| panic!("{issues:#?}"));
+    let project = host.read().unwrap();
+    let names: Vec<String> = project
+        .objects
+        .iter()
+        .filter(|o| o.name.starts_with('P'))
+        .map(|o| o.id.to_string())
+        .collect();
+    assert!(
+        names.iter().all(|id| overlap.contains(id.as_str())),
+        "{overlap}"
+    );
+    drop(project);
+    // Seção maior que a laje inteira.
+    let directory = tempfile::tempdir().unwrap();
+    let host = service(&directory);
+    columns_slab(&host, 0.2, &[(0.1, 0.1, 0.3)], None);
+    let (status, issues, _) = section_issues(&host);
+    assert_eq!(status, "refused_by_translation");
+    assert!(has(&issues, "section_link_covers_surface"), "{issues:#?}");
+    // Pilar que atravessa a laje com mudança de seção (0,3 abaixo, 0,4 acima).
+    let directory = tempfile::tempdir().unwrap();
+    let host = service(&directory);
+    columns_slab(&host, 2.0, &[(1.0, 1.0, 0.3)], Some(0.4));
+    let (status, issues, _) = section_issues(&host);
+    assert_eq!(status, "refused_by_translation");
+    assert!(has(&issues, "section_link_section_change"), "{issues:#?}");
+    // Mesma seção acima e abaixo: aceito, sem aviso.
+    let directory = tempfile::tempdir().unwrap();
+    let host = service(&directory);
+    columns_slab(&host, 2.0, &[(1.0, 1.0, 0.3)], Some(0.3));
+    let (_, issues, surfaces) = section_issues(&host);
+    assert!(
+        !issues.iter().any(|i| i.starts_with("section_link")),
+        "{issues:#?}"
+    );
+    assert!(surfaces[0].section_links[0].notes.is_empty());
+    assert!(surfaces[0].section_links[0].linked_nodes >= 4);
+    // Pilar de canto: três quartos da seção fora da laje, aceito com aviso.
+    let directory = tempfile::tempdir().unwrap();
+    let host = service(&directory);
+    columns_slab(&host, 2.0, &[(0.0, 0.0, 0.3)], None);
+    let (_, issues, surfaces) = section_issues(&host);
+    assert!(
+        !issues.iter().any(|i| i.starts_with("section_link")),
+        "{issues:#?}"
+    );
+    let notes = &surfaces[0].section_links[0].notes;
+    assert!(
+        notes.len() == 1 && notes[0].contains("fora do material"),
+        "{notes:?}"
+    );
 }
