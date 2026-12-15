@@ -5,8 +5,13 @@
 //! for dependent degrees with two definitions (redundant or conflicting),
 //! dependency cycles, conflicts with fixed supports and dependent nodes with
 //! rotated support axes; each problem is reported with constraint, node and
-//! degree. Accepted relations are flattened (chains substituted) and applied by
-//! the transformation u = T·q. No penalty stiffness is ever added.
+//! degree. Accepted relations are flattened (chains substituted); each
+//! flattened relation must then reproduce the six rigid-body motions
+//! (`constraint_not_rigid`) and cannot collapse to u_dep = 0
+//! (`implicit_restraint`), so no hidden support or spring reaches the solver.
+//! Rigid and semi-rigid diaphragms must lie in a horizontal plane
+//! (`diaphragm_not_horizontal`). Accepted relations are applied by the
+//! transformation u = T·q. No penalty stiffness is ever added.
 //!
 //! The functions here work on degrees of freedom of nodes, independently of
 //! the element type, so they serve bars and the surface elements to come.
@@ -28,6 +33,16 @@ pub const SEMIRIGID_DIAPHRAGM_HYPOTHESIS: &str = "Diafragma semirrígido: nenhum
 /// a rigid hypothesis would hide relevant deformation, unless the caller gave
 /// its own limit in `InPlaneProperties::max_deformation_ratio`.
 pub const DEFAULT_DISTORTION_LIMIT: f64 = 0.1;
+/// Largest |Δz| (m) between the master and a node of a rigid or semi-rigid
+/// diaphragm. The diaphragm acts in the horizontal plane XY; a node out of that
+/// plane would receive a relation that is not a rigid motion (rotation about a
+/// horizontal axis would strain it), so it is refused before solving.
+pub const DIAPHRAGM_PLANE_TOLERANCE_M: f64 = 1.0e-6;
+/// Tolerances of the rigid-body check of each flattened relation: relative to
+/// the magnitude of the terms, plus a geometric tolerance (m per rad) for the
+/// rotation modes, equal to the diaphragm plane tolerance.
+pub const RIGID_BODY_RELATIVE_TOLERANCE: f64 = 1.0e-9;
+pub const RIGID_BODY_GEOMETRIC_TOLERANCE_M: f64 = DIAPHRAGM_PLANE_TOLERANCE_M;
 pub const DEEP_BEAM_MODEL: &str = "Laje estimada como viga-parede biapoiada sob carga uniforme no próprio plano: δ = H·(5L³/(384·E·I) + L/(8·G·As)), I = t_ef·B³/12, As = 5/6·t_ef·B, t_ef = t·(1 − aberturas); comparada com a flexibilidade lateral do mestre para a mesma força H.";
 
 fn diagnostic(severity: Severity, code: &str, message: String) -> Diagnostic {
@@ -83,6 +98,11 @@ fn positive(value: f64) -> bool {
 pub fn validate(input: &AnalysisInput, out: &mut Vec<Diagnostic>) {
     let coupling = &input.coupling;
     let nodes: BTreeSet<&str> = input.nodes.iter().map(|n| n.id.as_str()).collect();
+    let elevation: BTreeMap<&str, f64> = input
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.position_m[2]))
+        .collect();
     let shell_nodes: BTreeSet<&str> = input
         .shells
         .iter()
@@ -219,6 +239,17 @@ pub fn validate(input: &AnalysisInput, out: &mut Vec<Diagnostic>) {
                 && (0.0..1.0).contains(&p.max_opening_ratio))
         {
             out.push(error("invalid_diaphragm", id, None, None, format!("Diafragma '{id}': espessura (m), E e G (Pa) positivos; aberturas e limite de aberturas em [0, 1); limite da razão de deformação positivo.")));
+        }
+        if diaphragm.kind != DiaphragmKind::Flexible
+            && let Some(z0) = elevation.get(diaphragm.master_node.as_str())
+        {
+            for node in &diaphragm.nodes {
+                if let Some(z) = elevation.get(node.as_str())
+                    && !((z - z0).abs() <= DIAPHRAGM_PLANE_TOLERANCE_M)
+                {
+                    out.push(error("diaphragm_not_horizontal", id, Some(node), None, format!("Diafragma '{id}': o nó '{node}' está em z = {z} m e o mestre '{}' em z = {z0} m (|Δz| acima de {DIAPHRAGM_PLANE_TOLERANCE_M} m). O diafragma atua só no plano horizontal XY; pavimento inclinado ou nós de níveis diferentes são recusados antes da solução. Separe um diafragma por nível ou use vínculos rígidos completos.", diaphragm.master_node)));
+                }
+            }
         }
         if diaphragm.kind == DiaphragmKind::SemiRigid {
             for node in std::iter::once(&diaphragm.master_node).chain(&diaphragm.nodes) {
@@ -398,6 +429,57 @@ pub struct DiaphragmPlan {
     pub node_indices: Vec<usize>,
 }
 
+const RIGID_BODY_MODES: [&str; 6] = [
+    "translação em X",
+    "translação em Y",
+    "translação em Z",
+    "rotação em torno de X",
+    "rotação em torno de Y",
+    "rotação em torno de Z",
+];
+
+/// Value of degree `dof` at point `p` in rigid-body mode `mode` (unit
+/// translation along an axis, or unit rotation about an axis through `o`).
+fn rigid_mode_value(mode: usize, p: Vector3<f64>, o: Vector3<f64>, dof: usize) -> f64 {
+    if mode < 3 {
+        return if dof == mode { 1.0 } else { 0.0 };
+    }
+    let axis = mode - 3;
+    if dof >= 3 {
+        return if dof - 3 == axis { 1.0 } else { 0.0 };
+    }
+    let mut e = Vector3::zeros();
+    e[axis] = 1.0;
+    e.cross(&(p - o))[dof]
+}
+
+/// First rigid-body mode the relation u_dep = Σ c·u does not reproduce, with
+/// both sides of the relation in that mode. Rotations are taken about the
+/// dependent node, so lever arms enter in metres.
+fn rigid_body_violation(
+    origin: Vector3<f64>,
+    dependent: Key,
+    terms: &[(Key, f64)],
+    position: &dyn Fn(usize) -> Vector3<f64>,
+) -> Option<(usize, f64, f64)> {
+    let weight: f64 = terms.iter().map(|(_, c)| c.abs()).sum();
+    (0..6).find_map(|mode| {
+        let lhs = rigid_mode_value(mode, origin, origin, dependent.1);
+        let mut rhs = 0.0;
+        let mut scale = lhs.abs();
+        for ((node, dof), c) in terms {
+            let v = c * rigid_mode_value(mode, position(*node), origin, *dof);
+            rhs += v;
+            scale += v.abs();
+        }
+        let mut tolerance = RIGID_BODY_RELATIVE_TOLERANCE * (1.0 + scale);
+        if mode >= 3 {
+            tolerance += RIGID_BODY_GEOMETRIC_TOLERANCE_M * (1.0 + weight);
+        }
+        ((lhs - rhs).abs() > tolerance).then_some((mode, lhs, rhs))
+    })
+}
+
 fn merged(terms: &[(Key, f64)]) -> BTreeMap<Key, f64> {
     let mut map = BTreeMap::new();
     for (key, c) in terms {
@@ -416,8 +498,9 @@ fn same(a: &BTreeMap<Key, f64>, b: &BTreeMap<Key, f64>) -> bool {
 
 /// Pre-solve consistency of the constraints. Returns `None` (with error
 /// diagnostics) when any dependent degree is defined twice, a cycle exists, a
-/// dependent degree is fixed by a support or a dependent node has rotated
-/// support axes. Never resolves with inconsistent constraints.
+/// dependent degree is fixed by a support, a dependent node has rotated
+/// support axes, or a flattened relation is empty or not a rigid motion.
+/// Never resolves with inconsistent constraints.
 pub fn plan(
     input: &AnalysisInput,
     index: &BTreeMap<&str, usize>,
@@ -549,6 +632,32 @@ pub fn plan(
         }
         flat.retain(|_, c| *c != 0.0);
         dependents.insert(key, (constraint.clone(), flat.into_iter().collect()));
+    }
+    // Every flattened relation must hold for the six rigid-body motions;
+    // otherwise it strains or restrains the model before any load (hidden
+    // support or spring). Checked before assembly, never after the solve.
+    for (key, (constraint, terms)) in &dependents {
+        let node = label(key.0);
+        let dof = DOF_LABELS[key.1];
+        if terms.is_empty() {
+            failed = true;
+            out.push(error("implicit_restraint", constraint, Some(node), Some(key.1), format!("Após substituir as cadeias de vínculos, o grau {dof} do nó '{node}' (dependente de '{constraint}') fica igual a zero: a combinação equivale a um apoio oculto. Use um apoio explícito ou corrija a equação.")));
+            continue;
+        }
+        let position = |i: usize| Vector3::from(input.nodes[i].position_m);
+        if let Some((mode, lhs, rhs)) =
+            rigid_body_violation(position(key.0), *key, terms, &position)
+        {
+            failed = true;
+            let relation: Vec<String> = terms
+                .iter()
+                .map(|((n, d), c)| format!("{c:+}·{}:{}", label(*n), DOF_LABELS[*d]))
+                .collect();
+            out.push(error("constraint_not_rigid", constraint, Some(node), Some(key.1), format!("A relação final de '{constraint}' para o grau {dof} do nó '{node}' ({dof} = {}) não acompanha o movimento de corpo rígido ({}): o lado dependente vale {lhs:.6e} e o lado independente {rhs:.6e}. Um vínculo assim deforma ou restringe a estrutura sem carga (apoio ou mola oculta) e é recusado antes da solução. Verifique coeficientes, braços de alavanca e posições dos nós.", relation.join(" "), RIGID_BODY_MODES[mode])));
+        }
+    }
+    if failed {
+        return None;
     }
     let diaphragms = input
         .coupling
@@ -762,30 +871,65 @@ pub fn in_plane_distortion(
     }
 }
 
-/// Client-side check of a solved result: the returned displacements satisfy
-/// every relation of the input. It does not trust the worker's elimination.
+/// Client check of the returned kinematics: every relation implied by the
+/// input (raw and flattened, the latter computed here from the input) holds
+/// for the returned displacements. A degree referenced by a relation is
+/// always active, so a missing node or a `None` group there is refused
+/// instead of being read as zero.
 pub fn recheck_kinematics(input: &AnalysisInput, result: &AnalysisResult) -> Result<(), String> {
     let relations = relations(input);
     if relations.is_empty() {
         return Ok(());
     }
+    let index: BTreeMap<&str, usize> = input
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.as_str(), i))
+        .collect();
+    let mut scratch = Vec::new();
+    let Some(plan) = plan(input, &index, &mut scratch) else {
+        return Err(
+            "os vínculos da entrada são inconsistentes e o resultado não poderia existir".into(),
+        );
+    };
+    let flattened: Vec<Relation> = plan
+        .dependents
+        .iter()
+        .map(|((node, dof), (constraint, terms))| Relation {
+            constraint: constraint.clone(),
+            node: input.nodes[*node].id.clone(),
+            dof: *dof,
+            terms: terms
+                .iter()
+                .map(|((n, d), c)| (input.nodes[*n].id.clone(), *d, *c))
+                .collect(),
+        })
+        .collect();
     for case in &result.cases {
-        let values: BTreeMap<&str, [f64; 6]> = case
+        let values: BTreeMap<&str, [Option<f64>; 6]> = case
             .displacements
             .iter()
             .map(|d| {
-                let t = d.translation_m.unwrap_or([0.0; 3]);
-                let r = d.rotation_rad.unwrap_or([0.0; 3]);
+                let t = d.translation_m.map(|t| t.map(Some)).unwrap_or([None; 3]);
+                let r = d.rotation_rad.map(|r| r.map(Some)).unwrap_or([None; 3]);
                 (d.node.as_str(), [t[0], t[1], t[2], r[0], r[1], r[2]])
             })
             .collect();
-        let value = |node: &str, dof: usize| values.get(node).map_or(0.0, |v| v[dof]);
-        for relation in &relations {
-            let lhs = value(&relation.node, relation.dof);
+        let value = |node: &str, dof: usize, constraint: &str| -> Result<f64, String> {
+            values.get(node).and_then(|v| v[dof]).ok_or_else(|| {
+                format!(
+                    "caso '{}': o grau {} do nó '{node}', usado por '{constraint}', está ausente ou inativo no resultado",
+                    case.id, DOF_LABELS[dof]
+                )
+            })
+        };
+        for relation in flattened.iter().chain(&relations) {
+            let lhs = value(&relation.node, relation.dof, &relation.constraint)?;
             let mut rhs = 0.0;
             let mut scale = lhs.abs();
             for (node, dof, c) in &relation.terms {
-                let term = c * value(node, *dof);
+                let term = c * value(node, *dof, &relation.constraint)?;
                 rhs += term;
                 scale += term.abs();
             }
@@ -795,6 +939,238 @@ pub fn recheck_kinematics(input: &AnalysisInput, result: &AnalysisResult) -> Res
                     case.id, DOF_LABELS[relation.dof], relation.node, relation.constraint
                 ));
             }
+        }
+    }
+    Ok(())
+}
+
+/// Client check of the coupling report and of the diaphragm diagnostics of a
+/// solved result, recomputed from the input and the returned displacements:
+/// presence and shape of the report, the fields that do not need the
+/// factorization (geometric and mass centres, eccentricity from the declared
+/// rigidity centre, the in-plane criterion against its own ratios), the
+/// in-plane distortion of flexible and semi-rigid floors and the warnings or
+/// information messages that must accompany each diaphragm and case. The
+/// rigidity centre itself needs the master flexibility (a factorization) and
+/// is only checked for presence, finiteness and consistency.
+pub fn recheck_coupling(input: &AnalysisInput, result: &AnalysisResult) -> Result<(), String> {
+    let coupling = &input.coupling;
+    let Some(report) = &result.coupling else {
+        return if coupling.is_empty() {
+            Ok(())
+        } else {
+            Err("a entrada tem vínculos e o relatório de vínculos está ausente".into())
+        };
+    };
+    if coupling.is_empty() {
+        return Err("relatório de vínculos sem vínculos na entrada".into());
+    }
+    let index: BTreeMap<&str, usize> = input
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.as_str(), i))
+        .collect();
+    let mut expected_diagnostics = Vec::new();
+    let Some(plan) = plan(input, &index, &mut expected_diagnostics) else {
+        return Err("os vínculos da entrada são inconsistentes".into());
+    };
+    if report.dependent_dofs != plan.dependents.len() {
+        return Err(format!(
+            "{} graus dependentes declarados, {} esperados",
+            report.dependent_dofs,
+            plan.dependents.len()
+        ));
+    }
+    let substructures: Vec<&str> = report.substructures.iter().map(|s| s.id.as_str()).collect();
+    let declared: Vec<&str> = coupling
+        .substructures
+        .iter()
+        .map(|s| s.id.as_str())
+        .collect();
+    if substructures != declared
+        || report.retained_equations.is_some() == coupling.substructures.is_empty()
+    {
+        return Err("subsistemas condensados do relatório".into());
+    }
+    if report.diaphragms.len() != plan.diaphragms.len() {
+        return Err("número de diafragmas do relatório".into());
+    }
+    let count = |code: &str, id: &str| {
+        result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == code && d.constraint.as_deref() == Some(id))
+            .count()
+    };
+    let near =
+        |a: f64, b: f64| (a - b).abs() <= KINEMATIC_TOLERANCE * a.abs().max(b.abs()).max(1.0);
+    for (d, declared) in plan.diaphragms.iter().zip(&report.diaphragms) {
+        let id = d.id.as_str();
+        let wrong = |what: &str| Err(format!("diafragma '{id}': {what} não confere"));
+        let input_diaphragm = coupling.diaphragms.iter().find(|x| x.id == d.id);
+        let master = input.nodes[d.master].position_m.into();
+        let mut scratch = Vec::new();
+        let expected = report_diaphragm(d, master, None, &mut scratch);
+        if declared.id != expected.id
+            || declared.kind != expected.kind
+            || declared.master_node != expected.master_node
+            || declared.nodes != expected.nodes
+            || declared.dependent_dofs != expected.dependent_dofs
+            || declared.hypothesis != expected.hypothesis
+            || declared.mass_centre_m != expected.mass_centre_m
+            || !declared
+                .geometric_centre_m
+                .iter()
+                .zip(&expected.geometric_centre_m)
+                .all(|(a, b)| near(*a, *b))
+        {
+            return wrong("identidade, tipo, nós ou centros");
+        }
+        // Rigidity centre: only for a rigid floor; finite; eccentricity
+        // consistent with it and the mass centre.
+        match (d.kind, declared.rigidity_centre_m) {
+            (DiaphragmKind::Rigid, Some(r)) if r.iter().all(|v| v.is_finite()) => {}
+            (DiaphragmKind::Rigid, None) => {
+                let master_free = !input.supports.iter().any(|s| s.node == d.master_label);
+                if master_free {
+                    return wrong("centro de rigidez ausente com mestre livre");
+                }
+            }
+            (DiaphragmKind::Rigid, Some(_)) => return wrong("centro de rigidez não finito"),
+            (_, Some(_)) => return wrong("centro de rigidez de diafragma não rígido"),
+            (_, None) => {}
+        }
+        let eccentricity = match (d.mass_centre, declared.rigidity_centre_m) {
+            (Some(m), Some(r)) => Some([m[0] - r[0], m[1] - r[1]]),
+            _ => None,
+        };
+        match (eccentricity, declared.eccentricity_m) {
+            (None, None) => {}
+            (Some(a), Some(b)) if near(a[0], b[0]) && near(a[1], b[1]) => {}
+            _ => return wrong("excentricidade"),
+        }
+        // In-plane criterion of a rigid floor.
+        let in_plane = input_diaphragm.and_then(|x| x.in_plane.as_ref());
+        let unverified = count("rigid_diaphragm_unverified", id);
+        match (&declared.in_plane_check, in_plane, d.kind) {
+            (None, _, DiaphragmKind::Rigid) if unverified == 1 => {}
+            (None, _, DiaphragmKind::Flexible | DiaphragmKind::SemiRigid) if unverified == 0 => {}
+            (Some(check), Some(p), DiaphragmKind::Rigid) if unverified == 0 => {
+                let deformation_ok = check.deformation_ratio_x <= p.max_deformation_ratio
+                    && check.deformation_ratio_y <= p.max_deformation_ratio;
+                let openings_ok = p.opening_ratio <= p.max_opening_ratio;
+                if check.deformation_ratio_x.is_nan()
+                    || check.deformation_ratio_y.is_nan()
+                    || check.deformation_ratio_x < 0.0
+                    || check.deformation_ratio_y < 0.0
+                    || check.max_deformation_ratio != p.max_deformation_ratio
+                    || check.opening_ratio != p.opening_ratio
+                    || check.max_opening_ratio != p.max_opening_ratio
+                    || check.model != DEEP_BEAM_MODEL
+                    || check.passed != (deformation_ok && openings_ok)
+                    || count("rigid_diaphragm_deformation_relevant", id)
+                        != usize::from(!deformation_ok)
+                    || count("rigid_diaphragm_large_openings", id) != usize::from(!openings_ok)
+                {
+                    return wrong("critério de uso no plano ou seus avisos");
+                }
+            }
+            _ => return wrong("critério de uso no plano ou aviso de hipótese não verificada"),
+        }
+        let hypothesis_code = match d.kind {
+            DiaphragmKind::Rigid => "rigid_diaphragm_hypothesis",
+            DiaphragmKind::Flexible => "flexible_diaphragm_hypothesis",
+            DiaphragmKind::SemiRigid => "semirigid_diaphragm_hypothesis",
+        };
+        if count(hypothesis_code, id) != 1 {
+            return wrong("registro da hipótese");
+        }
+        // In-plane distortion, recomputed from the returned displacements.
+        if d.kind == DiaphragmKind::Rigid {
+            if !declared.in_plane_distortion.is_empty()
+                || count("in_plane_distortion", id)
+                    + count("rigid_hypothesis_would_hide_deformation", id)
+                    != 0
+            {
+                return wrong("distorção no plano de diafragma rígido");
+            }
+            continue;
+        }
+        if declared.in_plane_distortion.len() != result.cases.len() {
+            return wrong("distorção no plano por caso");
+        }
+        let limit = in_plane.map_or(DEFAULT_DISTORTION_LIMIT, |p| p.max_deformation_ratio);
+        let points: Vec<Vector3<f64>> = d
+            .node_indices
+            .iter()
+            .map(|i| Vector3::from(input.nodes[*i].position_m))
+            .collect();
+        let (mut warnings, mut notes) = (0, 0);
+        for (case, distortion) in result.cases.iter().zip(&declared.in_plane_distortion) {
+            let moved = d
+                .node_indices
+                .iter()
+                .map(|i| {
+                    let node = input.nodes[*i].id.as_str();
+                    case.displacements
+                        .iter()
+                        .find(|x| x.node == node)
+                        // An inactive translation group (isolated node of a
+                        // flexible floor) is zero, as in the solver.
+                        .map(|x| x.translation_m.map_or([0.0; 2], |t| [t[0], t[1]]))
+                        .ok_or_else(|| format!("diafragma '{id}': deslocamento do nó '{node}' ausente no caso '{}'", case.id))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let expected = in_plane_distortion(&case.id, &points, &moved);
+            let scale = expected.max_in_plane_displacement_m.max(f64::MIN_POSITIVE);
+            let length = |a: f64, b: f64| (a - b).abs() <= KINEMATIC_TOLERANCE * scale;
+            if distortion.case != expected.case
+                || !length(
+                    distortion.max_in_plane_displacement_m,
+                    expected.max_in_plane_displacement_m,
+                )
+                || !length(
+                    distortion.max_deviation_from_rigid_m,
+                    expected.max_deviation_from_rigid_m,
+                )
+                || !length(
+                    distortion.rigid_translation_m[0],
+                    expected.rigid_translation_m[0],
+                )
+                || !length(
+                    distortion.rigid_translation_m[1],
+                    expected.rigid_translation_m[1],
+                )
+                || !(distortion.ratio - expected.ratio).abs().le(&1.0e-6)
+                || !(distortion.rigid_rotation_rad - expected.rigid_rotation_rad)
+                    .abs()
+                    .le(&(KINEMATIC_TOLERANCE
+                        * expected.rigid_rotation_rad.abs().max(f64::MIN_POSITIVE)
+                        + 1.0e-12 * scale))
+            {
+                return wrong(&format!("distorção no plano do caso '{}'", case.id));
+            }
+            let code = if expected.ratio > limit {
+                warnings += 1;
+                "rigid_hypothesis_would_hide_deformation"
+            } else {
+                notes += 1;
+                "in_plane_distortion"
+            };
+            let prefix = format!("Caso '{}', diafragma '{id}'", case.id);
+            if !result.diagnostics.iter().any(|x| {
+                x.code == code
+                    && x.constraint.as_deref() == Some(id)
+                    && x.message.starts_with(&prefix)
+            }) {
+                return wrong(&format!("aviso '{code}' do caso '{}'", case.id));
+            }
+        }
+        if count("rigid_hypothesis_would_hide_deformation", id) != warnings
+            || count("in_plane_distortion", id) != notes
+        {
+            return wrong("número de avisos de distorção no plano");
         }
     }
     Ok(())
@@ -817,6 +1193,28 @@ impl Transformation {
         } else {
             std::borrow::Cow::Borrowed(&self.dependent[r - self.independent])
         }
+    }
+
+    /// Upper bound of the triplets produced by `matrix` (before merging),
+    /// counted without allocating: used to refuse K* above the memory limit
+    /// before it is assembled.
+    pub fn product_entries(&self, full: &crate::sparse::SymmetricTriplets) -> u64 {
+        let len = |r: usize| {
+            if r < self.independent {
+                1
+            } else {
+                self.dependent[r - self.independent].len() as u64
+            }
+        };
+        full.entries()
+            .map(|(r, c, _)| {
+                if r == c {
+                    len(r) * (len(r) + 1) / 2
+                } else {
+                    len(r) * len(c)
+                }
+            })
+            .fold(0u64, u64::saturating_add)
     }
 
     /// K* = Tᵀ·K·T for a symmetric matrix stored as its upper triangle.

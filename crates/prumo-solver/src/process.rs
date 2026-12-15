@@ -347,6 +347,16 @@ fn verify(
         crate::constraints::recheck_kinematics(input, result).map_err(|e| {
             WorkerError::Protocol(format!("Vínculos do resultado não conferem: {e}."))
         })?;
+        // Coupling report, diaphragm distortion and its warnings, recomputed
+        // from the input and the returned displacements (PRU-024, review M2).
+        crate::constraints::recheck_coupling(input, result).map_err(|e| {
+            WorkerError::Protocol(format!("Relatório de vínculos não confere: {e}."))
+        })?;
+        // Element residual K·u − F with reactions and constraint forces, and
+        // the strain energy, recomputed without factorization.
+        crate::analysis::recheck_residual(input, result).map_err(|e| {
+            WorkerError::Protocol(format!("Resíduo recalculado no cliente não confere: {e}."))
+        })?;
         // Shell resultants, singular zones and peaks are recomputed here from
         // the returned displacements; the worker is not trusted for them.
         crate::analysis::recheck_shells(input, result).map_err(|e| {

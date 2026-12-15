@@ -262,3 +262,78 @@ fn answer_violating_a_constraint_is_refused_by_the_client() {
     }
     directory.close().unwrap();
 }
+
+fn tampered(mode: &str, model: &AnalysisInput) -> String {
+    let (directory, path) = fault_binary(mode);
+    std::fs::write(
+        directory.path().join("real_worker_path"),
+        worker().to_str().unwrap(),
+    )
+    .unwrap();
+    let outcome = process::run_worker(
+        &path,
+        model,
+        &AtomicBool::new(false),
+        WorkerLimits::default(),
+    );
+    directory.close().unwrap();
+    match outcome {
+        Err(WorkerError::Protocol(message)) => message,
+        other => panic!("{mode}: {other:?}"),
+    }
+}
+
+/// Flexible floor loaded at one column top: the floor distorts far beyond the
+/// default limit, so the solver must warn that a rigid hypothesis would hide it.
+fn flexible_floor() -> AnalysisInput {
+    let mut model = floor();
+    model.coupling.diaphragms[0].kind = DiaphragmKind::Flexible;
+    model.nodes.retain(|n| n.id != "M");
+    model.coupling.diaphragms[0].master_node = "T1".into();
+    model.coupling.diaphragms[0].nodes = vec!["T2".into(), "T3".into()];
+    model.load_cases[0].loads = vec![Load::Nodal {
+        node: "T1".into(),
+        force_n: [1.0e4, 0.0, 0.0],
+        moment_nm: [0.0; 3],
+    }];
+    model
+}
+
+/// Review M2: the client recomputes the coupling report, the distortion
+/// warnings, the element residual with reactions and constraint forces, and
+/// the energy. Each tampered answer below keeps the declared `passed` flags,
+/// the global equilibrium and the constraint kinematics intact, and is still
+/// refused.
+#[test]
+fn tampered_coupling_answers_are_refused_by_the_client() {
+    // The honest answers pass every client check.
+    let honest = run(&flexible_floor()).unwrap();
+    assert!(
+        honest
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "rigid_hypothesis_would_hide_deformation"),
+        "{:#?}",
+        honest.diagnostics
+    );
+    assert_eq!(run(&floor()).unwrap().status, AnalysisStatus::Solved);
+    let message = tampered("tamper_drop_warning", &flexible_floor());
+    assert!(
+        message.contains("Relatório de vínculos") && message.contains("rigid_hypothesis"),
+        "{message}"
+    );
+    let message = tampered("tamper_constraint_force", &floor());
+    assert!(message.contains("Resíduo recalculado"), "{message}");
+    let message = tampered("tamper_coupling_none", &floor());
+    assert!(
+        message.contains("relatório de vínculos está ausente"),
+        "{message}"
+    );
+    let message = tampered("tamper_rigid_move", &floor());
+    assert!(
+        message.contains("Resíduo recalculado") && message.contains("K·u"),
+        "{message}"
+    );
+    let message = tampered("tamper_energy", &floor());
+    assert!(message.contains("energia de deformação"), "{message}");
+}
