@@ -27,18 +27,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicBool;
 
 pub const NONLINEAR_METHOD: &str = "Incremental-iterativo, Newton-Raphson completo com tangente consistente; controle de carga ou de deslocamento (sistema aumentado); bissecção do incremento declarada; LDL^T em perfil sem pivotamento, admitindo pivôs negativos (contados)";
-pub const MAX_LAWS: usize = 1_000;
-pub const MAX_SECTIONS: usize = 1_000;
+pub use prumo_mechanics::limits::MAX_LAWS;
+pub use prumo_mechanics::limits::MAX_SECTIONS;
 pub const MAX_PATHS: usize = 100;
 pub const MAX_STAGES: usize = 1_000;
-pub const MAX_ELEMENTS_PER_MEMBER: u32 = 1_000;
-pub const MAX_INTEGRATION_POINTS: u32 = 5;
+pub use prumo_mechanics::limits::MAX_ELEMENTS_PER_MEMBER;
+pub use prumo_mechanics::limits::MAX_INTEGRATION_POINTS;
 /// Material points (fibers × integration points × elements) held in memory.
 pub const MAX_STATE_POINTS: usize = 5_000_000;
 /// Reported stage states (stages × (integration points of the fiber
 /// members + springs)), bounded before anything is allocated (review A4).
 pub const MAX_REPORTED_STATES: u64 = 2_000_000;
-pub const MAX_SOURCE_CHARACTERS: usize = 2_000;
+pub use prumo_mechanics::limits::MAX_SOURCE_CHARACTERS;
 pub(crate) const DOF_LABELS: [&str; 6] = ["ux", "uy", "uz", "rx", "ry", "rz"];
 pub(crate) const MAX_MODE_COMPONENTS: usize = 12;
 
@@ -637,15 +637,25 @@ pub fn validate_physical(input: &AnalysisInput, model: &PhysicalModel) -> Vec<Di
             continue;
         };
         let truss = member.behavior == MemberBehavior::Truss;
-        if !(1..=MAX_ELEMENTS_PER_MEMBER).contains(&nm.elements)
-            || !((if truss { 1 } else { 2 })..=MAX_INTEGRATION_POINTS)
-                .contains(&nm.integration_points)
-        {
-            out.push(located("invalid_nonlinear_discretization", format!("Barra '{}': 1 a {MAX_ELEMENTS_PER_MEMBER} subelementos e 2 a {MAX_INTEGRATION_POINTS} pontos de Gauss (1 admitido em treliça).", nm.member)));
-            continue;
+        let released = member
+            .releases
+            .iter()
+            .flatten()
+            .any(|c| *c != EndCondition::Continuous);
+        let errors = prumo_mechanics::limits::fiber_member_errors(
+            truss,
+            nm.elements,
+            nm.integration_points,
+            released,
+        );
+        let invalid = errors
+            .iter()
+            .any(|(code, _)| *code == "invalid_nonlinear_discretization");
+        for (code, message) in errors {
+            out.push(located(code, format!("Barra '{}': {message}", nm.member)));
         }
-        if truss && nm.elements > 1 {
-            out.push(located("truss_subdivision_mechanism", format!("Barra '{}': treliça subdividida teria nós internos sem rigidez transversal (mecanismo); use um subelemento ou nós do modelo.", nm.member)));
+        if invalid {
+            continue;
         }
         if member.formulation != Formulation::EulerBernoulli {
             out.push(located("nonlinear_member_requires_euler_bernoulli", format!("Barra '{}': o elemento de fibras é de Euler-Bernoulli; Timoshenko não linear ainda não existe.", nm.member)));
@@ -658,14 +668,6 @@ pub fn validate_physical(input: &AnalysisInput, model: &PhysicalModel) -> Vec<Di
                     nm.member
                 ),
             ));
-        }
-        if member
-            .releases
-            .iter()
-            .flatten()
-            .any(|c| *c != EndCondition::Continuous)
-        {
-            out.push(located("nonlinear_member_release_pending", format!("Barra '{}': liberações e molas de extremidade em barra de fibras ainda não são suportadas; declare a ligação por mola não linear ou outra barra.", nm.member)));
         }
         if let Some((a, b)) = flexible_length(input, member) {
             let length = (b - a).norm() / f64::from(nm.elements);

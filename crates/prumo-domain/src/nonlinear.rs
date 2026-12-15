@@ -15,17 +15,17 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-pub use prumo_solver::constitutive::{
+pub use prumo_mechanics::constitutive::{
     HardeningRule, LawModel, LawQuantity, ResistedSense, TensionSoftening,
 };
-pub use prumo_solver::fiber::{FiberPatch, FiberPoint};
+pub use prumo_mechanics::fiber::{FiberPatch, FiberPoint};
 
 /// Limites do motor repetidos aqui para recusar antes de gravar.
-pub const MAX_ELEMENTS_PER_MEMBER: u32 = prumo_solver::nonlinear::MAX_ELEMENTS_PER_MEMBER;
-pub const MAX_INTEGRATION_POINTS: u32 = prumo_solver::nonlinear::MAX_INTEGRATION_POINTS;
-pub const MAX_SOURCE_CHARACTERS: usize = prumo_solver::nonlinear::MAX_SOURCE_CHARACTERS;
-pub const MAX_LAWS: usize = prumo_solver::nonlinear::MAX_LAWS;
-pub const MAX_SECTIONS: usize = prumo_solver::nonlinear::MAX_SECTIONS;
+pub const MAX_ELEMENTS_PER_MEMBER: u32 = prumo_mechanics::limits::MAX_ELEMENTS_PER_MEMBER;
+pub const MAX_INTEGRATION_POINTS: u32 = prumo_mechanics::limits::MAX_INTEGRATION_POINTS;
+pub const MAX_SOURCE_CHARACTERS: usize = prumo_mechanics::limits::MAX_SOURCE_CHARACTERS;
+pub const MAX_LAWS: usize = prumo_mechanics::limits::MAX_LAWS;
+pub const MAX_SECTIONS: usize = prumo_mechanics::limits::MAX_SECTIONS;
 
 fn invalid(message: impl Into<String>) -> DomainError {
     DomainError::InvalidModel(message.into())
@@ -107,8 +107,8 @@ pub struct NonlinearSpring {
 
 impl ConstitutiveLaw {
     /// Lei no contrato do motor, identificada pelo UUID do projeto.
-    pub fn to_solver(&self) -> prumo_solver::constitutive::UniaxialLaw {
-        prumo_solver::constitutive::UniaxialLaw {
+    pub fn to_solver(&self) -> prumo_mechanics::constitutive::UniaxialLaw {
+        prumo_mechanics::constitutive::UniaxialLaw {
             id: self.id.to_string(),
             quantity: self.spec.quantity,
             model: self.spec.model.clone(),
@@ -118,8 +118,8 @@ impl ConstitutiveLaw {
 }
 
 impl FiberSectionDefinition {
-    pub fn to_solver(&self) -> prumo_solver::fiber::FiberSection {
-        prumo_solver::fiber::FiberSection {
+    pub fn to_solver(&self) -> prumo_mechanics::fiber::FiberSection {
+        prumo_mechanics::fiber::FiberSection {
             id: self.id.to_string(),
             patches: self.spec.patches.clone(),
             points: self.spec.points.clone(),
@@ -227,12 +227,20 @@ pub(crate) fn validate(project: &Project, state: &MechanicsState) -> Result<(), 
         if !sections.contains(&m.section_id) {
             return Err(invalid(format!("{context}: seção de fibras inexistente.")));
         }
-        if !(1..=MAX_ELEMENTS_PER_MEMBER).contains(&m.elements)
-            || !(1..=MAX_INTEGRATION_POINTS).contains(&m.integration_points)
+        // The same checks and codes as the engine (prumo-mechanics).
+        let truss = crate::framing::analytical_behavior(project, m.member_id)?
+            == crate::framing::MemberBehavior::AxialOnly;
+        let released = state.releases.iter().any(|r| r.spec.member_id == m.member_id);
+        if let Some((code, message)) = prumo_mechanics::limits::fiber_member_errors(
+            truss,
+            m.elements,
+            m.integration_points,
+            released,
+        )
+        .into_iter()
+        .next()
         {
-            return Err(invalid(format!(
-                "{context}: de 1 a {MAX_ELEMENTS_PER_MEMBER} subelementos e de 1 a {MAX_INTEGRATION_POINTS} pontos de integração."
-            )));
+            return Err(invalid(format!("{context} [{code}]: {message}")));
         }
         if !members.insert(m.member_id) {
             return Err(invalid(format!(

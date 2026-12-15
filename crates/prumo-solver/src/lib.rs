@@ -9,15 +9,14 @@
 //! limited analyses never carry results, and no result approves a design
 //! (`engineering_release` is always false).
 pub mod analysis;
+pub use prumo_mechanics::{constitutive, fiber};
 pub mod condensation;
-pub mod constitutive;
 pub mod constraints;
 pub mod contract;
 pub mod convergence;
 pub mod corotational;
 pub mod coupling;
 pub mod element;
-pub mod fiber;
 pub mod geometric;
 pub mod grillage;
 pub mod mesh;
