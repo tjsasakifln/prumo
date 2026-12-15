@@ -265,15 +265,29 @@ fn verify(
     {
         return mismatch("Contrato, unidades, motor, tolerâncias ou estado de liberação");
     }
+    // Nonlinear analysis (PRU-027): one result per stage of each load path,
+    // identified as "path/stage"; load cases are never results by themselves.
+    let expected_ids: Vec<String> = match &input.nonlinear {
+        Some(model) => model
+            .paths
+            .iter()
+            .flat_map(|p| p.stages.iter().map(move |s| format!("{}/{}", p.id, s.id)))
+            .collect(),
+        None => input.load_cases.iter().map(|c| c.id.clone()).collect(),
+    };
+    let linear_only_status = matches!(
+        result.status,
+        AnalysisStatus::NotConverged | AnalysisStatus::OutsideDomain
+    ) && input.nonlinear.is_none();
     let consistent = if result.status == AnalysisStatus::Solved {
-        result.cases.len() == input.load_cases.len()
+        result.cases.len() == expected_ids.len()
             && result
                 .cases
                 .iter()
-                .zip(&input.load_cases)
-                .all(|(r, c)| r.id == c.id && r.equilibrium.passed)
+                .zip(&expected_ids)
+                .all(|(r, id)| r.id == *id && r.equilibrium.passed)
     } else {
-        result.cases.is_empty()
+        result.cases.is_empty() && !linear_only_status
     };
     if !consistent {
         return mismatch("Conteúdo do resultado e estado declarado");
@@ -287,8 +301,12 @@ fn verify(
         let nodes: std::collections::BTreeSet<&str> =
             input.nodes.iter().map(|n| n.id.as_str()).collect();
         // Reactions belong to supports only: constraint forces are internal.
-        let supported: std::collections::BTreeSet<&str> =
+        let mut supported: std::collections::BTreeSet<&str> =
             input.supports.iter().map(|s| s.node.as_str()).collect();
+        // Nonlinear springs to the ground also react (PRU-027).
+        if let Some(model) = &input.nonlinear {
+            supported.extend(model.springs.iter().map(|s| s.node.as_str()));
+        }
         let members: Vec<&str> = input.members.iter().map(|m| m.id.as_str()).collect();
         for case in &result.cases {
             let displaced: Vec<&str> = case.displacements.iter().map(|d| d.node.as_str()).collect();
@@ -340,9 +358,11 @@ fn verify(
             return mismatch("Relatório de malha de cascas");
         }
         // The declared equilibrium is not trusted: recompute it here.
-        crate::analysis::recheck_equilibrium(input, result).map_err(|e| {
-            WorkerError::Protocol(format!("Equilíbrio do resultado não confere: {e}."))
-        })?;
+        if input.nonlinear.is_none() {
+            crate::analysis::recheck_equilibrium(input, result).map_err(|e| {
+                WorkerError::Protocol(format!("Equilíbrio do resultado não confere: {e}."))
+            })?;
+        }
         // The returned displacements must satisfy every constraint (PRU-024).
         crate::constraints::recheck_kinematics(input, result).map_err(|e| {
             WorkerError::Protocol(format!("Vínculos do resultado não conferem: {e}."))
@@ -355,5 +375,12 @@ fn verify(
             ))
         })?;
     }
+    // Nonlinear analysis (PRU-027): every converged step is replayed from
+    // the input, also when the analysis did not converge, so a declared
+    // convergence, a hidden path dependence or a non-converged path reported
+    // as solved are refused.
+    crate::nonlinear::recheck(input, result).map_err(|e| {
+        WorkerError::Protocol(format!("Análise não linear do resultado não confere: {e}."))
+    })?;
     Ok(())
 }

@@ -1414,14 +1414,45 @@ fn rc_cantilever(load: f64) -> AnalysisInput {
     // Armadura tracionada (face −y sob momento negativo da ponta? A carga
     // para −y traciona a fibra +y junto ao engaste): barras nas duas faces.
     for y in [h / 2.0 - 0.05, -(h / 2.0 - 0.05)] {
-        section.points.push(FiberPoint { law: "aço".into(), y_m: y, z_m: 0.0, area_m2: 8.0e-4 });
+        section.points.push(FiberPoint {
+            law: "aço".into(),
+            y_m: y,
+            z_m: 0.0,
+            area_m2: 8.0e-4,
+        });
     }
     let mut nl = model(
-        vec![concrete("concreto", FT, TensionSoftening::FractureEnergy { fracture_energy_n_per_m: 100.0 }), law("aço", LawQuantity::StressStrain, LawModel::Bilinear { modulus_si: E, yield_si: 500.0e6, hardening_modulus_si: 0.0, rule: HardeningRule::Kinematic, max_abs_strain_si: Some(0.01) })],
+        vec![
+            concrete(
+                "concreto",
+                FT,
+                TensionSoftening::FractureEnergy {
+                    fracture_energy_n_per_m: 100.0,
+                },
+            ),
+            law(
+                "aço",
+                LawQuantity::StressStrain,
+                LawModel::Bilinear {
+                    modulus_si: E,
+                    yield_si: 500.0e6,
+                    hardening_modulus_si: 0.0,
+                    rule: HardeningRule::Kinematic,
+                    max_abs_strain_si: Some(0.01),
+                },
+            ),
+        ],
         vec![section],
         vec![nl_member("AB", "ca", 10, 3)],
     );
-    nl.paths = vec![path("p", vec![stage("carga", &[("P", load)], 10), stage("descarga", &[("P", 0.0)], 5), stage("recarga", &[("P", load)], 5)])];
+    nl.paths = vec![path(
+        "p",
+        vec![
+            stage("carga", &[("P", load)], 10),
+            stage("descarga", &[("P", 0.0)], 5),
+            stage("recarga", &[("P", load)], 5),
+        ],
+    )];
     with_nonlinear(base, nl)
 }
 
@@ -1434,19 +1465,40 @@ fn cracked_member_reports_reduced_stiffness_and_secant_unloading() {
     let state = &report.states[0];
     let root = &state.members[0].points[0];
     let tip = state.members[0].points.last().unwrap();
-    assert!(root.inelastic_fibers > 0 && root.flexural_tangent_ratio_z < 0.5, "seção do engaste fissurada: {root:?}");
-    assert!(tip.flexural_tangent_ratio_z > 0.99, "seção da ponta íntegra: {tip:?}");
+    assert!(
+        root.inelastic_fibers > 0 && root.flexural_tangent_ratio_z < 0.5,
+        "seção do engaste fissurada: {root:?}"
+    );
+    assert!(
+        tip.flexural_tangent_ratio_z > 0.99,
+        "seção da ponta íntegra: {tip:?}"
+    );
     // Descarga pela secante, sem deformação plástica (aço elástico): volta à
     // origem; a recarga refaz o mesmo estado (rigidez fissurada secante).
     let d = |k: usize| displacement(&result, k, "B")[1];
-    assert!(d(1).abs() <= 1.0e-9 * d(0).abs(), "descarga {} de {}", d(1), d(0));
+    assert!(
+        d(1).abs() <= 1.0e-9 * d(0).abs(),
+        "descarga {} de {}",
+        d(1),
+        d(0)
+    );
     assert!(close(d(2), d(0), 1.0e-8));
     assert!(report.paths[0].path_dependent);
     // A lei e os parâmetros usados constam do resultado, com a origem.
     assert_eq!(report.laws.len(), 2);
-    assert!(report.laws.iter().all(|l| !l.law.source.is_empty() && !l.unloading_rule.is_empty()));
+    assert!(
+        report
+            .laws
+            .iter()
+            .all(|l| !l.law.source.is_empty() && !l.unloading_rule.is_empty())
+    );
     assert_eq!(report.members[0].characteristic_lengths_m.len(), 3);
-    assert!(report.hypotheses.iter().any(|h| h.contains("Pequenos deslocamentos")));
+    assert!(
+        report
+            .hypotheses
+            .iter()
+            .any(|h| h.contains("Pequenos deslocamentos"))
+    );
 }
 
 // ---------------------------------------------- estudos de seção no motor ---
@@ -1455,9 +1507,18 @@ fn cracked_member_reports_reduced_stiffness_and_secant_unloading() {
 fn section_study_runs_inside_the_analysis_and_is_rechecked() {
     let (b, h) = (0.2, 0.5);
     // O contrato exige um caso de carga, mesmo sem caminho.
-    let base = input(vec![node("A", [0.0; 3])], vec![], vec![], vec![case("vazio", vec![])]);
+    let base = input(
+        vec![node("A", [0.0; 3])],
+        vec![],
+        vec![],
+        vec![case("vazio", vec![])],
+    );
     let ky = 2.0 * FY / (E * h);
-    let mut nl = model(vec![steel("aço", 0.0)], vec![rectangle("ret", "aço", b, h, 400)], vec![]);
+    let mut nl = model(
+        vec![steel("aço", 0.0)],
+        vec![rectangle("ret", "aço", b, h, 400)],
+        vec![],
+    );
     nl.section_studies.push(SectionStudy {
         id: "mk".into(),
         section: "ret".into(),
@@ -1471,49 +1532,93 @@ fn section_study_runs_inside_the_analysis_and_is_rechecked() {
     let study = &result.nonlinear.as_ref().unwrap().section_studies[0];
     assert!(study.complete);
     let last = study.points.last().unwrap();
-    assert!((last.moment_nm - rectangle_moment(6.0 * ky, b, h)).abs() <= 1.0e-4 * FY * b * h * h / 4.0);
+    assert!(
+        (last.moment_nm - rectangle_moment(6.0 * ky, b, h)).abs() <= 1.0e-4 * FY * b * h * h / 4.0
+    );
 }
 
 // --------------------------------------------------------------- recusas ---
 
 fn refused_code(input: &AnalysisInput) -> Vec<String> {
     let result = analyse(input);
-    assert!(matches!(result.status, AnalysisStatus::Refused | AnalysisStatus::LimitExceeded), "{:?}", result.status);
+    assert!(
+        matches!(
+            result.status,
+            AnalysisStatus::Refused | AnalysisStatus::LimitExceeded
+        ),
+        "{:?}",
+        result.status
+    );
     assert!(result.cases.is_empty());
-    result.diagnostics.iter().filter(|d| d.severity == Severity::Error).map(|d| d.code.clone()).collect()
+    result
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .map(|d| d.code.clone())
+        .collect()
 }
 
 #[test]
 fn undeclared_or_unsupported_content_is_refused_with_a_code() {
     let theta = 30.0_f64.to_radians();
-    let (base, mut nl) = three_bar(theta, vec![case("P", vec![nodal("N", [0.0, 0.0, -1.0], [0.0; 3])])], steel("aço", 0.0).model);
+    let (base, mut nl) = three_bar(
+        theta,
+        vec![case("P", vec![nodal("N", [0.0, 0.0, -1.0], [0.0; 3])])],
+        steel("aço", 0.0).model,
+    );
     nl.paths = single_stage("P", 2);
     let ok = with_nonlinear(base.clone(), nl.clone());
     solved_nl(&ok);
     // Lei sem origem declarada.
     let mut x = nl.clone();
     x.laws[0].source = "  ".into();
-    assert!(refused_code(&with_nonlinear(base.clone(), x)).contains(&"law_without_source".to_string()));
+    assert!(
+        refused_code(&with_nonlinear(base.clone(), x)).contains(&"law_without_source".to_string())
+    );
     // Mola com lei de grandeza errada.
     let mut x = nl.clone();
-    x.springs.push(NonlinearSpring { id: "m".into(), node: "N".into(), dof: 0, law: "aço".into() });
-    assert!(refused_code(&with_nonlinear(base.clone(), x)).contains(&"law_quantity_mismatch".to_string()));
+    x.springs.push(NonlinearSpring {
+        id: "m".into(),
+        node: "N".into(),
+        dof: 0,
+        law: "aço".into(),
+    });
+    assert!(
+        refused_code(&with_nonlinear(base.clone(), x))
+            .contains(&"law_quantity_mismatch".to_string())
+    );
     // Treliça subdividida: nós internos seriam mecanismo.
     let mut x = nl.clone();
     x.members[0].elements = 2;
-    assert!(refused_code(&with_nonlinear(base.clone(), x)).contains(&"truss_subdivision_mechanism".to_string()));
+    assert!(
+        refused_code(&with_nonlinear(base.clone(), x))
+            .contains(&"truss_subdivision_mechanism".to_string())
+    );
     // Ação de vão: não é aproximada por cargas nodais.
     let mut b2 = base.clone();
-    b2.load_cases[0].loads.push(Load::Distributed { member: "B1".into(), frame: LoadFrame::Global, start_n_per_m: [0.0, 0.0, -1.0], end_n_per_m: [0.0, 0.0, -1.0] });
-    assert!(refused_code(&with_nonlinear(b2, nl.clone())).contains(&"nonlinear_load_kind_unsupported".to_string()));
+    b2.load_cases[0].loads.push(Load::Distributed {
+        member: "B1".into(),
+        frame: LoadFrame::Global,
+        start_n_per_m: [0.0, 0.0, -1.0],
+        end_n_per_m: [0.0, 0.0, -1.0],
+    });
+    assert!(
+        refused_code(&with_nonlinear(b2, nl.clone()))
+            .contains(&"nonlinear_load_kind_unsupported".to_string())
+    );
     // Caminho citando caso inexistente.
     let mut x = nl.clone();
     x.paths[0].stages[0].loads[0].case = "nenhum".into();
-    assert!(refused_code(&with_nonlinear(base.clone(), x)).contains(&"invalid_load_stage".to_string()));
+    assert!(
+        refused_code(&with_nonlinear(base.clone(), x)).contains(&"invalid_load_stage".to_string())
+    );
     // Controles fora do domínio.
     let mut x = nl.clone();
     x.controls.residual_tolerance = 0.0;
-    assert!(refused_code(&with_nonlinear(base.clone(), x)).contains(&"invalid_nonlinear_controls".to_string()));
+    assert!(
+        refused_code(&with_nonlinear(base.clone(), x))
+            .contains(&"invalid_nonlinear_controls".to_string())
+    );
 }
 
 #[test]
@@ -1521,23 +1626,55 @@ fn resource_limits_are_refused_before_allocation() {
     let (b, h) = (0.2, 0.5);
     let base = input(
         vec![node("A", [0.0; 3]), node("B", [3.0, 0.0, 0.0])],
-        vec![frame("AB", "A", "B", [0.0, 1.0, 0.0], props(0.1, 1e-3, 1e-3, 1e-3))],
+        vec![frame(
+            "AB",
+            "A",
+            "B",
+            [0.0, 1.0, 0.0],
+            props(0.1, 1e-3, 1e-3, 1e-3),
+        )],
         vec![fixed("A")],
         vec![case("P", vec![nodal("B", [0.0, -1.0, 0.0], [0.0; 3])])],
     );
     // 20 000 fibras × 5 pontos × 1000 subelementos = 1e8 pontos materiais.
-    let mut nl = model(vec![steel("aço", 0.0)], vec![FiberSection { id: "s".into(), patches: vec![FiberPatch { law: "aço".into(), y_min_m: -h / 2.0, y_max_m: h / 2.0, z_min_m: -b / 2.0, z_max_m: b / 2.0, divisions_y: 200, divisions_z: 100 }], points: vec![] }], vec![nl_member("AB", "s", 1000, 5)]);
+    let mut nl = model(
+        vec![steel("aço", 0.0)],
+        vec![FiberSection {
+            id: "s".into(),
+            patches: vec![FiberPatch {
+                law: "aço".into(),
+                y_min_m: -h / 2.0,
+                y_max_m: h / 2.0,
+                z_min_m: -b / 2.0,
+                z_max_m: b / 2.0,
+                divisions_y: 200,
+                divisions_z: 100,
+            }],
+            points: vec![],
+        }],
+        vec![nl_member("AB", "s", 1000, 5)],
+    );
     nl.paths = single_stage("P", 1);
     let result = analyse(&with_nonlinear(base.clone(), nl.clone()));
     assert_eq!(result.status, AnalysisStatus::LimitExceeded);
-    assert!(result.diagnostics.iter().any(|d| d.code == "nonlinear_state_limit_exceeded"));
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "nonlinear_state_limit_exceeded")
+    );
     // Histórico: passos × 6 × nós acima do limite declarado.
     nl.members[0].elements = 10;
     nl.sections[0].patches[0].divisions_z = 2;
     nl.controls.max_history_values = 100;
     let result = analyse(&with_nonlinear(base, nl));
     assert_eq!(result.status, AnalysisStatus::LimitExceeded);
-    assert!(result.diagnostics.iter().any(|d| d.code == "nonlinear_history_limit_exceeded"));
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "nonlinear_history_limit_exceeded")
+    );
 }
 
 // --------------------------------------------- conferência independente ---
@@ -1548,8 +1685,18 @@ fn recheck_detects_tampered_nonlinear_results() {
     let c = theta.cos();
     let fya = FY * 1.0e-3;
     let p = 0.5 * (fya * (1.0 + 2.0 * c.powi(3)) + fya * (1.0 + 2.0 * c));
-    let (base, mut nl) = three_bar(theta, vec![case("P", vec![nodal("N", [0.0, 0.0, -1.0], [0.0; 3])])], steel("aço", 0.0).model);
-    nl.paths = vec![path("ciclo", vec![stage("carga", &[("P", p)], 4), stage("descarga", &[("P", 0.0)], 2)])];
+    let (base, mut nl) = three_bar(
+        theta,
+        vec![case("P", vec![nodal("N", [0.0, 0.0, -1.0], [0.0; 3])])],
+        steel("aço", 0.0).model,
+    );
+    nl.paths = vec![path(
+        "ciclo",
+        vec![
+            stage("carga", &[("P", p)], 4),
+            stage("descarga", &[("P", 0.0)], 2),
+        ],
+    )];
     let input = with_nonlinear(base, nl);
     let good = solved_nl(&input);
     let tamper = |what: &str, f: &dyn Fn(&mut AnalysisResult)| {
@@ -1559,23 +1706,37 @@ fn recheck_detects_tampered_nonlinear_results() {
         assert!(!error.is_empty());
     };
     // Deslocamento de um passo intermediário (a história plástica muda).
-    tamper("passo intermediário", &|r| r.nonlinear.as_mut().unwrap().paths[0].steps[1].displacements[2] *= 1.01);
+    tamper("passo intermediário", &|r| {
+        r.nonlinear.as_mut().unwrap().paths[0].steps[1].displacements[2] *= 1.01
+    });
     // Resíduo declarado diferente do recalculado.
-    tamper("resíduo declarado", &|r| r.nonlinear.as_mut().unwrap().paths[0].steps[0].residual_ratio = 1.0e-9);
+    tamper("resíduo declarado", &|r| {
+        r.nonlinear.as_mut().unwrap().paths[0].steps[0].residual_ratio = 1.0e-9
+    });
     // Deslocamento final do resultado.
-    tamper("deslocamento final", &|r| r.cases[1].displacements[0].translation_m.as_mut().unwrap()[2] *= 0.5);
+    tamper("deslocamento final", &|r| {
+        r.cases[1].displacements[0].translation_m.as_mut().unwrap()[2] *= 0.5
+    });
     // Força normal de uma barra.
-    tamper("força da barra", &|r| r.cases[0].members[0].end_forces_local[0][0] *= 1.1);
+    tamper("força da barra", &|r| {
+        r.cases[0].members[0].end_forces_local[0][0] *= 1.1
+    });
     // Parâmetro da lei no relatório.
     tamper("parâmetro da lei", &|r| {
-        if let LawModel::Bilinear { yield_si, .. } = &mut r.nonlinear.as_mut().unwrap().laws[0].law.model {
+        if let LawModel::Bilinear { yield_si, .. } =
+            &mut r.nonlinear.as_mut().unwrap().laws[0].law.model
+        {
             *yield_si *= 2.0;
         }
     });
     // Superposição declarada válida.
-    tamper("superposição", &|r| r.nonlinear.as_mut().unwrap().superposition_valid = true);
+    tamper("superposição", &|r| {
+        r.nonlinear.as_mut().unwrap().superposition_valid = true
+    });
     // Dependência de caminho ocultada.
-    tamper("dependência de caminho", &|r| r.nonlinear.as_mut().unwrap().paths[0].path_dependent = false);
+    tamper("dependência de caminho", &|r| {
+        r.nonlinear.as_mut().unwrap().paths[0].path_dependent = false
+    });
     // Caminho não convergido declarado como resolvido: remove a última etapa.
     tamper("etapa removida", &|r| {
         let path = &mut r.nonlinear.as_mut().unwrap().paths[0];
