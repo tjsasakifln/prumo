@@ -32,6 +32,11 @@ pub struct AnalysisInput {
     /// Four-node flat shell elements (PRU-023). Absent in bar-only models.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shells: Vec<Shell>,
+    /// Physically nonlinear analysis (PRU-027): laws, fiber sections, nonlinear
+    /// members and springs, load paths and section studies. Absent for the
+    /// linear analysis, whose input and hash are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonlinear: Option<crate::nonlinear::NonlinearModel>,
 }
 
 /// Transverse shear treatment of the shell element.
@@ -374,6 +379,13 @@ pub enum AnalysisStatus {
     Refused,
     Cancelled,
     LimitExceeded,
+    /// Nonlinear analysis (PRU-027): an increment did not meet the residual,
+    /// displacement and energy criteria after the declared bisections, or the
+    /// tangent became singular. Never a result.
+    NotConverged,
+    /// Nonlinear analysis: a converged state left the declared domain of a law
+    /// (rupture, crushing, extrapolation of a polyline). Never a result.
+    OutsideDomain,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -680,6 +692,10 @@ pub struct AnalysisResult {
     /// Present when the input has shells, also when the analysis is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell_mesh: Option<ShellMeshReport>,
+    /// Physically nonlinear report (PRU-027): laws and parameters used, load
+    /// path history, convergence of every step, states and section studies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonlinear: Option<crate::nonlinear::NonlinearReport>,
     /// Always false: a linear analysis never approves an engineering design.
     pub engineering_release: bool,
 }

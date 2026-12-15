@@ -228,6 +228,9 @@ pub struct SkylineFactor {
     values: Vec<f64>,
     /// Largest K_jj / d_j.
     pub max_pivot_ratio: f64,
+    /// Negative pivots d_j (only possible with [`factor_indefinite`]): their
+    /// number equals the number of negative eigenvalues of the matrix.
+    pub negative_pivots: usize,
 }
 
 impl SkylineFactor {
@@ -278,6 +281,32 @@ pub fn factor(
     max_modes: usize,
     cancel: &AtomicBool,
 ) -> FactorOutcome {
+    factor_with(matrix, order, pivot_tolerance, max_modes, cancel, false)
+}
+
+/// As [`factor`], for tangent matrices of the nonlinear analysis (PRU-027),
+/// which may be indefinite beyond a limit point or on a softening branch: a
+/// pivot is zero when |d_j| ≤ tol·|K_jj|; negative pivots are counted and
+/// reported, never modified. Without pivoting the factorization of an
+/// indefinite matrix may lose accuracy; the caller checks the residual.
+pub fn factor_indefinite(
+    matrix: &SymmetricTriplets,
+    order: Vec<usize>,
+    pivot_tolerance: f64,
+    max_modes: usize,
+    cancel: &AtomicBool,
+) -> FactorOutcome {
+    factor_with(matrix, order, pivot_tolerance, max_modes, cancel, true)
+}
+
+fn factor_with(
+    matrix: &SymmetricTriplets,
+    order: Vec<usize>,
+    pivot_tolerance: f64,
+    max_modes: usize,
+    cancel: &AtomicBool,
+    indefinite: bool,
+) -> FactorOutcome {
     let n = matrix.size();
     let mut inverse = vec![0; n];
     for (new, &old) in order.iter().enumerate() {
@@ -301,6 +330,7 @@ pub fn factor(
     let mut removed = vec![false; n];
     let mut zero = Vec::new();
     let mut max_ratio: f64 = 1.0;
+    let mut negative = 0;
     for j in 0..n {
         if j % 64 == 0 && cancel.load(Ordering::Acquire) {
             return FactorOutcome::Cancelled;
@@ -329,7 +359,12 @@ pub fn factor(
         }
         let scale = original_diagonal[j].abs();
         let relative = if scale > 0.0 { d / scale } else { d };
-        if !(d.is_finite() && scale > 0.0 && relative > pivot_tolerance) {
+        let accepted = if indefinite {
+            relative.abs() > pivot_tolerance
+        } else {
+            relative > pivot_tolerance
+        };
+        if !(d.is_finite() && scale > 0.0 && accepted) {
             removed[j] = true;
             // Null vector x with x_j = 1: Lᵀ x = e_j restricted to the leading block.
             let mut x = vec![0.0; j + 1];
@@ -367,7 +402,8 @@ pub fn factor(
             }
             continue;
         }
-        max_ratio = max_ratio.max(scale / d);
+        max_ratio = max_ratio.max(scale / d.abs());
+        negative += usize::from(d < 0.0);
         values[sj + j - fj] = d;
     }
     if !zero.is_empty() {
@@ -380,6 +416,7 @@ pub fn factor(
         start: start[..n].to_vec(),
         values,
         max_pivot_ratio: max_ratio,
+        negative_pivots: negative,
     })
 }
 

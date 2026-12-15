@@ -526,6 +526,7 @@ pub fn translate_with_cancel(
         settings,
         shells: surface_translation.shells,
         coupling,
+        nonlinear: None,
     };
     Ok(Translation {
         input,

@@ -1,0 +1,1400 @@
+//! PRU-027: contraprovas da análise não linear física.
+//!
+//! Cada referência é uma solução fechada escrita à mão (ou uma integração
+//! numérica independente da formulação do motor) e cada tolerância está
+//! fixada na constante do teste antes da comparação.
+mod common;
+use common::*;
+use prumo_solver::constitutive::*;
+use prumo_solver::fiber::*;
+use prumo_solver::nonlinear::*;
+use prumo_solver::*;
+
+const FY: f64 = 250.0e6;
+/// Tolerância das soluções fechadas exatas (treliças, molas): arredondamento.
+const EXACT: f64 = 1.0e-9;
+
+fn law(id: &str, quantity: LawQuantity, model: LawModel) -> UniaxialLaw {
+    UniaxialLaw {
+        id: id.into(),
+        quantity,
+        model,
+        source: "Parâmetros de ensaio declarados no teste (referência fechada).".into(),
+    }
+}
+
+fn steel(id: &str, hardening: f64) -> UniaxialLaw {
+    law(
+        id,
+        LawQuantity::StressStrain,
+        LawModel::Bilinear {
+            modulus_si: E,
+            yield_si: FY,
+            hardening_modulus_si: hardening,
+            rule: HardeningRule::Kinematic,
+            max_abs_strain_si: None,
+        },
+    )
+}
+
+fn point_section(id: &str, law: &str, area: f64) -> FiberSection {
+    FiberSection {
+        id: id.into(),
+        patches: Vec::new(),
+        points: vec![FiberPoint {
+            law: law.into(),
+            y_m: 0.0,
+            z_m: 0.0,
+            area_m2: area,
+        }],
+    }
+}
+
+fn stage(id: &str, loads: &[(&str, f64)], increments: u32) -> LoadStage {
+    LoadStage {
+        id: id.into(),
+        loads: loads
+            .iter()
+            .map(|(case, factor)| CaseFactor {
+                case: (*case).into(),
+                factor: *factor,
+            })
+            .collect(),
+        increments,
+        control: StageControl::Load,
+    }
+}
+
+fn path(id: &str, stages: Vec<LoadStage>) -> LoadPath {
+    LoadPath {
+        id: id.into(),
+        stages,
+    }
+}
+
+fn model(
+    laws: Vec<UniaxialLaw>,
+    sections: Vec<FiberSection>,
+    members: Vec<NonlinearMember>,
+) -> NonlinearModel {
+    NonlinearModel {
+        laws,
+        sections,
+        members,
+        springs: Vec::new(),
+        paths: Vec::new(),
+        section_studies: Vec::new(),
+        controls: NonlinearControls::default(),
+    }
+}
+
+fn nl_member(member: &str, section: &str, elements: u32, points: u32) -> NonlinearMember {
+    NonlinearMember {
+        member: member.into(),
+        section: section.into(),
+        elements,
+        integration_points: points,
+    }
+}
+
+fn run(input: &AnalysisInput) -> AnalysisResult {
+    let result = analyse(input);
+    assert!(!result.engineering_release);
+    // Toda resposta do motor passa pela conferência independente do cliente.
+    prumo_solver::nonlinear::recheck(input, &result).unwrap_or_else(|e| panic!("recheck: {e}"));
+    result
+}
+
+fn solved_nl(input: &AnalysisInput) -> AnalysisResult {
+    let result = run(input);
+    assert_eq!(
+        result.status,
+        AnalysisStatus::Solved,
+        "{:#?}",
+        result.diagnostics
+    );
+    result
+}
+
+fn case_index(result: &AnalysisResult, id: &str) -> usize {
+    result
+        .cases
+        .iter()
+        .position(|c| c.id == id)
+        .unwrap_or_else(|| panic!("caso {id}"))
+}
+
+fn close(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol * b.abs().max(1.0e-30)
+}
+
+// ------------------------------------------------------------------ leis ---
+
+#[test]
+fn bilinear_kinematic_cycle_matches_closed_form() {
+    let l = steel("aço", 0.02 * E).model;
+    let ey = FY / E;
+    let et = 0.02 * E;
+    let mut state = LawState::default();
+    // Carga até 3εy: σ = fy + Et·(3εy − εy).
+    let r = l.evaluate(&state, 3.0 * ey, 1.0);
+    assert!(close(r.value, FY + et * 2.0 * ey, EXACT));
+    assert!(r.inelastic);
+    state = r.state;
+    // Descarga elástica até o escoamento reverso: Δσ = 2·fy (Bauschinger).
+    let smax = r.value;
+    let reverse = 3.0 * ey - 2.0 * FY / E;
+    let r = l.evaluate(&state, reverse, 1.0);
+    assert!(close(r.value, smax - 2.0 * FY, EXACT));
+    assert_eq!(l.evaluate(&state, reverse + 0.1 * ey, 1.0).tangent, E);
+    // Além dele, segue o ramo reverso com Et.
+    let r = l.evaluate(&state, reverse - ey, 1.0);
+    assert!(close(r.value, smax - 2.0 * FY - et * ey, EXACT));
+    assert_eq!(r.tangent, et);
+}
+
+#[test]
+fn concrete_secant_unloading_and_crack_closure() {
+    let fc = 30.0e6;
+    let ft = 3.0e6;
+    let l = LawModel::Concrete {
+        compressive_strength_pa: fc,
+        peak_strain: 0.002,
+        ultimate_strain: 0.0035,
+        exponent: 2.0,
+        tensile_strength_pa: ft,
+        softening: TensionSoftening::Linear {
+            ultimate_strain: 1.0e-3,
+        },
+    };
+    let e0 = 2.0 * fc / 0.002;
+    let ecr = ft / e0;
+    // Pico de tração e ramo descendente: σ(ε) = ft·(1 − (ε − εcr)/(εtu − εcr)).
+    let state = LawState::default();
+    let r = l.evaluate(&state, ecr, 1.0);
+    assert!(close(r.value, ft, EXACT));
+    let eps = 5.0e-4;
+    let r = l.evaluate(&state, eps, 1.0);
+    let envelope = ft * (1.0 - (eps - ecr) / (1.0e-3 - ecr));
+    assert!(close(r.value, envelope, EXACT));
+    assert!(r.tangent < 0.0, "ramo de amolecimento");
+    assert!(r.inelastic);
+    // Descarga pela secante à origem: rigidez fissurada = σ/ε.
+    let cracked = r.state;
+    let r2 = l.evaluate(&cracked, 2.0e-4, 1.0);
+    assert!(close(r2.value, envelope / eps * 2.0e-4, EXACT));
+    assert!(close(r2.tangent, envelope / eps, EXACT));
+    // A fissura fecha: compressão com o módulo inicial da envoltória.
+    let r3 = l.evaluate(&cracked, -1.0e-4, 1.0);
+    let r = 1.0 - 1.0e-4 / 0.002;
+    assert!(close(r3.value, -fc * (1.0 - r * r), EXACT));
+    // Parábola-retângulo no pico e no patamar; além de εcu fora do domínio.
+    assert!(close(l.evaluate(&state, -0.002, 1.0).value, -fc, EXACT));
+    assert!(close(l.evaluate(&state, -0.003, 1.0).value, -fc, EXACT));
+    assert!(l.evaluate(&state, -0.0036, 1.0).outside_domain);
+    assert!(l.path_dependent());
+}
+
+#[test]
+fn crack_band_strain_follows_fracture_energy() {
+    let l = LawModel::Concrete {
+        compressive_strength_pa: 30.0e6,
+        peak_strain: 0.002,
+        ultimate_strain: 0.0035,
+        exponent: 2.0,
+        tensile_strength_pa: 3.0e6,
+        softening: TensionSoftening::FractureEnergy {
+            fracture_energy_n_per_m: 300.0,
+        },
+    };
+    // εtu = 2·Gf/(ft·h).
+    assert!(close(
+        l.softening_strain(0.25).unwrap(),
+        2.0 * 300.0 / (3.0e6 * 0.25),
+        EXACT
+    ));
+    // h grande demais: o ramo regularizado teria retorno; recusado.
+    assert!(l.softening_strain(10.0).is_none());
+}
+
+#[test]
+fn law_validation_refuses_undeclared_or_invalid_parameters() {
+    let bad = [
+        LawModel::Linear { modulus_si: -1.0 },
+        LawModel::Bilinear {
+            modulus_si: E,
+            yield_si: FY,
+            hardening_modulus_si: E,
+            rule: HardeningRule::Isotropic,
+            max_abs_strain_si: None,
+        },
+        LawModel::Multilinear {
+            points: vec![[0.0, 0.0], [-1.0, 1.0]],
+        },
+        LawModel::Multilinear {
+            points: vec![[0.1, 1.0], [0.2, 2.0]],
+        },
+        LawModel::Unilateral {
+            modulus_si: E,
+            resists: ResistedSense::Tension,
+            gap_si: -1.0,
+        },
+    ];
+    for model in bad {
+        assert!(
+            model.validate(LawQuantity::StressStrain).is_err(),
+            "{model:?}"
+        );
+    }
+}
+
+// --------------------------------------------------------------- seções ---
+
+fn rectangle(id: &str, law: &str, b: f64, h: f64, layers: u32) -> FiberSection {
+    FiberSection {
+        id: id.into(),
+        patches: vec![FiberPatch {
+            law: law.into(),
+            y_min_m: -h / 2.0,
+            y_max_m: h / 2.0,
+            z_min_m: -b / 2.0,
+            z_max_m: b / 2.0,
+            divisions_y: layers,
+            // Duas colunas: a flexão fora do plano também tem rigidez.
+            divisions_z: 2,
+        }],
+        points: Vec::new(),
+    }
+}
+
+/// M(κ) de seção retangular elastoplástica perfeita (solução clássica):
+/// M = My·κ/κy até κy; M = 1,5·My·(1 − (κy/κ)²/3) além.
+fn rectangle_moment(kappa: f64, b: f64, h: f64) -> f64 {
+    let my = FY * b * h * h / 6.0;
+    let ky = 2.0 * FY / (E * h);
+    if kappa.abs() <= ky {
+        my * kappa / ky
+    } else {
+        kappa.signum() * 1.5 * my * (1.0 - (ky / kappa).powi(2) / 3.0)
+    }
+}
+
+#[test]
+fn moment_curvature_of_rectangle_matches_closed_form_and_cycles() {
+    // Tolerância pré-registrada: 1e-4 do momento plástico (regra do ponto
+    // médio com 400 camadas: erro O(1/n²)).
+    const TOL: f64 = 1.0e-4;
+    let (b, h) = (0.2, 0.5);
+    let section = rectangle("ret", "aço", b, h, 400);
+    let laws = vec![steel("aço", 0.0)];
+    let index = [("aço", 0)].into_iter().collect();
+    let fibers = section.fibers(&index);
+    let ky = 2.0 * FY / (E * h);
+    let mp = FY * b * h * h / 4.0;
+    let mut curvatures: Vec<f64> = (1..=40).map(|k| f64::from(k) * 0.1 * ky).collect();
+    // Descarga até o início do escoamento reverso (Δκ = 2κy) e além.
+    curvatures.extend((1..=20).map(|k| 4.0 * ky - f64::from(k) * 0.1 * ky));
+    let study = SectionStudy {
+        id: "mk".into(),
+        section: "ret".into(),
+        axis: BendingAxis::Z,
+        axial_force_n: 0.0,
+        curvatures_per_m: curvatures.clone(),
+        characteristic_length_m: 1.0,
+        tolerance: 1.0e-10,
+    };
+    let result = moment_curvature(&study, &fibers, &laws);
+    assert!(result.complete);
+    assert!(result.path_dependent);
+    let m_max = rectangle_moment(4.0 * ky, b, h);
+    for (k, p) in result.points.iter().enumerate() {
+        let reference = if k < 40 {
+            rectangle_moment(curvatures[k], b, h)
+        } else {
+            // Descarga elástica: M = Mmax − EI·(4κy − κ) enquanto Δκ ≤ 2κy.
+            let dk = 4.0 * ky - curvatures[k];
+            assert!(dk <= 2.0 * ky + 1e-12);
+            m_max - E * b * h.powi(3) / 12.0 * dk
+        };
+        assert!(
+            (p.moment_nm - reference).abs() <= TOL * mp,
+            "κ = {} M = {} ref = {reference}",
+            curvatures[k],
+            p.moment_nm
+        );
+    }
+}
+
+#[test]
+fn cracked_section_stiffness_matches_transformed_section() {
+    // Concreto sem tração (lei unilateral linear) e aço linear: a rigidez
+    // secante de flexão é Ec·Icr da seção transformada fissurada.
+    // Tolerância pré-registrada: 2e-4 (2000 camadas).
+    const TOL: f64 = 2.0e-4;
+    let (b, h, d, area_s) = (0.2, 0.5, 0.45, 1.0e-3);
+    let (ec, es) = (30.0e9, 200.0e9);
+    let laws = vec![
+        law(
+            "c",
+            LawQuantity::StressStrain,
+            LawModel::Unilateral {
+                modulus_si: ec,
+                resists: ResistedSense::Compression,
+                gap_si: 0.0,
+            },
+        ),
+        law(
+            "s",
+            LawQuantity::StressStrain,
+            LawModel::Linear { modulus_si: es },
+        ),
+    ];
+    let mut section = rectangle("rc", "c", b, h, 2000);
+    section.points.push(FiberPoint {
+        law: "s".into(),
+        y_m: h / 2.0 - d,
+        z_m: 0.0,
+        area_m2: area_s,
+    });
+    let index = [("c", 0), ("s", 1)].into_iter().collect();
+    let fibers = section.fibers(&index);
+    let study = SectionStudy {
+        id: "fissurada".into(),
+        section: "rc".into(),
+        axis: BendingAxis::Z,
+        axial_force_n: 0.0,
+        curvatures_per_m: vec![1.0e-4, 2.0e-3, 1.0e-2],
+        characteristic_length_m: 1.0,
+        tolerance: 1.0e-12,
+    };
+    let result = moment_curvature(&study, &fibers, &laws);
+    assert!(result.complete);
+    let n = es / ec;
+    // b·x²/2 = n·As·(d − x)
+    let x = (-n * area_s + ((n * area_s).powi(2) + 2.0 * b * n * area_s * d).sqrt()) / b;
+    let icr = b * x.powi(3) / 3.0 + n * area_s * (d - x).powi(2);
+    for p in &result.points {
+        let secant = p.secant_stiffness_nm2.unwrap();
+        assert!(
+            close(secant, ec * icr, TOL),
+            "EI = {secant}, Ec·Icr = {}",
+            ec * icr
+        );
+        // Fibra superior comprimida: ε0 − y·κ com y = x − h/2 até a linha neutra.
+        assert!(close(
+            p.axial_strain,
+            p.curvature_per_m * (h / 2.0 - x),
+            1.0e-3
+        ));
+    }
+    // A rigidez fissurada é muito menor que a bruta.
+    assert!(ec * icr < 0.5 * ec * b * h.powi(3) / 12.0);
+}
+
+// ----------------------------------------------------- análise estrutural ---
+
+fn with_nonlinear(mut base: AnalysisInput, nl: NonlinearModel) -> AnalysisInput {
+    base.nonlinear = Some(nl);
+    base
+}
+
+fn single_stage(case: &str, increments: u32) -> Vec<LoadPath> {
+    vec![path("p", vec![stage("s", &[(case, 1.0)], increments)])]
+}
+
+fn portal() -> AnalysisInput {
+    let s = props(0.01, 2.0e-5, 8.0e-5, 1.0e-5);
+    let mut input = input(
+        vec![
+            node("A", [0.0, 0.0, 0.0]),
+            node("B", [0.0, 0.0, 3.0]),
+            node("C", [4.0, 0.0, 3.0]),
+            node("D", [4.0, 0.0, 0.0]),
+        ],
+        vec![
+            frame("AB", "A", "B", [1.0, 0.0, 0.0], s),
+            frame("BC", "B", "C", [0.0, 1.0, 0.0], s),
+            frame("CD", "C", "D", [1.0, 0.0, 0.0], s),
+        ],
+        vec![
+            fixed("A"),
+            support(
+                "D",
+                [
+                    F,
+                    F,
+                    SupportCondition::Spring {
+                        stiffness_si: 1.0e8,
+                    },
+                    F,
+                    F,
+                    F,
+                ],
+            ),
+        ],
+        vec![case(
+            "Q",
+            vec![
+                nodal("B", [10.0e3, 5.0e3, -20.0e3], [1.0e3, 0.0, 2.0e3]),
+                nodal("C", [0.0, -2.0e3, -30.0e3], [0.0, 0.0, 0.0]),
+            ],
+        )],
+    );
+    input.members[0].releases[1][4] = EndCondition::Spring {
+        stiffness_si: 5.0e6,
+    };
+    input
+}
+
+fn compare_cases(a: &CaseResult, b: &CaseResult, tol: f64) {
+    let scale = a
+        .displacements
+        .iter()
+        .flat_map(|d| {
+            d.translation_m
+                .into_iter()
+                .flatten()
+                .chain(d.rotation_rad.into_iter().flatten())
+        })
+        .fold(0.0_f64, |m, v| m.max(v.abs()));
+    for (x, y) in a.displacements.iter().zip(&b.displacements) {
+        assert_eq!(x.node, y.node);
+        for (p, q) in x
+            .translation_m
+            .into_iter()
+            .flatten()
+            .zip(y.translation_m.into_iter().flatten())
+            .chain(
+                x.rotation_rad
+                    .into_iter()
+                    .flatten()
+                    .zip(y.rotation_rad.into_iter().flatten()),
+            )
+        {
+            assert!((p - q).abs() <= tol * scale, "{}: {p} contra {q}", x.node);
+        }
+    }
+    let rscale = a
+        .reactions
+        .iter()
+        .flat_map(|r| r.force_n.iter().chain(&r.moment_nm))
+        .fold(0.0_f64, |m, v| m.max(v.abs()));
+    assert_eq!(a.reactions.len(), b.reactions.len());
+    for (x, y) in a.reactions.iter().zip(&b.reactions) {
+        assert_eq!(x.node, y.node);
+        for (p, q) in x
+            .force_n
+            .iter()
+            .chain(&x.moment_nm)
+            .zip(y.force_n.iter().chain(&y.moment_nm))
+        {
+            assert!(
+                (p - q).abs() <= tol * rscale,
+                "reação {}: {p} contra {q}",
+                x.node
+            );
+        }
+    }
+    for (x, y) in a.members.iter().zip(&b.members) {
+        let fscale = x
+            .end_forces_local
+            .iter()
+            .flatten()
+            .fold(0.0_f64, |m, v| m.max(v.abs()));
+        for (p, q) in x
+            .end_forces_local
+            .iter()
+            .flatten()
+            .zip(y.end_forces_local.iter().flatten())
+        {
+            assert!(
+                (p - q).abs() <= tol * fscale,
+                "barra {}: {p} contra {q}",
+                x.member
+            );
+        }
+    }
+}
+
+#[test]
+fn linear_case_reproduces_the_linear_engine() {
+    // Tolerância pré-registrada: 1e-10 da maior grandeza (arredondamento).
+    const TOL: f64 = 1.0e-10;
+    let base = portal();
+    let linear = solved(&base);
+    let mut nl = model(vec![], vec![], vec![]);
+    nl.laws.push(law(
+        "e",
+        LawQuantity::StressStrain,
+        LawModel::Linear { modulus_si: E },
+    ));
+    nl.paths = single_stage("Q", 1);
+    let result = solved_nl(&with_nonlinear(base.clone(), nl));
+    compare_cases(&result.cases[0], &linear.cases[0], TOL);
+    let report = result.nonlinear.as_ref().unwrap();
+    assert!(!report.superposition_valid);
+    assert!(report.simplified_coefficients.is_empty());
+    assert!(!report.paths[0].path_dependent);
+}
+
+#[test]
+fn linear_fiber_member_reproduces_the_linear_engine() {
+    // Quatro fibras em (±a, ±b): EA, EIz = E·A·a², EIy = E·A·b² exatos; dois
+    // pontos de Gauss integram exatamente a flexão cúbica. Tolerância 1e-9.
+    const TOL: f64 = 1.0e-9;
+    let (area, a, b) = (0.01, 0.0894, 0.0447);
+    let mut base = portal();
+    let s = props(area, area * b * b, area * a * a, 1.0e-5);
+    base.members[1].section = SectionDefinition::Constant { properties: s };
+    let linear = solved(&base);
+    let point = |y: f64, z: f64| FiberPoint {
+        law: "e".into(),
+        y_m: y,
+        z_m: z,
+        area_m2: area / 4.0,
+    };
+    let section = FiberSection {
+        id: "quatro".into(),
+        patches: vec![],
+        points: vec![point(a, b), point(-a, b), point(a, -b), point(-a, -b)],
+    };
+    let mut nl = model(
+        vec![law(
+            "e",
+            LawQuantity::StressStrain,
+            LawModel::Linear { modulus_si: E },
+        )],
+        vec![section],
+        vec![nl_member("BC", "quatro", 3, 2)],
+    );
+    nl.paths = single_stage("Q", 1);
+    let result = solved_nl(&with_nonlinear(base, nl));
+    compare_cases(&result.cases[0], &linear.cases[0], TOL);
+    assert_eq!(result.dofs.internal_nodes, 2);
+}
+
+/// Treliça de três barras: vertical de comprimento L e duas inclinadas de θ.
+fn three_bar(
+    theta: f64,
+    cases: Vec<LoadCase>,
+    law_model: LawModel,
+) -> (AnalysisInput, NonlinearModel) {
+    let l = 2.0;
+    let dx = l * theta.tan();
+    let area = 1.0e-3;
+    let base = input(
+        vec![
+            node("N", [0.0, 0.0, 0.0]),
+            node("S1", [0.0, 0.0, l]),
+            node("S2", [-dx, 0.0, l]),
+            node("S3", [dx, 0.0, l]),
+        ],
+        vec![
+            truss("B1", "N", "S1", [0.0, 1.0, 0.0], area),
+            truss("B2", "N", "S2", [0.0, 1.0, 0.0], area),
+            truss("B3", "N", "S3", [0.0, 1.0, 0.0], area),
+        ],
+        vec![
+            pinned("S1"),
+            pinned("S2"),
+            pinned("S3"),
+            support("N", [O, F, O, O, O, O]),
+        ],
+        cases,
+    );
+    let nl = model(
+        vec![law("aço", LawQuantity::StressStrain, law_model)],
+        vec![point_section("barra", "aço", area)],
+        vec![
+            nl_member("B1", "barra", 1, 1),
+            nl_member("B2", "barra", 1, 1),
+            nl_member("B3", "barra", 1, 1),
+        ],
+    );
+    (base, nl)
+}
+
+fn axial(result: &AnalysisResult, case: usize, member: &str) -> f64 {
+    result.cases[case]
+        .members
+        .iter()
+        .find(|m| m.member == member)
+        .unwrap()
+        .stations[0]
+        .n_n
+}
+
+#[test]
+fn three_bar_truss_yield_unload_reload_matches_closed_form() {
+    let theta = 30.0_f64.to_radians();
+    let c = theta.cos();
+    let (l, area) = (2.0, 1.0e-3);
+    let ea = E * area;
+    let fya = FY * area;
+    let p_yield = fya * (1.0 + 2.0 * c.powi(3));
+    let p_collapse = fya * (1.0 + 2.0 * c);
+    let p = 0.5 * (p_yield + p_collapse);
+    let (base, mut nl) = three_bar(
+        theta,
+        vec![case("P", vec![nodal("N", [0.0, 0.0, -1.0], [0.0; 3])])],
+        steel("aço", 0.0).model,
+    );
+    nl.paths = vec![path(
+        "ciclo",
+        vec![
+            stage("carga", &[("P", p)], 10),
+            stage("descarga", &[("P", 0.0)], 5),
+            stage("recarga", &[("P", p)], 5),
+        ],
+    )];
+    let input = with_nonlinear(base, nl.clone());
+    let result = solved_nl(&input);
+    // Solução fechada: após o escoamento da barra central, as inclinadas
+    // levam (P − fy·A)/(2c) e δ = (P − fy·A)·L/(2·E·A·c³).
+    let delta = (p - fya) * l / (2.0 * ea * c.powi(3));
+    let uz = |k: usize| displacement(&result, k, "N")[2];
+    assert!(close(-uz(0), delta, EXACT), "{} contra {delta}", -uz(0));
+    assert!(close(axial(&result, 0, "B1"), fya, EXACT));
+    assert!(close(axial(&result, 0, "B2"), (p - fya) / (2.0 * c), EXACT));
+    // Descarga elástica: deslocamento e forças residuais autoequilibradas.
+    let k = 1.0 + 2.0 * c.powi(3);
+    let residual_delta = delta - p * l / (ea * k);
+    let n1 = fya - p / k;
+    let n2 = (p - fya) / (2.0 * c) - p * c * c / k;
+    assert!(close(-uz(1), residual_delta, EXACT));
+    assert!(close(axial(&result, 1, "B1"), n1, EXACT));
+    assert!(close(axial(&result, 1, "B2"), n2, EXACT));
+    assert!((n1 + 2.0 * c * n2).abs() <= EXACT * fya);
+    // Recarga elástica até o mesmo estado.
+    assert!(close(-uz(2), delta, EXACT));
+    let report = result.nonlinear.as_ref().unwrap();
+    assert!(report.paths[0].path_dependent);
+    assert!(report.paths[0].load_reversal);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "path_dependent_result")
+    );
+    // Tamanho do incremento: um único incremento dá o mesmo estado (lei
+    // bilinear com retorno exato em carga monotônica).
+    let mut one = nl;
+    one.paths = vec![path("um", vec![stage("carga", &[("P", p)], 1)])];
+    let single = solved_nl(&with_nonlinear(input.clone(), one));
+    assert!(close(-displacement(&single, 0, "N")[2], delta, EXACT));
+}
+
+#[test]
+fn nonlinear_combination_is_solved_not_superposed() {
+    let theta = 30.0_f64.to_radians();
+    let c = theta.cos();
+    let (l, area) = (2.0, 1.0e-3);
+    let ea = E * area;
+    let fya = FY * area;
+    let p_yield = fya * (1.0 + 2.0 * c.powi(3));
+    // G + Q = 1,1·Py, abaixo da carga de colapso (1 + 2c)/(1 + 2c³)·Py = 1,19·Py.
+    let (g, q) = (0.8 * p_yield, 0.3 * p_yield);
+    let (base, mut nl) = three_bar(
+        theta,
+        vec![
+            case("G", vec![nodal("N", [0.0, 0.0, -g], [0.0; 3])]),
+            case("Q", vec![nodal("N", [0.0, 0.0, -q], [0.0; 3])]),
+        ],
+        steel("aço", 0.0).model,
+    );
+    nl.paths = vec![
+        path("G", vec![stage("G", &[("G", 1.0)], 4)]),
+        path("Q", vec![stage("Q", &[("Q", 1.0)], 4)]),
+        path("G+Q", vec![stage("G+Q", &[("G", 1.0), ("Q", 1.0)], 8)]),
+    ];
+    let result = solved_nl(&with_nonlinear(base, nl));
+    let uz = |id: &str| -displacement(&result, case_index(&result, id), "N")[2];
+    let combined = (g + q - fya) * l / (2.0 * ea * c.powi(3));
+    assert!(close(uz("G+Q/G+Q"), combined, EXACT));
+    let superposed = uz("G/G") + uz("Q/Q");
+    assert!(close(
+        superposed,
+        (g + q) * l / (ea * (1.0 + 2.0 * c.powi(3))),
+        EXACT
+    ));
+    assert!(
+        uz("G+Q/G+Q") > 1.05 * superposed,
+        "a soma das respostas subestimaria o deslocamento"
+    );
+    assert!(!result.nonlinear.as_ref().unwrap().superposition_valid);
+}
+
+#[test]
+fn load_order_changes_a_plastic_result_and_is_reported() {
+    // Nó ligado por barras em x, em z e na diagonal; Px e Pz aplicados em
+    // ordens diferentes. Elástico: mesma resposta; plástico: respostas
+    // diferentes e caminho marcado como dependente.
+    let area = 1.0e-3;
+    let build = |m: LawModel| {
+        let base = input(
+            vec![
+                node("N", [0.0; 3]),
+                node("X", [2.0, 0.0, 0.0]),
+                node("Z", [0.0, 0.0, 2.0]),
+                node("D", [2.0, 0.0, 2.0]),
+            ],
+            vec![
+                truss("BX", "N", "X", [0.0, 1.0, 0.0], area),
+                truss("BZ", "N", "Z", [0.0, 1.0, 0.0], area),
+                truss("BD", "N", "D", [0.0, 1.0, 0.0], area),
+            ],
+            vec![
+                pinned("X"),
+                pinned("Z"),
+                pinned("D"),
+                support("N", [O, F, O, O, O, O]),
+            ],
+            vec![
+                case("PX", vec![nodal("N", [-1.0, 0.0, 0.0], [0.0; 3])]),
+                case("PZ", vec![nodal("N", [0.0, 0.0, 1.0], [0.0; 3])]),
+            ],
+        );
+        let mut nl = model(
+            vec![law("aço", LawQuantity::StressStrain, m)],
+            vec![point_section("barra", "aço", area)],
+            vec![
+                nl_member("BX", "barra", 1, 1),
+                nl_member("BZ", "barra", 1, 1),
+                nl_member("BD", "barra", 1, 1),
+            ],
+        );
+        let p = 1.1 * FY * area;
+        nl.paths = vec![
+            path(
+                "x_depois_z",
+                vec![
+                    stage("x", &[("PX", 2.0 * p)], 4),
+                    stage("xz", &[("PX", p), ("PZ", p)], 4),
+                ],
+            ),
+            path(
+                "z_depois_x",
+                vec![
+                    stage("z", &[("PZ", 2.0 * p)], 4),
+                    stage("xz", &[("PX", p), ("PZ", p)], 4),
+                ],
+            ),
+        ];
+        with_nonlinear(base, nl)
+    };
+    let final_u =
+        |r: &AnalysisResult, path: &str| displacement(r, case_index(r, &format!("{path}/xz")), "N");
+    let plastic = solved_nl(&build(steel("aço", 0.05 * E).model));
+    let (a, b) = (
+        final_u(&plastic, "x_depois_z"),
+        final_u(&plastic, "z_depois_x"),
+    );
+    let diff = (a[0] - b[0]).abs().max((a[2] - b[2]).abs());
+    assert!(
+        diff > 1.0e-3 * a[0].abs().max(a[2].abs()),
+        "a ordem das cargas deveria alterar o estado plástico"
+    );
+    assert!(
+        plastic
+            .nonlinear
+            .as_ref()
+            .unwrap()
+            .paths
+            .iter()
+            .all(|p| p.path_dependent)
+    );
+    let elastic = solved_nl(&build(LawModel::Linear { modulus_si: E }));
+    let (a, b) = (
+        final_u(&elastic, "x_depois_z"),
+        final_u(&elastic, "z_depois_x"),
+    );
+    assert!((a[0] - b[0]).abs() <= EXACT * a[0].abs() && (a[2] - b[2]).abs() <= EXACT * a[2].abs());
+    assert!(
+        elastic
+            .nonlinear
+            .as_ref()
+            .unwrap()
+            .paths
+            .iter()
+            .all(|p| !p.path_dependent)
+    );
+}
+
+#[test]
+fn load_beyond_capacity_is_not_converged_and_never_a_result() {
+    let area = 1.0e-3;
+    let base = input(
+        vec![node("A", [0.0; 3]), node("B", [1.0, 0.0, 0.0])],
+        vec![truss("T", "A", "B", [0.0, 1.0, 0.0], area)],
+        vec![pinned("A"), support("B", [O, F, F, O, O, O])],
+        vec![case("P", vec![nodal("B", [1.0, 0.0, 0.0], [0.0; 3])])],
+    );
+    let mut nl = model(
+        vec![steel("aço", 0.0)],
+        vec![point_section("barra", "aço", area)],
+        vec![nl_member("T", "barra", 1, 1)],
+    );
+    nl.paths = vec![path("p", vec![stage("s", &[("P", 1.2 * FY * area)], 12)])];
+    let result = run(&with_nonlinear(base, nl));
+    assert_eq!(result.status, AnalysisStatus::NotConverged);
+    assert!(result.cases.is_empty());
+    let d = result
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "nonlinear_not_converged")
+        .expect("diagnóstico");
+    assert_eq!(d.severity, Severity::Error);
+    assert_eq!(d.node.as_deref(), Some("B"));
+    let report = result.nonlinear.unwrap();
+    let path = &report.paths[0];
+    assert_eq!(path.status, PathStatus::NotConverged);
+    let failure = path.failure.as_ref().unwrap();
+    assert_eq!(failure.reason, "singular_tangent");
+    // A história preserva os passos convergidos até a capacidade fy·A.
+    let last = path.steps.last().unwrap();
+    assert!(last.fraction * 1.2 <= 1.0 + 1e-12);
+    assert!(!path.stages[0].completed);
+}
+
+#[test]
+fn tension_only_tie_works_in_one_sense_and_slack_is_not_stabilized() {
+    let (l, area) = (2.0, 1.0e-3);
+    let p = 100.0e3;
+    let tie = LawModel::Unilateral {
+        modulus_si: E,
+        resists: ResistedSense::Tension,
+        gap_si: 0.0,
+    };
+    let base = input(
+        vec![
+            node("N", [0.0; 3]),
+            node("A", [-l, 0.0, 0.0]),
+            node("B", [l, 0.0, 0.0]),
+        ],
+        vec![
+            truss("NA", "N", "A", [0.0, 1.0, 0.0], area),
+            truss("NB", "N", "B", [0.0, 1.0, 0.0], area),
+        ],
+        vec![pinned("A"), pinned("B"), support("N", [O, F, F, O, O, O])],
+        vec![case("P", vec![nodal("N", [1.0, 0.0, 0.0], [0.0; 3])])],
+    );
+    let mut nl = model(
+        vec![law("tirante", LawQuantity::StressStrain, tie)],
+        vec![point_section("barra", "tirante", area)],
+        vec![
+            nl_member("NA", "barra", 1, 1),
+            nl_member("NB", "barra", 1, 1),
+        ],
+    );
+    nl.paths = vec![path(
+        "p",
+        vec![
+            stage("mais", &[("P", p)], 1),
+            stage("menos", &[("P", -p)], 2),
+        ],
+    )];
+    let result = solved_nl(&with_nonlinear(base.clone(), nl.clone()));
+    // Só o tirante tracionado trabalha: u = ±P·L/(E·A); o outro fica frouxo.
+    assert!(close(
+        displacement(&result, 0, "N")[0],
+        p * l / (E * area),
+        EXACT
+    ));
+    assert!(axial(&result, 0, "NB").abs() <= EXACT * p);
+    assert!(close(axial(&result, 0, "NA"), p, EXACT));
+    assert!(close(
+        displacement(&result, 1, "N")[0],
+        -p * l / (E * area),
+        EXACT
+    ));
+    assert!(axial(&result, 1, "NA").abs() <= EXACT * p);
+    // Um único tirante sob compressão: frouxo, sem rigidez; nenhuma mola
+    // artificial estabiliza o nó: não convergido, com o modo no grau ux.
+    let mut lone = base;
+    lone.members.pop();
+    let mut lone_nl = nl;
+    lone_nl.members.pop();
+    lone_nl.paths = vec![path("p", vec![stage("menos", &[("P", -p)], 1)])];
+    let result = run(&with_nonlinear(lone, lone_nl));
+    assert_eq!(result.status, AnalysisStatus::NotConverged);
+    let d = result
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "nonlinear_not_converged")
+        .unwrap();
+    assert_eq!(
+        (d.node.as_deref(), d.dof.as_deref()),
+        (Some("N"), Some("ux"))
+    );
+}
+
+#[test]
+fn compression_only_support_lifts_off() {
+    let l = 3.0;
+    let s = props(0.01, 2.0e-5, 8.0e-5, 1.0e-5);
+    let k = 2.0e6;
+    let p = 10.0e3;
+    let base = input(
+        vec![node("A", [0.0; 3]), node("B", [l, 0.0, 0.0])],
+        vec![frame("AB", "A", "B", [0.0, 1.0, 0.0], s)],
+        vec![fixed("A")],
+        vec![case("P", vec![nodal("B", [0.0, 0.0, -1.0], [0.0; 3])])],
+    );
+    let mut nl = model(
+        vec![law(
+            "contato",
+            LawQuantity::ForceDisplacement,
+            LawModel::Unilateral {
+                modulus_si: k,
+                resists: ResistedSense::Compression,
+                gap_si: 0.0,
+            },
+        )],
+        vec![],
+        vec![],
+    );
+    nl.springs.push(NonlinearSpring {
+        id: "apoio".into(),
+        node: "B".into(),
+        dof: 2,
+        law: "contato".into(),
+    });
+    nl.paths = vec![path(
+        "p",
+        vec![
+            stage("desce", &[("P", p)], 1),
+            stage("sobe", &[("P", -p)], 2),
+        ],
+    )];
+    let result = solved_nl(&with_nonlinear(base, nl));
+    let ei = E * 2.0e-5;
+    // Apoio comprimido: δ = −P/(k + 3EI/L³); apoio levantado: δ = P·L³/(3EI).
+    assert!(close(
+        displacement(&result, 0, "B")[2],
+        -p / (k + 3.0 * ei / l.powi(3)),
+        EXACT
+    ));
+    assert!(close(
+        displacement(&result, 1, "B")[2],
+        p * l.powi(3) / (3.0 * ei),
+        EXACT
+    ));
+    let state = &result.nonlinear.as_ref().unwrap().states;
+    assert!(
+        state[1].springs[0].force_on_node_si == 0.0,
+        "apoio levantado sem força"
+    );
+    assert!(state[0].springs[0].force_on_node_si > 0.0);
+    // A mola entra nas reações: o equilíbrio global fecha com ela.
+    assert!(result.cases.iter().all(|c| c.equilibrium.passed));
+}
+
+fn multilinear_input(load: f64) -> AnalysisInput {
+    let base = input(
+        vec![node("N", [0.0; 3])],
+        vec![],
+        vec![support("N", [O, F, F, O, O, O])],
+        vec![case("P", vec![nodal("N", [1.0, 0.0, 0.0], [0.0; 3])])],
+    );
+    let mut nl = model(
+        vec![law(
+            "mola",
+            LawQuantity::ForceDisplacement,
+            LawModel::Multilinear {
+                points: vec![
+                    [-0.02, -3000.0],
+                    [-0.01, -2000.0],
+                    [0.0, 0.0],
+                    [0.01, 1000.0],
+                    [0.03, 2000.0],
+                ],
+            },
+        )],
+        vec![],
+        vec![],
+    );
+    nl.springs.push(NonlinearSpring {
+        id: "m".into(),
+        node: "N".into(),
+        dof: 0,
+        law: "mola".into(),
+    });
+    nl.paths = vec![path(
+        "p",
+        vec![
+            stage("carga", &[("P", load)], 3),
+            stage("descarga", &[("P", 0.0)], 2),
+            stage("inversa", &[("P", -2500.0)], 3),
+        ],
+    )];
+    with_nonlinear(base, nl)
+}
+
+#[test]
+fn multilinear_spring_is_elastic_and_path_independent() {
+    let result = solved_nl(&multilinear_input(1500.0));
+    // s(u) = P: 1500 N no segundo ramo: u = 0,01 + 500/1000·0,02 = 0,02 m.
+    assert!(close(displacement(&result, 0, "N")[0], 0.02, EXACT));
+    assert!(displacement(&result, 1, "N")[0].abs() <= 1.0e-12);
+    assert!(close(displacement(&result, 2, "N")[0], -0.015, EXACT));
+    assert!(!result.nonlinear.unwrap().paths[0].path_dependent);
+}
+
+#[test]
+fn state_outside_the_declared_law_is_not_a_result() {
+    let result = run(&multilinear_input(2500.0));
+    assert_eq!(result.status, AnalysisStatus::OutsideDomain);
+    assert!(result.cases.is_empty());
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "law_outside_domain" && d.severity == Severity::Error)
+    );
+    assert_eq!(
+        result.nonlinear.unwrap().paths[0].status,
+        PathStatus::OutsideDomain
+    );
+}
+
+// ------------------------------------------ trajetória, malha e incremento ---
+
+const CANTILEVER_L: f64 = 2.0;
+const RECT_B: f64 = 0.1;
+const RECT_H: f64 = 0.3;
+
+fn plastic_moment() -> f64 {
+    FY * RECT_B * RECT_H * RECT_H / 4.0
+}
+
+/// Referência independente da formulação do motor: deslocamento da ponta de
+/// um balanço com carga P na ponta, por integração de κ(x)·x com a relação
+/// momento-curvatura fechada da seção retangular elastoplástica perfeita
+/// (regra do ponto médio, 200 000 trechos).
+fn cantilever_tip_reference(p: f64) -> f64 {
+    let (b, h, l) = (RECT_B, RECT_H, CANTILEVER_L);
+    let ei = E * b * h.powi(3) / 12.0;
+    let my = FY * b * h * h / 6.0;
+    let mp = 1.5 * my;
+    let ky = 2.0 * FY / (E * h);
+    let n = 200_000;
+    let dx = l / f64::from(n);
+    (0..n)
+        .map(|i| {
+            let x = (f64::from(i) + 0.5) * dx;
+            let m = p * x;
+            let kappa = if m <= my {
+                m / ei
+            } else {
+                ky / (3.0 * (1.0 - m / mp)).sqrt()
+            };
+            kappa * x * dx
+        })
+        .sum()
+}
+
+fn cantilever(elements: u32, layers: u32, control: Option<f64>, increments: u32) -> AnalysisInput {
+    let (b, h, l) = (RECT_B, RECT_H, CANTILEVER_L);
+    let s = props(b * h, h * b.powi(3) / 12.0, b * h.powi(3) / 12.0, 1.0e-4);
+    let base = input(
+        vec![node("A", [0.0; 3]), node("B", [l, 0.0, 0.0])],
+        vec![frame("AB", "A", "B", [0.0, 1.0, 0.0], s)],
+        vec![fixed("A")],
+        vec![case("P", vec![nodal("B", [0.0, -1.0, 0.0], [0.0; 3])])],
+    );
+    let pc = plastic_moment() / l;
+    let mut nl = model(
+        vec![steel("aço", 0.0)],
+        vec![rectangle("ret", "aço", b, h, layers)],
+        vec![nl_member("AB", "ret", elements, 3)],
+    );
+    let control = match control {
+        None => StageControl::Load,
+        Some(target) => StageControl::Displacement {
+            node: "B".into(),
+            dof: 1,
+            target: -target,
+        },
+    };
+    let factor = if matches!(control, StageControl::Load) {
+        0.95 * pc
+    } else {
+        1.0
+    };
+    nl.paths = vec![path(
+        "p",
+        vec![LoadStage {
+            id: "s".into(),
+            loads: vec![CaseFactor {
+                case: "P".into(),
+                factor,
+            }],
+            increments,
+            control,
+        }],
+    )];
+    with_nonlinear(base, nl)
+}
+
+/// Erros relativos do deslocamento da ponta em P = 0,5; 0,8; 0,9 e 0,95·Pc.
+fn cantilever_errors(elements: u32) -> Vec<f64> {
+    let result = solved_nl(&cantilever(elements, 400, None, 19));
+    let pc = plastic_moment() / CANTILEVER_L;
+    let steps = &result.nonlinear.as_ref().unwrap().paths[0].steps;
+    [10_usize, 16, 18, 19]
+        .iter()
+        .map(|&k| {
+            let step = &steps[k - 1];
+            let p = step.load_factor * 0.95 * pc;
+            let tip = -step.displacements[6 + 1];
+            (tip / cantilever_tip_reference(p) - 1.0).abs()
+        })
+        .collect()
+}
+
+#[test]
+fn cantilever_load_deflection_matches_independent_integration_and_converges_with_mesh() {
+    // Tolerância pré-registrada: 2 % com 64 subelementos (3 pontos de Gauss,
+    // 400 camadas); o erro deve diminuir com o refinamento (4 → 8 → 64).
+    const TOL: f64 = 0.02;
+    let coarse = cantilever_errors(4);
+    let middle = cantilever_errors(8);
+    let fine = cantilever_errors(64);
+    eprintln!("erros 4: {coarse:?}\nerros 8: {middle:?}\nerros 64: {fine:?}");
+    for f in &fine {
+        assert!(*f <= TOL, "erro {f} com 64 subelementos");
+    }
+    // Na carga mais alta (0,95·Pc) domina o erro de malha: diminui com o refinamento.
+    assert!(
+        fine[3] < middle[3] && middle[3] < coarse[3],
+        "{coarse:?} {middle:?} {fine:?}"
+    );
+    // Elástico (0,5·Pc < My/L = 0,667·Pc): exato para a malha cúbica.
+    assert!(fine[0] <= 1.0e-3);
+}
+
+#[test]
+fn displacement_control_approaches_the_collapse_load() {
+    // Carga de colapso analítica Pc = Mp/L. Sob controle de deslocamento a
+    // carga tende a Pc; comparada com a referência integrada invertida.
+    // Tolerância pré-registrada: 2 % (64 subelementos).
+    const TOL: f64 = 0.02;
+    let pc = plastic_moment() / CANTILEVER_L;
+    let ei = E * RECT_B * RECT_H.powi(3) / 12.0;
+    let tip_yield = (pc / 1.5) * CANTILEVER_L.powi(3) / (3.0 * ei);
+    let target = 6.0 * tip_yield;
+    let result = solved_nl(&cantilever(64, 100, Some(target), 30));
+    let steps = &result.nonlinear.as_ref().unwrap().paths[0].steps;
+    let last = steps.last().unwrap();
+    assert!(close(-last.displacements[7], target, 1.0e-9));
+    // Inversão da referência: P tal que δ(P) = alvo (bissecção).
+    let (mut lo, mut hi) = (0.0, 0.999_999 * pc);
+    for _ in 0..100 {
+        let mid = 0.5 * (lo + hi);
+        if cantilever_tip_reference(mid) < target {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let reference = 0.5 * (lo + hi);
+    assert!(
+        close(last.load_factor, reference, TOL),
+        "λ = {} contra {reference}",
+        last.load_factor
+    );
+    assert!(last.load_factor < pc * (1.0 + TOL) && reference > 0.95 * pc);
+    // Sensibilidade ao incremento: 15 passos dão o mesmo ponto (2e-3).
+    let coarse = solved_nl(&cantilever(64, 100, Some(target), 15));
+    let coarse_last = coarse.nonlinear.as_ref().unwrap().paths[0]
+        .steps
+        .last()
+        .unwrap()
+        .load_factor;
+    assert!(
+        close(coarse_last, last.load_factor, 2.0e-3),
+        "{coarse_last} contra {}",
+        last.load_factor
+    );
+}
+
+// ------------------------------------------- amolecimento e regularização ---
+
+const BAR_L: f64 = 1.0;
+const BAR_A: f64 = 0.01;
+const FC: f64 = 30.0e6;
+const FT: f64 = 3.0e6;
+const GF: f64 = 300.0;
+
+fn concrete(id: &str, ft: f64, softening: TensionSoftening) -> UniaxialLaw {
+    law(
+        id,
+        LawQuantity::StressStrain,
+        LawModel::Concrete {
+            compressive_strength_pa: FC,
+            peak_strain: 0.002,
+            ultimate_strain: 0.0035,
+            exponent: 2.0,
+            tensile_strength_pa: ft,
+            softening,
+        },
+    )
+}
+
+/// Barra tracionada de n subelementos (um por barra do modelo); o primeiro
+/// tem ft 1 % menor (imperfeição declarada) e concentra a fissura.
+fn softening_bar(
+    n: u32,
+    softening: TensionSoftening,
+    target: f64,
+    increments: u32,
+) -> AnalysisInput {
+    let h = BAR_L / f64::from(n);
+    let nodes: Vec<Node> = (0..=n)
+        .map(|i| node(&format!("N{i}"), [f64::from(i) * h, 0.0, 0.0]))
+        .collect();
+    let members: Vec<Member> = (0..n)
+        .map(|i| {
+            truss(
+                &format!("B{i}"),
+                &format!("N{i}"),
+                &format!("N{}", i + 1),
+                [0.0, 1.0, 0.0],
+                BAR_A,
+            )
+        })
+        .collect();
+    let mut supports = vec![pinned("N0")];
+    supports.extend((1..=n).map(|i| support(&format!("N{i}"), [O, F, F, O, O, O])));
+    let base = input(
+        nodes,
+        members,
+        supports,
+        vec![case(
+            "P",
+            vec![nodal(&format!("N{n}"), [1.0, 0.0, 0.0], [0.0; 3])],
+        )],
+    );
+    let mut nl = model(
+        vec![
+            concrete("fraco", 0.99 * FT, softening),
+            concrete("concreto", FT, softening),
+        ],
+        vec![
+            point_section("fraca", "fraco", BAR_A),
+            point_section("sã", "concreto", BAR_A),
+        ],
+        (0..n)
+            .map(|i| nl_member(&format!("B{i}"), if i == 0 { "fraca" } else { "sã" }, 1, 1))
+            .collect(),
+    );
+    nl.paths = vec![path(
+        "p",
+        vec![LoadStage {
+            id: "abre".into(),
+            loads: vec![CaseFactor {
+                case: "P".into(),
+                factor: 1.0,
+            }],
+            increments,
+            control: StageControl::Displacement {
+                node: format!("N{n}"),
+                dof: 0,
+                target,
+            },
+        }],
+    )];
+    with_nonlinear(base, nl)
+}
+
+/// Força e trabalho externo fechados da barra com fissura localizada no
+/// primeiro subelemento, para a abertura imposta u (ramo descendente).
+fn softening_reference(n: u32, etu: f64, u: f64) -> (f64, f64) {
+    let e0 = 2.0 * FC / 0.002;
+    let ft = 0.99 * FT;
+    let ecr = ft / e0;
+    let h = BAR_L / f64::from(n);
+    // u = h·[εcr + (1 − σ/ft)(εtu − εcr)] + (L − h)·σ/E0
+    let sigma = (u - h * etu) / ((L_MINUS(h)) / e0 - h * (etu - ecr) / ft);
+    let up = BAR_L * ecr;
+    let work = 0.5 * BAR_A * ft * up + 0.5 * (BAR_A * ft + BAR_A * sigma) * (u - up);
+    (BAR_A * sigma, work)
+}
+
+#[allow(non_snake_case)]
+fn L_MINUS(h: f64) -> f64 {
+    BAR_L - h
+}
+
+fn work_and_force(result: &AnalysisResult, end: usize) -> (f64, f64) {
+    let steps = &result.nonlinear.as_ref().unwrap().paths[0].steps;
+    let (mut w, mut u0, mut p0) = (0.0, 0.0, 0.0);
+    for s in steps {
+        let (u, p) = (s.displacements[6 * end], s.load_factor);
+        w += 0.5 * (p + p0) * (u - u0);
+        u0 = u;
+        p0 = p;
+    }
+    (p0, w)
+}
+
+#[test]
+fn crack_band_regularization_makes_dissipation_mesh_objective() {
+    // Tolerâncias pré-registradas: força e trabalho contra a solução fechada
+    // de cada malha, 5e-3 (trapézios com 400 passos); objetividade: energia
+    // dissipada das malhas regularizadas a 2 % entre si; sem regularização a
+    // energia cai pelo menos pela metade de n = 2 para n = 8.
+    const TOL: f64 = 5.0e-3;
+    let ft = 0.99 * FT;
+    let target = 0.9 * 2.0 * GF / ft;
+    let mut dissipated = Vec::new();
+    for n in [2_u32, 4, 8] {
+        let result = solved_nl(&softening_bar(
+            n,
+            TensionSoftening::FractureEnergy {
+                fracture_energy_n_per_m: GF,
+            },
+            target,
+            400,
+        ));
+        let h = BAR_L / f64::from(n);
+        let etu = 2.0 * GF / (ft * h);
+        let (force, work) = work_and_force(&result, n as usize);
+        let (rf, rw) = softening_reference(n, etu, target);
+        assert!(close(force, rf, TOL), "n = {n}: força {force} contra {rf}");
+        assert!(close(work, rw, TOL), "n = {n}: trabalho {work} contra {rw}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "negative_tangent_pivots")
+        );
+        dissipated.push(work - 0.5 * force * target);
+    }
+    let max = dissipated.iter().copied().fold(f64::MIN, f64::max);
+    let min = dissipated.iter().copied().fold(f64::MAX, f64::min);
+    assert!(
+        max / min - 1.0 <= 0.02,
+        "dissipação regularizada {dissipated:?}"
+    );
+    // Sem regularização (εtu fixo): a dissipação depende do tamanho do elemento.
+    let etu = 1.0e-3;
+    let mut plain = Vec::new();
+    for n in [2_u32, 8] {
+        let h = BAR_L / f64::from(n);
+        let target = h * (0.99 * FT / (2.0 * FC / 0.002)) + 0.8 * h * etu;
+        let result = solved_nl(&softening_bar(
+            n,
+            TensionSoftening::Linear {
+                ultimate_strain: etu,
+            },
+            target,
+            400,
+        ));
+        let (force, work) = work_and_force(&result, n as usize);
+        let (rf, _) = softening_reference(n, etu, target);
+        assert!(close(force, rf, TOL), "n = {n}: força {force} contra {rf}");
+        plain.push(work - 0.5 * force * target);
+    }
+    assert!(plain[1] < 0.5 * plain[0], "sem regularização {plain:?}");
+}

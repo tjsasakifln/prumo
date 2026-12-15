@@ -81,6 +81,7 @@ fn model() -> AnalysisInput {
         position_m: p,
     };
     AnalysisInput {
+        nonlinear: None,
         schema_version: SCHEMA_VERSION,
         units: UNITS.into(),
         label: "pórtico de referência".into(),

@@ -34,6 +34,8 @@ pub fn engine_identity() -> EngineIdentity {
             "condensation.static.v1".into(),
             "shell.flat.mitc4.v1".into(),
             "shell.flat.full_integration_locking_study.v1".into(),
+            "bar.fiber.displacement_based.euler_bernoulli.v1".into(),
+            "spring.nonlinear.uniaxial.v1".into(),
         ],
     }
 }
@@ -93,6 +95,7 @@ fn empty_result(input: &AnalysisInput) -> AnalysisResult {
         cases: Vec::new(),
         coupling: None,
         shell_mesh: None,
+        nonlinear: None,
         engineering_release: false,
     }
 }
@@ -129,6 +132,14 @@ fn run(
     capture: &mut Option<FreeSystem>,
 ) -> AnalysisResult {
     let mut result = empty_result(input);
+    if input.nonlinear.is_some() {
+        crate::nonlinear::analyse_nonlinear(input, cancel, &mut result);
+        if result.status != AnalysisStatus::Solved {
+            result.cases.clear();
+        }
+        result.engineering_release = false;
+        return result;
+    }
     result.shell_mesh = shell_mesh_report(input);
     let mut diagnostics = validate(input);
     if diagnostics.iter().any(|d| d.severity == Severity::Error) {
@@ -247,7 +258,10 @@ pub fn interior_nodes(input: &AnalysisInput) -> usize {
                 (*subdivisions as usize).saturating_sub(1)
             }
         })
-        .fold(0usize, usize::saturating_add)
+        .fold(
+            crate::nonlinear::interior_nodes(input),
+            usize::saturating_add,
+        )
 }
 
 pub fn validate(input: &AnalysisInput) -> Vec<Diagnostic> {
