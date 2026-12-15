@@ -1165,6 +1165,71 @@ fn beam_inside_a_shell_slab_is_not_counted_twice() {
     );
 }
 
+/// Pilar interno com um terço da seção dentro de uma abertura: só a parte
+/// dentro do material da laje é deduzida do pilar.
+#[test]
+fn column_partly_inside_an_opening_deducts_only_the_part_inside_the_slab() {
+    let directory = tempfile::tempdir().unwrap();
+    let host = service(&directory);
+    host.create("Pilar na abertura", prumo_domain::LengthUnit::Metre)
+        .unwrap();
+    let mat = material(&host, "Concreto de ensaio", RHO_CONCRETE);
+    let sec = section(&host, SIDE, SIDE);
+    let pts = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0], [2.0, 2.0]];
+    let mut columns = Vec::new();
+    for (k, c) in pts.iter().enumerate() {
+        let (obj, _, base, _) = member(
+            &host,
+            &format!("P{k}"),
+            "column",
+            coords([c[0], c[1], 0.0]),
+            coords([c[0], c[1], H]),
+            mat,
+            sec,
+        );
+        support(&host, base, fixed());
+        columns.push(obj);
+    }
+    // Abertura de 0,75 × 0,80 m a partir de x = 2,05: cobre a faixa
+    // 2,05 a 2,15 m da seção 0,30 × 0,30 m do pilar central (1/3 da seção).
+    let opening = [[2.05, 1.6], [2.8, 1.6], [2.8, 2.4], [2.05, 2.4]];
+    let surface = json!({"name":"Laje","role":"analytical_source","material_id":mat,
+        "frame":{"origin_m":[0.0,0.0,H],"u":[1.0,0.0,0.0],"v":[0.0,1.0,0.0]},"kind":{"kind":"solid_slab"},
+        "outline":pts[..4].iter().map(|c| json!({"x_m":c[0],"y_m":c[1]})).collect::<Vec<_>>(),
+        "openings":[{"name":"Furo","outline":opening.iter().map(|c| json!({"x_m":c[0],"y_m":c[1]})).collect::<Vec<_>>()}],
+        "thickness_m":T,"regions":[],
+        "supports":columns.iter().zip(&pts).map(|(id, c)| json!({"object_id":id,"point":{"x_m":c[0],"y_m":c[1]}})).collect::<Vec<_>>(),
+        "edge_conditions":[]});
+    edit(
+        &host,
+        json!({"edit":"edit_surfaces","command":{"action":"create","surface":surface}}),
+    );
+    let report = run(
+        &host,
+        LinearAnalysisOptions {
+            surfaces: mesh(0.5),
+            loads: LoadModelOptions {
+                self_weight: Some(SelfWeightOptions::default()),
+                ..LoadModelOptions::default()
+            },
+            ..LinearAnalysisOptions::default()
+        },
+    );
+    assert_eq!(report.status, "solved", "{:#?}", report.translation_issues);
+    let ledger = report.load_balance.as_ref().unwrap();
+    assert_eq!(ledger.status, "closed", "{}", diagnose(ledger));
+    let total = -case_of(ledger, "peso_proprio").applied_force_n[2];
+    let slab_w = RHO_CONCRETE * G * T * (16.0 - 0.75 * 0.8);
+    let columns_w = RHO_CONCRETE * G * 5.0 * SIDE * SIDE * H;
+    let corners = RHO_CONCRETE * G * 4.0 * 0.25 * SIDE * SIDE * T / 2.0;
+    let centre = RHO_CONCRETE * G * (2.0 / 3.0) * SIDE * SIDE * T / 2.0;
+    assert!(
+        close(total, slab_w + columns_w - corners - centre, TOL),
+        "{total} contra {}",
+        slab_w + columns_w - corners - centre
+    );
+}
+
 // ------------------------------------------------------------------ ligações e invalidação
 
 /// Pilar que nasce sobre a laje sem apoio declarado: a coincidência não liga.
