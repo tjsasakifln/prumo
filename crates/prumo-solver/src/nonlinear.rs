@@ -34,9 +34,15 @@ pub const METHOD_PDELTA: &str = "Segunda ordem linearizada: K + Kg(N) com N iter
 pub const METHOD_COROTATIONAL: &str = "Grandes deslocamentos e rotações com pequenas deformações: barra corrotacional, Newton-Raphson incremental-iterativo sob controle de carga (incremento sem convergência dividido ao meio até 10 vezes; tangente indefinida fora do equilíbrio substituída pela do início do incremento), tangente por diferenças centrais das forças internas";
 pub const CRITERIA: &str = "Convergência quando, ao mesmo tempo: ‖R‖∞/‖F‖∞ ≤ force_tolerance (na formulação corotacional, ‖R‖∞ abaixo do piso de arredondamento 64·ε·EA·|x|máx/L₀ também é aceito, porque a corda vem da diferença de posições absolutas); ‖Δu‖∞/‖u‖∞ ≤ displacement_tolerance (rotações multiplicadas pelo maior comprimento de subelemento, para que translações e rotações tenham a mesma unidade); |Δuᵀ R| / |Δu₁ᵀ R₀| ≤ energy_tolerance. Estabilidade: a matriz tangente deve ser definida positiva (LDLᵀ sem pivotamento); perda dessa propriedade com a rigidez elástica definida positiva é instabilidade, e com ela singular é mecanismo.";
 
+/// Sub-elements of each frame member requested by the nonlinear (PRU-026)
+/// or the modal (PRU-028) procedure; 1 otherwise.
 pub fn min_segments(input: &AnalysisInput) -> u32 {
-    input.settings.nonlinear.as_ref().map_or(1, |n| {
-        n.segments_per_member.clamp(1, MAX_SEGMENTS_PER_MEMBER)
+    if let Some(n) = input.settings.nonlinear.as_ref() {
+        return n.segments_per_member.clamp(1, MAX_SEGMENTS_PER_MEMBER);
+    }
+    input.settings.modal.as_ref().map_or(1, |m| {
+        m.segments_per_member
+            .clamp(1, crate::modal_contract::MAX_MODAL_SEGMENTS)
     })
 }
 

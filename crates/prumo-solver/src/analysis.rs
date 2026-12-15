@@ -94,6 +94,7 @@ pub(crate) fn empty_result(input: &AnalysisInput) -> AnalysisResult {
         coupling: None,
         shell_mesh: None,
         nonlinear: None,
+        modal: None,
         engineering_release: false,
     }
 }
@@ -116,22 +117,60 @@ pub struct FreeSystem {
 /// Runs the analysis and also returns the assembled free system.
 pub fn analyse_capturing(input: &AnalysisInput) -> (AnalysisResult, Option<FreeSystem>) {
     let mut capture = Some(FreeSystem::default());
-    let result = run(input, &AtomicBool::new(false), &mut capture);
+    let result = run(
+        input,
+        &AtomicBool::new(false),
+        &mut capture,
+        &mut AssemblyCapture::default(),
+    );
     (result, capture.filter(|c| !c.matrix.is_empty()))
 }
 
 pub fn analyse_with_cancel(input: &AnalysisInput, cancel: &AtomicBool) -> AnalysisResult {
-    run(input, cancel, &mut None)
+    run(input, cancel, &mut None, &mut AssemblyCapture::default())
+}
+
+/// Stops the analysis after the assembly and keeps the modal system
+/// (stiffness and mass of the free equations), for the client checks.
+#[derive(Default)]
+pub(crate) struct AssemblyCapture {
+    pub(crate) only: bool,
+    pub(crate) modal: Option<crate::modal::ModalSystem>,
+}
+
+/// Validates and assembles the stiffness and mass of the free equations
+/// exactly as the analysis does, without factorizing (PRU-028 client).
+pub fn modal_system(input: &AnalysisInput) -> Result<crate::modal::ModalSystem, String> {
+    let mut assembly = AssemblyCapture {
+        only: true,
+        modal: None,
+    };
+    let result = run(input, &AtomicBool::new(false), &mut None, &mut assembly);
+    assembly.modal.ok_or_else(|| {
+        let codes: Vec<&str> = result
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .map(|d| d.code.as_str())
+            .collect();
+        format!(
+            "a entrada não produz o sistema modal ({})",
+            codes.join(", ")
+        )
+    })
 }
 
 fn run(
     input: &AnalysisInput,
     cancel: &AtomicBool,
     capture: &mut Option<FreeSystem>,
+    assembly: &mut AssemblyCapture,
 ) -> AnalysisResult {
     // Second order, stability and state-dependent members (PRU-026).
     if input.settings.nonlinear.is_some() {
-        return crate::nonlinear::run(input, cancel);
+        let mut result = crate::nonlinear::run(input, cancel);
+        crate::modal::block(input, &mut result);
+        return result;
     }
     let mut result = empty_result(input);
     result.shell_mesh = shell_mesh_report(input);
@@ -140,13 +179,23 @@ fn run(
         diagnostics.sort_by_key(|d| d.severity);
         result.diagnostics = diagnostics;
         result.status = AnalysisStatus::Refused;
+        crate::modal::block(input, &mut result);
         return result;
     }
-    let outcome = solve(input, cancel, &mut diagnostics, &mut result, capture);
+    let outcome = solve(
+        input,
+        cancel,
+        &mut diagnostics,
+        &mut result,
+        capture,
+        assembly,
+    );
     result.status = outcome;
     if outcome != AnalysisStatus::Solved {
         result.cases.clear();
     }
+    // A blocked analysis never exposes modes, masses or participation.
+    crate::modal::block(input, &mut result);
     diagnostics.sort_by_key(|d| d.severity);
     result.diagnostics = diagnostics;
     result.engineering_release = false;
@@ -544,7 +593,11 @@ pub fn validate(input: &AnalysisInput) -> Vec<Diagnostic> {
     let member_ids: BTreeSet<&str> = members.keys().copied().collect();
     shell_analysis::validate_shells(input, &nodes, &member_ids, &mut out);
     let shell_ids: BTreeSet<&str> = input.shells.iter().map(|s| s.id.as_str()).collect();
-    if input.load_cases.is_empty() {
+    if let Some(modal) = &input.settings.modal {
+        out.extend(crate::mass::validate_modal(input, modal));
+    }
+    // A modal analysis alone needs no load case (PRU-028).
+    if input.load_cases.is_empty() && input.settings.modal.is_none() {
         out.push(diagnostic(
             Severity::Error,
             "no_load_case",
@@ -752,6 +805,11 @@ fn validate_load(
 }
 
 /// Section properties at a fraction of the flexible length.
+/// Section properties at a fraction of the flexible length (mass ledger).
+pub(crate) fn section_at(member: &Member, fraction: f64) -> SectionProperties {
+    props_at(member, fraction)
+}
+
 fn props_at(member: &Member, fraction: f64) -> SectionProperties {
     match &member.section {
         SectionDefinition::Constant { properties } => *properties,
@@ -1105,6 +1163,7 @@ fn solve(
     diagnostics: &mut Vec<Diagnostic>,
     result: &mut AnalysisResult,
     capture: &mut Option<FreeSystem>,
+    assembly: &mut AssemblyCapture,
 ) -> AnalysisStatus {
     let settings = &input.settings;
     let Some(model) = discretize(input, diagnostics) else {
@@ -1392,6 +1451,87 @@ fn solve(
             kff.add_upper(r, c, v);
         }
     }
+    // Mass of the free equations (PRU-028), assembled in the node frames and
+    // transformed by the same T as the stiffness: M* = Tᵀ·M·T. Rotational
+    // inertia of dependent degrees and the parallel-axis terms of rigid
+    // links and diaphragms follow from T exactly.
+    let modal_system = if let Some(modal) = settings.modal.as_ref() {
+        let Some(blocks) =
+            crate::mass::blocks(input, modal, &model, &node_index, &dof_active, diagnostics)
+        else {
+            return AnalysisStatus::Refused;
+        };
+        let mut mass_ext = SymmetricTriplets::new(total + dependent);
+        for (count, block) in blocks.iter().enumerate() {
+            if count % 256 == 0 && cancel.load(Ordering::Acquire) {
+                return AnalysisStatus::Cancelled;
+            }
+            let b = frame_block(&block.nodes);
+            let m = &b * &block.matrix * b.transpose();
+            let map = element_map(&block.nodes);
+            for (r, gr) in map.iter().enumerate() {
+                let Some(gr) = gr else { continue };
+                for (c, gc) in map.iter().enumerate() {
+                    let Some(gc) = gc else { continue };
+                    if gr <= gc {
+                        mass_ext.add_upper(*gr, *gc, m[(r, c)]);
+                    }
+                }
+            }
+        }
+        if dependent > 0 {
+            let products = transformation.product_entries(&mass_ext);
+            let estimate = (mass_ext.nonzeros() as u64)
+                .saturating_add(products)
+                .saturating_mul(crate::condensation::TRIPLET_BYTES);
+            if estimate > settings.max_memory_bytes {
+                result.dofs.estimated_memory_bytes = estimate;
+                diagnostics.push(diagnostic(Severity::Error, "memory_limit_exceeded", format!("A massa transformada M* = Tᵀ·M·T exigiria cerca de {estimate} bytes, acima do limite de {} bytes; nada foi montado.", settings.max_memory_bytes)));
+                return AnalysisStatus::LimitExceeded;
+            }
+        }
+        let mass_star = if dependent > 0 {
+            transformation.matrix(&mass_ext)
+        } else {
+            mass_ext.clone()
+        };
+        let mut mff = SymmetricTriplets::new(free);
+        for (r, c, v) in mass_star.entries() {
+            if r < free && c < free {
+                mff.add_upper(r, c, v);
+            }
+        }
+        let dofs: Vec<[crate::modal::Equation; 6]> = slots
+            .iter()
+            .map(|node| {
+                node.map(|slot| match slot {
+                    Slot::Inactive => crate::modal::Equation::Inactive,
+                    Slot::Free(k) => crate::modal::Equation::Free(k),
+                    Slot::Prescribed(k) => crate::modal::Equation::Prescribed(k),
+                    Slot::Dependent(k) => crate::modal::Equation::Dependent(k),
+                })
+            })
+            .collect();
+        Some(crate::modal::ModalSystem::new(
+            input,
+            modal,
+            kff.clone(),
+            mff,
+            &mass_ext,
+            model.labels.clone(),
+            model.user_nodes,
+            frames.clone(),
+            dofs,
+            (free, prescribed),
+            transformation.dependent.clone(),
+        ))
+    } else {
+        None
+    };
+    if assembly.only {
+        assembly.modal = modal_system;
+        return AnalysisStatus::Solved;
+    }
     // Ordering and memory estimate before allocating the profile.
     let order = sparse::reverse_cuthill_mckee(&kff);
     let mut inverse = vec![0; free];
@@ -1543,6 +1683,17 @@ fn solve(
             substructures: Vec::new(),
             retained_equations: None,
         });
+    }
+    // Natural modes on the factor of K (PRU-028): K is positive definite
+    // here (every pivot positive), so ω² = 0 never reaches the procedure.
+    if let (Some(system), Some(modal)) = (&modal_system, settings.modal.as_ref()) {
+        let budget = settings.max_memory_bytes.saturating_sub(memory);
+        let (report, status) =
+            crate::modal::solve(modal, system, &factor, budget, cancel, diagnostics);
+        result.modal = Some(report);
+        if status != AnalysisStatus::Solved {
+            return status;
+        }
     }
     // Static condensation of subsystems (superelements), when declared.
     let condensed = if input.coupling.substructures.is_empty() {

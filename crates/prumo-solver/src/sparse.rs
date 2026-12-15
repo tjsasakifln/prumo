@@ -436,3 +436,155 @@ pub fn inverse_norm_estimate(factor: &SkylineFactor, scale: &[f64]) -> f64 {
     let alt_estimate = 2.0 * y.iter().map(|v| v.abs()).sum::<f64>() / (3.0 * n as f64);
     estimate.max(alt_estimate)
 }
+
+/// Inertia count of a symmetric (possibly indefinite) matrix by LDLᵀ without
+/// pivoting (Sylvester's law of inertia): the number of negative pivots equals
+/// the number of negative eigenvalues when no pivot vanishes. Used by the
+/// Sturm checks of the modal analysis (PRU-028) on K − σM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inertia {
+    /// Every pivot was clear of zero: number of negative pivots.
+    Counted {
+        negative: usize,
+    },
+    /// A pivot |d_j| ≤ tolerance · max|a_ij| of its column: σ is (nearly) an
+    /// eigenvalue and the count is not reliable. The caller moves σ.
+    NearSingular,
+    Cancelled,
+}
+
+/// Stored coefficients of the skyline of `matrix` under `order`, before any
+/// allocation, so that the caller can refuse a factorization above its budget.
+pub fn profile_size(matrix: &SymmetricTriplets, order: &[usize]) -> usize {
+    let mut inverse = vec![0; matrix.size()];
+    for (new, &old) in order.iter().enumerate() {
+        inverse[old] = new;
+    }
+    profile_entries(&profile(matrix, &inverse))
+}
+
+/// Counts the negative pivots of the LDLᵀ factorization of `matrix` without
+/// pivoting. Nothing is modified to keep the arithmetic going: a vanishing
+/// pivot yields [`Inertia::NearSingular`].
+pub fn negative_pivots(
+    matrix: &SymmetricTriplets,
+    order: &[usize],
+    tolerance: f64,
+    cancel: &AtomicBool,
+) -> Inertia {
+    let n = matrix.size();
+    let mut inverse = vec![0; n];
+    for (new, &old) in order.iter().enumerate() {
+        inverse[old] = new;
+    }
+    let first = profile(matrix, &inverse);
+    let mut start = Vec::with_capacity(n + 1);
+    let mut total = 0;
+    for (column, &row) in first.iter().enumerate() {
+        start.push(total);
+        total += column - row + 1;
+    }
+    let mut values = vec![0.0; total];
+    let mut column_scale = vec![0.0_f64; n];
+    for (r, c, v) in matrix.entries() {
+        let (a, b) = (inverse[r], inverse[c]);
+        let (row, col) = if a <= b { (a, b) } else { (b, a) };
+        values[start[col] + row - first[col]] += v;
+    }
+    for j in 0..n {
+        for i in first[j]..=j {
+            let v = values[start[j] + i - first[j]].abs();
+            column_scale[j] = column_scale[j].max(v);
+            column_scale[i] = column_scale[i].max(v);
+        }
+    }
+    let mut negative = 0;
+    for j in 0..n {
+        if j % 64 == 0 && cancel.load(Ordering::Acquire) {
+            return Inertia::Cancelled;
+        }
+        let fj = first[j];
+        let sj = start[j];
+        for i in fj..j {
+            let fi = first[i];
+            let si = start[i];
+            let from = fi.max(fj);
+            let mut sum = values[sj + i - fj];
+            for k in from..i {
+                sum -= values[si + k - fi] * values[sj + k - fj];
+            }
+            values[sj + i - fj] = sum;
+        }
+        let mut d = values[sj + j - fj];
+        for i in fj..j {
+            let g = values[sj + i - fj];
+            let di = values[start[i] + i - first[i]];
+            let l = g / di;
+            d -= l * g;
+            values[sj + i - fj] = l;
+        }
+        if !d.is_finite() || d.abs() <= tolerance * column_scale[j] {
+            return Inertia::NearSingular;
+        }
+        if d < 0.0 {
+            negative += 1;
+        }
+        values[sj + j - fj] = d;
+    }
+    Inertia::Counted { negative }
+}
+
+#[cfg(test)]
+mod inertia_tests {
+    use super::*;
+
+    #[test]
+    fn negative_pivots_count_the_eigenvalues_below_the_shift() {
+        // diag(1, 2, 3) shifted by σ: negative eigenvalues are those below σ.
+        let shifted = |sigma: f64| {
+            let mut m = SymmetricTriplets::new(3);
+            for (i, v) in [1.0, 2.0, 3.0].into_iter().enumerate() {
+                m.add_upper(i, i, v - sigma);
+            }
+            // A coupling that keeps the eigenvalues of the tridiagonal
+            // [[2, 1], [1, 2]] block: 1 and 3.
+            m
+        };
+        let order = vec![0, 1, 2];
+        let none = AtomicBool::new(false);
+        assert_eq!(
+            negative_pivots(&shifted(0.5), &order, 1e-13, &none),
+            Inertia::Counted { negative: 0 }
+        );
+        assert_eq!(
+            negative_pivots(&shifted(2.5), &order, 1e-13, &none),
+            Inertia::Counted { negative: 2 }
+        );
+        assert_eq!(
+            negative_pivots(&shifted(2.0), &order, 1e-13, &none),
+            Inertia::NearSingular
+        );
+        // Coupled 2×2 [[2, 1], [1, 2]] − σI: eigenvalues 1 − σ and 3 − σ.
+        let mut m = SymmetricTriplets::new(2);
+        m.add_upper(0, 0, 2.0 - 2.0);
+        m.add_upper(1, 1, 2.0 - 2.0);
+        m.add_upper(0, 1, 1.0);
+        // Zero leading pivot: reported, never guessed.
+        assert_eq!(
+            negative_pivots(&m, &[0, 1], 1e-13, &none),
+            Inertia::NearSingular
+        );
+        let mut m = SymmetricTriplets::new(2);
+        m.add_upper(0, 0, 2.0 - 1.5);
+        m.add_upper(1, 1, 2.0 - 1.5);
+        m.add_upper(0, 1, 1.0);
+        assert_eq!(
+            negative_pivots(&m, &[0, 1], 1e-13, &none),
+            Inertia::Counted { negative: 1 }
+        );
+        assert_eq!(
+            negative_pivots(&m, &[0, 1], 1e-13, &AtomicBool::new(true)),
+            Inertia::Cancelled
+        );
+    }
+}

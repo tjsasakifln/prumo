@@ -446,6 +446,18 @@ impl BarSegment {
         })
     }
 
+    /// Static shape Γ (12 × 12): local flexible-end dofs as a function of the
+    /// node-side local dofs, d = Γ·a, with the released dofs eliminated by
+    /// static condensation (b = −K_bb⁻¹·K_ba·a). The mass of a bar with
+    /// releases is ΓᵀMΓ (PRU-028): the element keeps its static shape
+    /// functions. End springs are refused by the modal analysis.
+    pub fn static_shape(&self, condensed: &Condensed) -> DMatrix<f64> {
+        match &condensed.internal {
+            None => condensed.p.clone(),
+            Some((_, kbb_inv_kba, _)) => &condensed.p - &condensed.q * kbb_inv_kba,
+        }
+    }
+
     /// Fixed-end forces in local node-side dofs (after condensation).
     pub fn condensed_fixed_end_forces(&self, condensed: &Condensed, case: usize) -> DVector<f64> {
         let f = fixed_end_forces(&self.props, self.length, self.kind, &self.loads[case]);

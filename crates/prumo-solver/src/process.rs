@@ -294,6 +294,11 @@ fn verify(
     if result.engine.version != crate::analysis::ENGINE_VERSION {
         return mismatch("Versão do motor do processo isolado");
     }
+    // Modal answer (PRU-028): the ledger, the assembly, every residual,
+    // Rayleigh quotient, M-orthonormality, participation and a Sturm count
+    // are recomputed here; a blocked answer must carry no value.
+    crate::modal::recheck(input, result)
+        .map_err(|e| WorkerError::Protocol(format!("Análise modal não confere: {e}.")))?;
     if result.status == AnalysisStatus::Solved {
         // Every node and member of the input appears exactly once, and
         // reactions only name input nodes.
