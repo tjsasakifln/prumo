@@ -773,7 +773,7 @@ fn validate_coupling(project: &Project, state: &MechanicsState) -> Result<(), Do
             if let Some(z0) = elevation(d.master_node_id) {
                 for node in &d.node_ids {
                     if let Some(z) = elevation(*node)
-                        && !((z - z0).abs() <= DIAPHRAGM_PLANE_TOLERANCE_M)
+                        && (z - z0).abs() > DIAPHRAGM_PLANE_TOLERANCE_M
                     {
                         return Err(invalid(format!(
                             "{context}: o nó '{}' está em z = {z} m e o mestre em z = {z0} m (|Δz| acima de {DIAPHRAGM_PLANE_TOLERANCE_M} m). O diafragma rígido ou semirrígido atua só no plano horizontal XY; pavimento inclinado ou nós de níveis diferentes são recusados. Separe um diafragma por nível.",

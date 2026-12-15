@@ -245,7 +245,7 @@ pub fn validate(input: &AnalysisInput, out: &mut Vec<Diagnostic>) {
         {
             for node in &diaphragm.nodes {
                 if let Some(z) = elevation.get(node.as_str())
-                    && !((z - z0).abs() <= DIAPHRAGM_PLANE_TOLERANCE_M)
+                    && (z - z0).abs() > DIAPHRAGM_PLANE_TOLERANCE_M
                 {
                     out.push(error("diaphragm_not_horizontal", id, Some(node), None, format!("Diafragma '{id}': o nó '{node}' está em z = {z} m e o mestre '{}' em z = {z0} m (|Δz| acima de {DIAPHRAGM_PLANE_TOLERANCE_M} m). O diafragma atua só no plano horizontal XY; pavimento inclinado ou nós de níveis diferentes são recusados antes da solução. Separe um diafragma por nível ou use vínculos rígidos completos.", diaphragm.master_node)));
                 }

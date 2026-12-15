@@ -573,9 +573,33 @@ fn semirigid_diaphragm_uses_the_slab_shells_and_refuses_nodes_outside_them() {
             .iter()
             .any(|d| d.code == "semirigid_diaphragm_hypothesis")
     );
-    // Um nó fora das cascas (base do pilar): recusado pelo motor com o nó.
+    // A base do pilar está em outro nível: o domínio recusa o diafragma na
+    // edição (plano horizontal), sem gravar.
     let mut nodes = tops.to_vec();
     nodes.push(base);
+    let before = host.read().unwrap().revision;
+    let edit_value: ModelEdit = serde_json::from_value(json!({"edit":"edit_mechanics","command":{"operation":"put_diaphragm","id":diaphragm,
+        "diaphragm":{"name":"Pavimento 1","kind":"semi_rigid","master_node_id":master,"node_ids":nodes,
+        "slab":null,"mass_centre":null,"justification":"Laje modelada em cascas."}}}))
+    .unwrap();
+    let error = host.edit_model(before, edit_value).unwrap_err();
+    assert!(
+        format!("{error}").contains("plano horizontal XY"),
+        "{error}"
+    );
+    assert_eq!(host.read().unwrap().revision, before);
+    // Um nó no mesmo nível, mas fora das cascas: recusado pelo motor com o nó.
+    let outside = edit(
+        &host,
+        json!({"edit":"add_analytical_node","name":"Fora da laje","position":{"values":[6.0,0.0,HEIGHT],"unit":"metre"}}),
+    )
+    .model
+    .analytical_nodes
+    .last()
+    .unwrap()
+    .id;
+    let mut nodes = tops.to_vec();
+    nodes.push(outside);
     put(&host, nodes);
     let revision = host.read().unwrap().revision;
     let report = host
@@ -590,7 +614,7 @@ fn semirigid_diaphragm_uses_the_slab_shells_and_refuses_nodes_outside_them() {
         .iter()
         .find(|d| d.code == "semirigid_diaphragm_requires_shells")
         .unwrap();
-    assert_eq!(refused.node.as_deref(), Some(base.to_string().as_str()));
+    assert_eq!(refused.node.as_deref(), Some(outside.to_string().as_str()));
 }
 
 fn recorded_status(host: &ProjectService, record: Uuid) -> String {

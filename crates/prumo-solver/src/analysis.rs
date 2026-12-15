@@ -2589,7 +2589,7 @@ pub fn recheck_residual(input: &AnalysisInput, result: &AnalysisResult) -> Resul
                     continue;
                 }
                 let tolerance = RESIDUAL_RECHECK_TOLERANCE * weight[i][dof] + floor[dof / 3];
-                if !(residual[i][dof].abs() <= tolerance) {
+                if residual[i][dof].is_nan() || residual[i][dof].abs() > tolerance {
                     return Err(format!(
                         "caso '{}': K·u − F recalculado no nó '{}', grau {}, deixa resíduo {:.3e} (tolerância {:.3e}); deslocamentos, reações ou forças de vínculo não conferem",
                         case.id, model.labels[i], DOF_LABELS[dof], residual[i][dof], tolerance
