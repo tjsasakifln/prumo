@@ -1743,3 +1743,47 @@ fn recheck_detects_tampered_nonlinear_results() {
         path.steps.retain(|s| s.stage == 0);
     });
 }
+
+#[test]
+fn each_convergence_criterion_is_required() {
+    // Cada critério é exigido sozinho: com os outros dois frouxos, todos os
+    // passos aceitos ainda atendem ao critério mantido estrito. Dois níveis:
+    // 0,9 (o preditor pode ser aceito sem iterar) e 1e-3 (todo passo itera).
+    let strict = NonlinearControls::default();
+    for (kept, loose) in (0..3).flat_map(|k| [(k, 0.9), (k, 1.0e-3)]) {
+        let mut input = cantilever(8, 50, None, 4);
+        let nl = input.nonlinear.as_mut().unwrap();
+        nl.controls.residual_tolerance = if kept == 0 {
+            strict.residual_tolerance
+        } else {
+            loose
+        };
+        nl.controls.displacement_tolerance = if kept == 1 {
+            strict.displacement_tolerance
+        } else {
+            loose
+        };
+        nl.controls.energy_tolerance = if kept == 2 {
+            strict.energy_tolerance
+        } else {
+            loose
+        };
+        let result = solved_nl(&input);
+        let path = &result.nonlinear.as_ref().unwrap().paths[0];
+        assert!(
+            path.steps.iter().any(|s| s.iterations > 1),
+            "regime plástico"
+        );
+        for step in &path.steps {
+            let (value, limit) = match kept {
+                0 => (step.residual_ratio, strict.residual_tolerance),
+                1 => (step.displacement_ratio, strict.displacement_tolerance),
+                _ => (step.energy_ratio, strict.energy_tolerance),
+            };
+            assert!(
+                value <= limit,
+                "critério {kept}, frouxo {loose}: {value:e} > {limit:e}"
+            );
+        }
+    }
+}

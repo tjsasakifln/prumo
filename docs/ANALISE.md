@@ -1,4 +1,4 @@
-# Análise estática linear (PRU-021 a PRU-024)
+# Análise estática linear (PRU-021 a PRU-024) e não linear física (PRU-027)
 
 Este documento descreve o contrato do motor `prumo-solver`, a convenção de sinais e os limites do que está implementado. A análise está **em qualificação**: não dimensiona, não verifica normas, não libera emissão e todo resultado traz `engineering_release: false`.
 
@@ -83,10 +83,22 @@ O motor recusa ainda barras só tração, só compressão e cabos (`nonlinear_me
 - Cascas e barras só se ligam por declaração: nó compartilhado pelo apoio de superfície (PRU-023), vínculo rígido, equação ou a ligação pela seção (`surfaces.support_connection = "section"`), que acrescenta à malha o contorno da seção recortado pela superfície e vincula rigidamente ao nó da barra todos os nós da malha dentro da seção. Coincidência de posição não liga nada: sem vínculo, a laje solta é um mecanismo.
 - O cliente do processo isolado recalcula o equilíbrio (incluindo cascas e forças internas dos vínculos) e reconfere que os deslocamentos devolvidos satisfazem cada relação de vínculo (`recheck_kinematics`, tolerância relativa 1e-9).
 
+## Não linearidade física (PRU-027)
+
+- Hipóteses do projeto em `edit_mechanics`: `put_constitutive_law` (lei uniaxial, grandeza, parâmetros em SI e origem obrigatória), `put_fiber_section` (retângulos divididos e fibras pontuais em eixos locais, cada um com uma lei tensão-deformação), `put_nonlinear_member` (barra analítica por fibras, subelementos e pontos de Gauss-Legendre) e `put_nonlinear_spring` (mola num grau livre de um nó, eixos de engenharia). O domínio valida com as regras do motor; nenhum valor normativo é sugerido. Uma lei citada não pode ser retirada.
+- Leis: linear; bilinear com encruamento cinemático ou isotrópico e deformação máxima opcional; poligonal elástica (fora das abscissas declaradas o estado é `outside_domain`); unilateral com folga; concreto (parábola-retângulo na compressão, tração linear até ft, amolecimento linear ou por energia de fratura com banda de fissuração εtu = 2·Gf/(ft·h), descarga secante e fechamento de fissura).
+- Elemento: barra de Euler-Bernoulli por deslocamentos, axial linear e flexão cúbica, ε = ε0 − y·κz + z·κy, com N = Σσ·A, Mz = −Σσ·y·A, My = Σσ·z·A. Cisalhamento e torção ficam elásticos. Curvatura linear por subelemento: o erro exige estudo de malha (ver evidências). Barras sem atribuição usam o elemento linear, que o caso elástico reproduz exatamente.
+- Trajetórias: cada trajetória parte do estado virgem e tem etapas com o total Σ fator·ação ao fim da etapa (pode descarregar ou inverter). Cada ação nodal do projeto é um caso; sem `action_id` o fator multiplica a soma. Combinações não são superpostas (`superposition_valid` sempre falso).
+- Solução: Newton-Raphson completo com tangente consistente, controle de carga ou de deslocamento (sistema aumentado com fator de carga incógnito), bissecção declarada. Convergência só com os três critérios: resíduo ‖R‖∞ relativo à escala de carga, incremento de deslocamento (translações e rotações separadas) e energia |δuᵀ·R| relativa à primeira iteração. Tangente singular, divergência, limite de iterações ou de passos interrompem a trajetória com etapa, fração, nó, grau e modo; nenhuma rigidez é acrescentada. Pivôs negativos são admitidos e avisados (ramo descendente).
+- Estados: `solved` só quando todas as trajetórias convergem; `not_converged` e `outside_domain` retiram todos os estados finais. O relatório traz as leis com a origem, o histórico de passos (resíduo, deslocamento, energia, iterações, pontos inelásticos), o estado de cada ponto de integração (rigidez tangente relativa, fissuração, plastificação), estudos momento-curvatura e a dependência de trajetória.
+- O cliente refaz cada passo convergido a partir das leis declaradas e recusa a resposta se o resíduo, os estados, o fator de carga, o deslocamento controlado ou os esforços finais não conferem (`recheck`).
+- A análise linear não depende das leis (mudá-las não a torna obsoleta) e recusa mola não linear (`nonlinear_spring_requires_nonlinear_analysis`) em vez de ignorá-la. A análise não linear recusa cascas, vínculos acoplados, liberações, seção variável e subdivisão de treliça com código.
+- Não são aplicados coeficientes normativos simplificados de rigidez (`simplified_coefficients` sempre vazio): a análise não linear física é separada deles.
+
 ## Limites conhecidos
 
 - Um único caso de carga ("acoes"): a soma das ações nodais. Combinações, cargas de vão vindas do modelo e ações térmicas do modelo ainda não são traduzidas, embora o motor as aceite pelo contrato.
-- Sem não linearidade geométrica ou material, sem dinâmica, sem empenamento.
+- Sem não linearidade geométrica (PRU-026), sem dinâmica, sem empenamento. A não linearidade física (PRU-027) cobre barras por fibras e molas; cascas, contato e leis normativas transcritas não estão disponíveis.
 - Cascas: a ligação pilar-laje por um único nó continua o padrão e é singular (rotação sob momento concentrado). A ligação pela seção (PRU-024) é opcional e explícita; os cantos da região rígida continuam pontos singulares, e momentos junto à face do pilar não são valores de dimensionamento.
 - Diafragma rígido só no plano XY global; o centro de massa informado não acompanha transformações do modelo; padrões e cópias não copiam diafragmas e equações. O domínio ainda não tem ações de superfície (a tradução só gera ações nodais); regiões de espessura, lajes nervuradas e bordas apoiadas em vigas são recusadas com código. A recuperação SPR no contorno não foi implementada; o momento de borda engastada converge devagar (ver evidências).
 - O resultado completo não é persistido no projeto; apenas o resumo com hash.
