@@ -43,7 +43,7 @@ fn base(
     loads: Vec<Load>,
 ) -> AnalysisInput {
     AnalysisInput {
-        nonlinear: None,
+        physical: None,
         schema_version: SCHEMA_VERSION,
         units: UNITS.into(),
         label: "casca".into(),

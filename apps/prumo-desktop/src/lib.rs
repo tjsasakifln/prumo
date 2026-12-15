@@ -846,6 +846,7 @@ impl Desktop {
                 },
                 ..Default::default()
             },
+            second_order: request.second_order.as_ref().map(second_order_settings),
             ..Default::default()
         };
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1107,4 +1108,35 @@ pub fn read_ifc_file(path: &std::path::Path) -> Result<(String, String), String>
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Arquivo IFC".into());
     Ok((name, content))
+}
+
+/// Converte as escolhas do painel no contrato de segunda ordem do motor.
+fn second_order_settings(
+    request: &prumo_ui::analysis::SecondOrderRequest,
+) -> prumo_solver::NonlinearSettings {
+    prumo_solver::NonlinearSettings {
+        formulation: match request.formulation {
+            "first_order" => prumo_solver::GeometricFormulation::FirstOrder,
+            "corotational" => prumo_solver::GeometricFormulation::Corotational,
+            _ => prumo_solver::GeometricFormulation::PDelta,
+        },
+        segments_per_member: request.segments_per_member,
+        load_steps: request.load_steps,
+        buckling: request
+            .buckling
+            .then(prumo_solver::BucklingSettings::default),
+        imperfections: request
+            .sway
+            .iter()
+            .map(|sway| prumo_solver::Imperfection::GlobalSway {
+                direction: sway.direction,
+                ratio: sway.ratio,
+                origin: prumo_solver::ImperfectionOrigin {
+                    source: sway.source.clone(),
+                    justification: sway.justification.clone(),
+                },
+            })
+            .collect(),
+        ..Default::default()
+    }
 }

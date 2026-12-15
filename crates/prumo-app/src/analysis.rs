@@ -77,6 +77,15 @@ pub struct LinearAnalysisOptions {
     /// Subsistemas condensados na solução, com recuperação dos internos.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub substructures: Vec<SubstructureRequest>,
+    /// Segunda ordem geométrica, flambagem elástica e imperfeições (PRU-026).
+    /// Ausente: análise linear de primeira ordem, que recusa contato e
+    /// barras dependentes do estado.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_order: Option<solver::NonlinearSettings>,
+    /// Barras tratadas como tirante, escora ou cabo protendido nesta análise
+    /// (hipótese de cálculo com justificativa; o modelo não é alterado).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_states: Vec<MemberStateHypothesis>,
 }
 
 const fn default_formulation() -> solver::Formulation {
@@ -89,6 +98,32 @@ const fn default_deformation_ratio() -> f64 {
 
 const fn default_opening_ratio() -> f64 {
     DEFAULT_DIAPHRAGM_MAX_OPENING_RATIO
+}
+
+/// Limite de hipóteses de comportamento por análise.
+pub const MAX_MEMBER_STATES: usize = 10_000;
+
+/// Comportamento dependente do estado atribuído a uma barra numa análise.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberStateHypothesis {
+    pub member_id: Uuid,
+    pub behavior: MemberStateBehavior,
+    /// Por que a barra só trabalha num sentido (obrigatória).
+    pub justification: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+/// Externamente etiquetado (`"tension_only"` ou `{"cable":{"pretension_n":...}}`):
+/// com `arbitrary_precision`, enums etiquetados internamente não aceitam f64.
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum MemberStateBehavior {
+    /// Tirante: sem rigidez em compressão.
+    TensionOnly,
+    /// Escora: sem rigidez em tração.
+    CompressionOnly,
+    /// Cabo reto com protensão inicial (N, tração positiva).
+    Cable { pretension_n: f64 },
 }
 
 const fn default_subdivisions() -> u32 {
@@ -105,6 +140,8 @@ impl Default for LinearAnalysisOptions {
             diaphragm_max_opening_ratio: DEFAULT_DIAPHRAGM_MAX_OPENING_RATIO,
             substructures: Vec::new(),
             surfaces: crate::shells::SurfaceMeshOptions::default(),
+            second_order: None,
+            member_states: Vec::new(),
         }
     }
 }
@@ -290,6 +327,7 @@ pub(crate) fn translate_base(
     }
     validate_request_limits(options, &mut issues);
     let _ = crate::shells::validate_options(&options.surfaces, &mut issues);
+    let member_states = member_state_map(project, options, &mut issues);
     let surface_translation = crate::shells::translate_surfaces(
         project,
         options,
@@ -527,9 +565,18 @@ pub(crate) fn translate_base(
             start_node: member.start_node_id.to_string(),
             end_node: member.end_node_id.to_string(),
             local_y,
-            behavior: match behavior {
-                MemberBehavior::Frame => solver::MemberBehavior::Frame,
-                MemberBehavior::AxialOnly => solver::MemberBehavior::Truss,
+            behavior: match (member_states.get(&member.id), behavior) {
+                (Some(MemberStateBehavior::TensionOnly), _) => solver::MemberBehavior::TensionOnly,
+                (Some(MemberStateBehavior::CompressionOnly), _) => {
+                    solver::MemberBehavior::CompressionOnly
+                }
+                (Some(MemberStateBehavior::Cable { pretension_n }), _) => {
+                    solver::MemberBehavior::Cable {
+                        pretension_n: *pretension_n,
+                    }
+                }
+                (None, MemberBehavior::Frame) => solver::MemberBehavior::Frame,
+                (None, MemberBehavior::AxialOnly) => solver::MemberBehavior::Truss,
             },
             formulation: options.formulation,
             formulation_justification: options.formulation_justification.clone(),
@@ -559,14 +606,15 @@ pub(crate) fn translate_base(
                 }
             }
         });
-        if conditions
-            .iter()
-            .any(|condition| matches!(condition, solver::SupportCondition::Unilateral { .. }))
+        if options.second_order.is_none()
+            && conditions
+                .iter()
+                .any(|condition| matches!(condition, solver::SupportCondition::Unilateral { .. }))
         {
             issues.push(issue(
                 "unilateral_requires_pru_026",
                 format!(
-                    "O apoio '{}' é unilateral; contato exige a análise não linear da PRU-026.",
+                    "O apoio '{}' é unilateral; contato exige a análise de segunda ordem (opção second_order).",
                     support.spec.name
                 ),
                 &[support.id],
@@ -598,6 +646,7 @@ pub(crate) fn translate_base(
     let settings = solver::SolverSettings {
         shell_drilling_factor: options.surfaces.drilling_factor,
         shell_singular_radius_m: surface_translation.singular_radius_m,
+        nonlinear: options.second_order.clone(),
         ..Default::default()
     };
     let input = solver::AnalysisInput {
@@ -614,7 +663,7 @@ pub(crate) fn translate_base(
         settings,
         shells: surface_translation.shells,
         coupling,
-        nonlinear: None,
+        physical: None,
     };
     Ok(Translation {
         input,
@@ -622,6 +671,79 @@ pub(crate) fn translate_base(
         issues,
         surfaces: surface_translation.summaries,
     })
+}
+
+/// Hipóteses de comportamento por barra, conferidas antes do cálculo.
+fn member_state_map(
+    project: &Project,
+    options: &LinearAnalysisOptions,
+    issues: &mut Vec<TranslationIssue>,
+) -> BTreeMap<Uuid, MemberStateBehavior> {
+    let mut map = BTreeMap::new();
+    if options.member_states.is_empty() {
+        return map;
+    }
+    if options.member_states.len() > MAX_MEMBER_STATES {
+        issues.push(issue(
+            "too_many_member_states",
+            format!(
+                "Informe no máximo {MAX_MEMBER_STATES} hipóteses de comportamento por análise."
+            ),
+            &[],
+        ));
+        return map;
+    }
+    if options.second_order.is_none() {
+        issues.push(issue(
+            "member_state_requires_second_order",
+            "Tirantes, escoras e cabos só são calculados com a opção second_order; a análise linear não os aceita.",
+            &[],
+        ));
+    }
+    for hypothesis in &options.member_states {
+        let id = hypothesis.member_id;
+        if !project.model.analytical_members.iter().any(|m| m.id == id) {
+            issues.push(issue(
+                "unknown_member_state",
+                "A hipótese de comportamento cita uma barra analítica que não existe no projeto.",
+                &[id],
+            ));
+            continue;
+        }
+        if hypothesis.justification.trim().is_empty() {
+            issues.push(issue(
+                "member_state_without_justification",
+                "Justifique por que a barra só trabalha num sentido.",
+                &[id],
+            ));
+        } else if hypothesis.justification.chars().count() > solver::MAX_JUSTIFICATION_CHARACTERS {
+            issues.push(issue(
+                "member_state_justification_too_long",
+                format!(
+                    "A justificativa da hipótese de comportamento tem no máximo {} caracteres.",
+                    solver::MAX_JUSTIFICATION_CHARACTERS
+                ),
+                &[id],
+            ));
+        }
+        if let MemberStateBehavior::Cable { pretension_n } = hypothesis.behavior
+            && !(pretension_n.is_finite() && pretension_n >= 0.0)
+        {
+            issues.push(issue(
+                "invalid_pretension",
+                "A protensão do cabo deve ser finita e não negativa (N).",
+                &[id],
+            ));
+        }
+        if map.insert(id, hypothesis.behavior).is_some() {
+            issues.push(issue(
+                "duplicate_member_state",
+                "Cada barra admite uma única hipótese de comportamento.",
+                &[id],
+            ));
+        }
+    }
+    map
 }
 
 /// Vínculos rígidos, equações de vínculo, diafragmas e subsistemas (PRU-024)
@@ -856,7 +978,72 @@ pub(crate) fn summary(
         }),
         condition_estimate: result.condition_estimate,
         shell_elements: input.shells.len(),
+        second_order: second_order_summary(result, input).map(Box::new),
     }
+}
+
+/// Formulação, imperfeições com origem (pelo hash), hipóteses de barra e
+/// fator crítico de cada caso de uma análise de segunda ordem (PRU-026).
+fn second_order_summary(
+    result: &solver::AnalysisResult,
+    input: &solver::AnalysisInput,
+) -> Option<prumo_domain::dependencies::SecondOrderSummary> {
+    let settings = input.settings.nonlinear.as_ref()?;
+    let behaviours: Vec<(&str, solver::MemberBehavior)> = input
+        .members
+        .iter()
+        .map(|m| (m.id.as_str(), m.behavior))
+        .collect();
+    let canonical = serde_json::to_vec(&(settings, &behaviours)).ok()?;
+    Some(prumo_domain::dependencies::SecondOrderSummary {
+        formulation: match settings.formulation {
+            solver::GeometricFormulation::FirstOrder => "first_order",
+            solver::GeometricFormulation::PDelta => "p_delta",
+            solver::GeometricFormulation::Corotational => "corotational",
+        }
+        .into(),
+        settings_sha256: hash_bytes(&canonical),
+        imperfections: settings
+            .imperfections
+            .iter()
+            .map(|i| {
+                match i {
+                    solver::Imperfection::GlobalSway { .. } => "global_sway",
+                    solver::Imperfection::MemberBow { .. } => "member_bow",
+                    solver::Imperfection::Modal { .. } => "modal",
+                    solver::Imperfection::NotionalLoads { .. } => "notional_loads",
+                }
+                .to_string()
+            })
+            .collect(),
+        member_states: input
+            .members
+            .iter()
+            .filter(|m| {
+                !matches!(
+                    m.behavior,
+                    solver::MemberBehavior::Frame | solver::MemberBehavior::Truss
+                )
+            })
+            .count(),
+        first_critical_factors: result
+            .nonlinear
+            .as_ref()
+            .map(|report| {
+                report
+                    .cases
+                    .iter()
+                    .map(|case| {
+                        case.buckling
+                            .as_ref()
+                            .and_then(|b| b.modes.first())
+                            .map(|m| m.load_factor)
+                            .filter(|f| f.is_finite() && *f > 0.0)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    })
 }
 
 impl ProjectService {
@@ -932,6 +1119,19 @@ impl ProjectService {
         report.status = status_name(result.status);
         if self.grant.allows(AccessScope::Model) && self.access == AccessMode::ReadWrite {
             let payload = summary(&result, &result_sha256, &translation.input);
+            let title = match translation.input.settings.nonlinear.as_ref() {
+                Some(s) => format!(
+                    "Análise de segunda ordem ({}) {}",
+                    match s.formulation {
+                        solver::GeometricFormulation::FirstOrder =>
+                            "primeira ordem com estabilidade",
+                        solver::GeometricFormulation::PDelta => "P-Δ",
+                        solver::GeometricFormulation::Corotational => "corrotacional",
+                    },
+                    report.status
+                ),
+                None => format!("Análise linear {}", report.status),
+            };
             let request = serde_json::json!({
                 "operation": "analysis.linear",
                 "input_sha256": result.input_sha256,
@@ -942,13 +1142,8 @@ impl ProjectService {
                 "analysis.linear",
                 request,
                 |project| {
-                    record_linear_analysis(
-                        project,
-                        format!("Análise linear {}", report.status),
-                        payload,
-                        &translation.sources,
-                    )
-                    .map_err(invalid_input)
+                    record_linear_analysis(project, title, payload, &translation.sources)
+                        .map_err(invalid_input)
                 },
             )?;
             report.record_id = Some(id);

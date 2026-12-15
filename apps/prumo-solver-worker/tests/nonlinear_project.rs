@@ -380,7 +380,7 @@ fn elastic_range_matches_the_closed_form_and_collapse_is_not_converged() {
     // Uma trajetória não convergida impede a aprovação do conjunto.
     assert_eq!(report.status, "not_converged", "{}", report.status);
     let result = report.result.as_ref().unwrap();
-    let nl = result.nonlinear.as_ref().unwrap();
+    let nl = result.nonlinear.as_ref().unwrap().physical.as_ref().unwrap();
     assert!(!nl.superposition_valid);
     assert!(nl.simplified_coefficients.is_empty());
     assert_eq!(nl.laws[0].law.source, steel(FY).source);
@@ -439,7 +439,7 @@ fn displacement_control_reaches_the_plastic_collapse_load() {
             }]),
         );
         assert_eq!(report.status, "solved", "{report:#?}");
-        let nl = report.result.as_ref().unwrap().nonlinear.as_ref().unwrap();
+        let nl = report.result.as_ref().unwrap().nonlinear.as_ref().unwrap().physical.as_ref().unwrap();
         let path = &nl.paths[0];
         assert!(path.path_dependent);
         path.steps.last().unwrap().load_factor * ACTION_KN * 1.0e3
@@ -472,6 +472,9 @@ fn displacement_control_reaches_the_plastic_collapse_load() {
         .as_ref()
         .unwrap()
         .nonlinear
+        .as_ref()
+        .unwrap()
+        .physical
         .as_ref()
         .unwrap()
         .section_studies;

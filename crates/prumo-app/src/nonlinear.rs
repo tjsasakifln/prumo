@@ -19,7 +19,7 @@ use prumo_domain::model::force_and_couple_in_engineering;
 use prumo_solver as solver;
 use prumo_solver::fiber::BendingAxis;
 use prumo_solver::nonlinear::{
-    CaseFactor, LoadPath, LoadStage, NonlinearControls, NonlinearModel, StageControl,
+    CaseFactor, LoadPath, LoadStage, NonlinearControls, PhysicalModel, StageControl,
 };
 use prumo_solver::process::{installed_worker, run_worker};
 use serde::{Deserialize, Serialize};
@@ -373,7 +373,7 @@ pub fn translate_nonlinear(
         })
         .collect();
     input.label = format!("{}@{}/nao-linear", project.id, project.revision);
-    input.nonlinear = Some(NonlinearModel {
+    input.physical = Some(PhysicalModel {
         laws: state.laws.iter().map(|l| l.to_solver()).collect(),
         sections: state.fiber_sections.iter().map(|s| s.to_solver()).collect(),
         members,

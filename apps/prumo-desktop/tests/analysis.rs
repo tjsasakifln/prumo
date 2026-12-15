@@ -534,3 +534,177 @@ fn nonlinear_panel_runs_the_shared_service_and_marks_a_changed_law() {
             .is_some());
     }
 }
+
+/// PRU-026: compressão axial P (N) na ponta do balanço.
+fn add_axial(host: &ProjectService, tip: Uuid, p: f64) {
+    edit(
+        host,
+        host.read().unwrap().revision,
+        json!({"edit":"add_nodal_action","action":{"name":"Compressão","application_node_id":tip,
+        "force":{"values":[-p,0,0],"unit":"newton"},"couple":{"values":[0,0,0],"unit":"newton_metre"},
+        "frame":{"kind":"engineering"}}}),
+    );
+}
+
+const SECOND_ORDER_BUTTON: &str = "Executar análise de segunda ordem";
+
+/// Abre o painel, escolhe P-Δ com flambagem e 16 subelementos e,
+/// opcionalmente, um desaprumo sem origem (que deve bloquear o pedido).
+fn second_order_panel(desktop: &mut Desktop, sway_without_origin: bool, expected: &str) -> bool {
+    let mut harness = Harness::builder()
+        .with_size(eframe::egui::vec2(1400.0, 5000.0))
+        .build_ui(|ui| desktop.render(ui));
+    harness.get_by_label("Análise linear").click();
+    harness.run();
+    harness.get_by_label("P-Δ").click();
+    harness.run();
+    harness
+        .get_by_label("Flambagem elástica (diagnóstico, nunca resistência)")
+        .click();
+    harness.run();
+    let segments = "Subelementos por barra (vazio = 4)";
+    harness.get_by_label(segments).click();
+    harness.run();
+    harness.get_by_label(segments).type_text("16");
+    harness.run();
+    if sway_without_origin {
+        let sway = "Desaprumo global (rad, vazio = nenhum)";
+        harness.get_by_label(sway).click();
+        harness.run();
+        harness.get_by_label(sway).type_text("0,005");
+        harness.run();
+        // Sem origem e justificativa o botão não aparece.
+        let blocked = harness.query_by_label(SECOND_ORDER_BUTTON).is_none()
+            && harness
+                .query_by_label("Segunda ordem: subelementos de 1 a 200, incrementos de 1 a 1000 e desaprumo numérico não nulo com origem e justificativa.")
+                .is_some();
+        return blocked;
+    }
+    harness.get_by_label(SECOND_ORDER_BUTTON).click();
+    harness.step();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while harness.query_by_label(expected).is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        harness.step();
+    }
+    harness.query_by_label(expected).is_some() && harness.query_by_label("Segunda ordem").is_some()
+}
+
+#[test]
+fn second_order_buckling_and_instability_are_driven_by_real_widgets() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("segunda.prumo");
+    let (host, _, tip) = cantilever(&path);
+    // Eixo fraco (0,4 x 0,2³/12) governa a flambagem; a carga transversal
+    // flete no eixo forte (0,2 x 0,4³/12).
+    let (e, l) = (200.0e9, 4.0);
+    let (strong, weak) = (0.2 * 0.4_f64.powi(3) / 12.0, 0.4 * 0.2_f64.powi(3) / 12.0);
+    let pcr = std::f64::consts::PI.powi(2) * e * weak / (4.0 * l * l);
+    let p = 0.5 * pcr;
+    add_axial(&host, tip, p);
+    drop(host);
+    let mut desktop = Desktop::new(path.clone());
+    assert!(second_order_panel(&mut desktop, true, ""));
+    assert!(desktop.view.analysis.report.is_none(), "nada foi executado");
+
+    let mut desktop = Desktop::new(path.clone());
+    let solved = second_order_panel(
+        &mut desktop,
+        false,
+        "Resolvido. Confira equilíbrio, condicionamento e diagnósticos.",
+    );
+    assert!(solved, "{}", desktop.view.notice);
+    let report = desktop.view.analysis.report.clone().unwrap();
+    assert_eq!(report["status"], "solved", "{report}");
+    assert_eq!(report["options"]["second_order"]["formulation"], "p_delta");
+    // Fórmula fechada: Δ = H (tan kL − kL)/(P k), H = 10 kN no eixo forte.
+    let k = (p / (e * strong)).sqrt();
+    let exact = 10.0e3 * ((k * l).tan() - k * l) / (p * k);
+    let uz = report["result"]["cases"][0]["displacements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["node"] == tip.to_string())
+        .unwrap()["translation_m"][2]
+        .as_f64()
+        .unwrap();
+    assert!((-uz - exact).abs() <= 1.0e-4 * exact, "{uz} {exact}");
+    let lambda = report["result"]["nonlinear"]["cases"][0]["buckling"]["modes"][0]["load_factor"]
+        .as_f64()
+        .unwrap();
+    assert!((lambda - 2.0).abs() <= 2.0e-4, "{lambda}");
+    {
+        let mut harness = Harness::builder()
+            .with_size(eframe::egui::vec2(1400.0, 5000.0))
+            .build_ui(|ui| desktop.render(ui));
+        harness.get_by_label("Análise linear").click();
+        harness.run();
+        assert!(
+            harness
+                .query_by_label(&format!(
+                    "  modo 1: fator crítico λ = {lambda:.4} (multiplicidade 1)"
+                ))
+                .is_some()
+        );
+    }
+
+    // Acima da carga crítica: instável, nenhum resultado aceito.
+    let host = ProjectService::open(&path, AccessMode::ReadWrite, "ui").unwrap();
+    add_axial(&host, tip, 0.6 * pcr);
+    drop(host);
+    let mut desktop = Desktop::new(path.clone());
+    let unstable = second_order_panel(
+        &mut desktop,
+        false,
+        "Instável: carga acima da crítica elástica ou perda de estabilidade no caminho. Nenhum resultado foi aceito.",
+    );
+    assert!(unstable, "{}", desktop.view.notice);
+    let report = desktop.view.analysis.report.clone().unwrap();
+    assert_eq!(report["status"], "unstable");
+    assert!(report["result"]["cases"].as_array().unwrap().is_empty());
+}
+
+/// Revisão da PRU-026 (M4): um relatório bloqueado nunca é mostrado como
+/// resultado, mesmo que traga um caso convergido com valores preenchidos.
+#[test]
+fn blocked_second_order_report_shows_no_values() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("bloqueada.prumo");
+    let (host, _, tip) = cantilever(&path);
+    let (e, l) = (200.0e9, 4.0);
+    let weak = 0.4 * 0.2_f64.powi(3) / 12.0;
+    let pcr = std::f64::consts::PI.powi(2) * e * weak / (4.0 * l * l);
+    add_axial(&host, tip, 0.5 * pcr);
+    drop(host);
+    let mut desktop = Desktop::new(path.clone());
+    assert!(second_order_panel(
+        &mut desktop,
+        false,
+        "Resolvido. Confira equilíbrio, condicionamento e diagnósticos."
+    ));
+    let report = desktop.view.analysis.report.clone().unwrap();
+    let case = &report["result"]["nonlinear"]["cases"][0];
+    let amplification = format!(
+        "Amplificação da maior translação: {:.4}",
+        case["amplification"].as_f64().unwrap()
+    );
+    let visible = |desktop: &mut Desktop, label: &str| {
+        let mut harness = Harness::builder()
+            .with_size(eframe::egui::vec2(1400.0, 5000.0))
+            .build_ui(|ui| desktop.render(ui));
+        harness.get_by_label("Análise linear").click();
+        harness.run();
+        harness.query_by_label(label).is_some()
+    };
+    assert!(visible(&mut desktop, &amplification));
+    // O mesmo relatório com estado bloqueado (como se outro caso fosse instável).
+    let mut forged = report.clone();
+    forged["status"] = json!("unstable");
+    forged["result"]["status"] = json!("unstable");
+    desktop.view.analysis.report = Some(forged);
+    assert!(!visible(&mut desktop, &amplification));
+    assert!(visible(
+        &mut desktop,
+        "Análise bloqueada: nenhum valor de segunda ordem é resultado; só o diagnóstico é mostrado."
+    ));
+}

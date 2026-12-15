@@ -129,6 +129,43 @@ pub(super) struct IfcPreviewArgs {
     #[serde(default)]
     connection: Option<prumo_domain::ifc_import::ConnectionRule>,
 }
+/// Esquema da opção de segunda ordem (PRU-026): formulação, subdivisão,
+/// incrementos, critérios de convergência, flambagem e imperfeições com
+/// origem obrigatória. Limites do motor publicados no próprio esquema.
+fn second_order_schema() -> serde_json::Value {
+    use prumo_solver::{
+        MAX_ACTIVE_SET_ITERATIONS, MAX_BUCKLING_ITERATIONS, MAX_BUCKLING_MODES,
+        MAX_DISPLACEMENT_TOLERANCE, MAX_ENERGY_TOLERANCE, MAX_FORCE_TOLERANCE, MAX_IMPERFECTIONS,
+        MAX_ITERATIONS, MAX_JUSTIFICATION_CHARACTERS, MAX_LOAD_STEPS, MAX_SEGMENTS_PER_MEMBER,
+    };
+    let origin = json!({"type":"object","additionalProperties":false,"required":["source","justification"],"properties":{
+        "source":{"type":"string","minLength":1,"maxLength":500},
+        "justification":{"type":"string","minLength":1,"maxLength":MAX_JUSTIFICATION_CHARACTERS}}});
+    let direction = json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3});
+    let tagged = |name: &str, body: serde_json::Value| json!({"type":"object","additionalProperties":false,"required":[name],"properties":{name: body}});
+    json!({"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,"properties":{
+        "formulation":{"type":"string","enum":["first_order","p_delta","corotational"]},
+        "segments_per_member":{"type":"integer","minimum":1,"maximum":MAX_SEGMENTS_PER_MEMBER},
+        "load_steps":{"type":"integer","minimum":1,"maximum":MAX_LOAD_STEPS},
+        "max_iterations":{"type":"integer","minimum":1,"maximum":MAX_ITERATIONS},
+        "force_tolerance":{"type":"number","exclusiveMinimum":0,"maximum":MAX_FORCE_TOLERANCE},
+        "displacement_tolerance":{"type":"number","exclusiveMinimum":0,"maximum":MAX_DISPLACEMENT_TOLERANCE},
+        "energy_tolerance":{"type":"number","exclusiveMinimum":0,"maximum":MAX_ENERGY_TOLERANCE},
+        "max_active_set_iterations":{"type":"integer","minimum":1,"maximum":MAX_ACTIVE_SET_ITERATIONS},
+        "buckling":{"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,"properties":{
+            "modes":{"type":"integer","minimum":1,"maximum":MAX_BUCKLING_MODES},
+            "max_iterations":{"type":"integer","minimum":1,"maximum":MAX_BUCKLING_ITERATIONS},
+            "tolerance":{"type":"number","exclusiveMinimum":0}}}]},
+        "imperfections":{"type":"array","maxItems":MAX_IMPERFECTIONS,"items":{"oneOf":[
+            tagged("global_sway", json!({"type":"object","additionalProperties":false,"required":["direction","ratio","origin"],"properties":{"direction":direction,"ratio":{"type":"number"},"origin":origin}})),
+            tagged("member_bow", json!({"type":"object","additionalProperties":false,"required":["member","axis","amplitude_m","origin"],"properties":{"member":{"type":"string","format":"uuid"},"axis":{"type":"string","enum":["y","z"]},"amplitude_m":{"type":"number"},"origin":origin}})),
+            tagged("modal", json!({"type":"object","additionalProperties":false,"required":["mode","amplitude_m","origin"],"properties":{"mode":{"type":"integer","minimum":1},"amplitude_m":{"type":"number"},"origin":origin}})),
+            tagged("notional_loads", json!({"type":"object","additionalProperties":false,"required":["direction","ratio","origin"],"properties":{"direction":direction,"ratio":{"type":"number"},"origin":origin}}))
+        ]}},
+        "monitor":{"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,"required":["node","dof"],"properties":{"node":{"type":"string","format":"uuid"},"dof":{"type":"integer","minimum":0,"maximum":5}}}]}
+    }}]})
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AnalysisArgs {
@@ -148,6 +185,12 @@ struct AnalysisArgs {
     /// Malha das superfícies analíticas (cascas). Sem caminhos de arquivo.
     #[serde(default)]
     surfaces: Option<prumo_app::SurfaceMeshOptions>,
+    /// Segunda ordem, flambagem elástica e imperfeições (PRU-026).
+    #[serde(default)]
+    second_order: Option<prumo_solver::NonlinearSettings>,
+    /// Tirantes, escoras e cabos protendidos como hipótese desta análise.
+    #[serde(default)]
+    member_states: Vec<prumo_app::MemberStateHypothesis>,
 }
 
 #[derive(Deserialize)]
@@ -176,6 +219,8 @@ impl AnalysisArgs {
                     .unwrap_or(defaults.diaphragm_max_opening_ratio),
                 substructures: self.substructures,
                 surfaces: self.surfaces.unwrap_or(defaults.surfaces),
+                second_order: self.second_order,
+                member_states: self.member_states,
             },
         )
     }
@@ -211,9 +256,9 @@ pub(super) enum Operation {
     Catalogue,
     Section(Uuid),
     Material(Uuid, BTreeMap<PhysicalQuantity, PhysicalValue>),
-    AnalysisRun(u64, LinearAnalysisOptions),
+    AnalysisRun(u64, Box<LinearAnalysisOptions>),
     AnalysisLast,
-    MeshStudy(u64, LinearAnalysisOptions),
+    MeshStudy(u64, Box<LinearAnalysisOptions>),
     MeshStudyLast,
     NonlinearRun(u64, Box<prumo_app::NonlinearAnalysisOptions>),
     NonlinearLast,
@@ -281,11 +326,11 @@ impl Operation {
             }
             "prumo.analysis.run" => decode::<AnalysisArgs>(args).map(|a| {
                 let (revision, options) = a.options();
-                Self::AnalysisRun(revision, options)
+                Self::AnalysisRun(revision, Box::new(options))
             }),
             "prumo.analysis.mesh_study" => decode::<AnalysisArgs>(args).map(|a| {
                 let (revision, options) = a.options();
-                Self::MeshStudy(revision, options)
+                Self::MeshStudy(revision, Box::new(options))
             }),
             "prumo.analysis.mesh_study_last" => decode::<Empty>(args).map(|_| Self::MeshStudyLast),
             "prumo.analysis.last" => decode::<Empty>(args).map(|_| Self::AnalysisLast),
@@ -369,7 +414,7 @@ impl Operation {
                 serde_json::to_value(service.catalogue_material(id, &conditions)?)?
             }
             Self::AnalysisRun(revision, options) => {
-                serde_json::to_value(service.run_linear_analysis(revision, options, cancel)?)?
+                serde_json::to_value(service.run_linear_analysis(revision, *options, cancel)?)?
             }
             Self::AnalysisLast => serde_json::to_value(service.last_linear_analysis()?)?,
             Self::NonlinearRun(revision, options) => {
@@ -377,7 +422,7 @@ impl Operation {
             }
             Self::NonlinearLast => serde_json::to_value(service.last_nonlinear_analysis()?)?,
             Self::MeshStudy(revision, options) => {
-                serde_json::to_value(service.run_mesh_study(revision, options, cancel)?)?
+                serde_json::to_value(service.run_mesh_study(revision, *options, cancel)?)?
             }
             Self::MeshStudyLast => {
                 let last = service.last_mesh_study()?;
@@ -612,7 +657,18 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
                 "properties":{"name":{"type":"string","minLength":1,"maxLength":prumo_app::analysis::MAX_SUBSTRUCTURE_NAME_CHARACTERS},
                     "node_ids":{"type":"array","minItems":1,"maxItems":prumo_app::analysis::MAX_SUBSTRUCTURE_NODES,"items":{"type":"string","format":"uuid"}}},
                 "required":["name","node_ids"]},
-                "description":"Subsistemas condensados na solução (superelementos); os nós internos são recuperados após a solução do contorno."}
+                "description":"Subsistemas condensados na solução (superelementos); os nós internos são recuperados após a solução do contorno."},
+            "second_order": second_order_schema(),
+            "member_states":{"type":"array","maxItems":prumo_app::MAX_MEMBER_STATES,"items":{"type":"object","additionalProperties":false,
+                "required":["member_id","behavior","justification"],
+                "properties":{
+                    "member_id":{"type":"string","format":"uuid"},
+                    "justification":{"type":"string","minLength":1,"maxLength":prumo_solver::MAX_JUSTIFICATION_CHARACTERS},
+                    "behavior":{"oneOf":[
+                        {"type":"string","enum":["tension_only","compression_only"]},
+                        {"type":"object","additionalProperties":false,"required":["cable"],"properties":{"cable":{"type":"object","additionalProperties":false,"required":["pretension_n"],"properties":{"pretension_n":{"type":"number","minimum":0}}}}}
+                    ]}
+                }}}
         });
         result.push(definition(
             "prumo.analysis.run",
@@ -664,6 +720,7 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
 /// Esquema das opções da análise não linear. Os limites são conferidos de
 /// novo no serviço (`check_options`) e no motor, qualquer que seja o cliente.
 fn nonlinear_args() -> Value {
+    use prumo_solver::{MAX_DISPLACEMENT_TOLERANCE, MAX_ENERGY_TOLERANCE, MAX_FORCE_TOLERANCE};
     use prumo_app::nonlinear as nl;
     let label = json!({"type":"string","minLength":1,"maxLength":nl::MAX_LABEL_CHARACTERS,"pattern":"^[^/]+$"});
     let id = json!({"type":"string","format":"uuid"});
@@ -696,10 +753,12 @@ fn nonlinear_args() -> Value {
     let positive = json!({"type":"number","exclusiveMinimum":0});
     let controls = json!({"type":"object","additionalProperties":false,"properties":{
         "max_iterations":{"type":"integer","minimum":1},"max_bisections":{"type":"integer","minimum":0},
-        "residual_tolerance":positive,"displacement_tolerance":positive,"energy_tolerance":positive,
+        "force_tolerance":{"type":"number","exclusiveMinimum":0,"maximum":MAX_FORCE_TOLERANCE},
+        "displacement_tolerance":{"type":"number","exclusiveMinimum":0,"maximum":MAX_DISPLACEMENT_TOLERANCE},
+        "energy_tolerance":{"type":"number","exclusiveMinimum":0,"maximum":MAX_ENERGY_TOLERANCE},
         "max_steps":{"type":"integer","minimum":1},"divergence_ratio":positive,
         "max_history_values":{"type":"integer","minimum":1}},
-        "required":["max_iterations","max_bisections","residual_tolerance","displacement_tolerance",
+        "required":["max_iterations","max_bisections","force_tolerance","displacement_tolerance",
             "energy_tolerance","max_steps","divergence_ratio","max_history_values"],
         "description":"Critérios fixados antes do cálculo e copiados no resultado; o motor recusa valores fora dos seus limites."});
     json!({

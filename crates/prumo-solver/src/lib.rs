@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
-//! Prumo static engine: linear (PRU-021 to PRU-024) and physically nonlinear
-//! (PRU-027).
+//! Prumo structural engine: linear statics (PRU-021 to PRU-024), geometric
+//! second order, stability and state-dependent members (PRU-026) and
+//! physical nonlinearity (PRU-027).
 //!
 //! Pure Rust, independent of the BIM model: the product translates an immutable
 //! project snapshot into [`AnalysisInput`] and receives an [`AnalysisResult`]
@@ -13,9 +14,11 @@ pub mod constitutive;
 pub mod constraints;
 pub mod contract;
 pub mod convergence;
+pub mod corotational;
 pub mod coupling;
 pub mod element;
 pub mod fiber;
+pub mod geometric;
 pub mod grillage;
 pub mod mesh;
 pub mod nonlinear;
@@ -23,6 +26,7 @@ pub mod process;
 pub mod shell;
 pub mod shell_analysis;
 pub mod sparse;
+pub mod stability;
 
 pub use analysis::{
     ENGINE_NAME, ENGINE_VERSION, FreeSystem, analyse, analyse_capturing, analyse_with_cancel,
@@ -30,3 +34,4 @@ pub use analysis::{
 };
 pub use contract::*;
 pub use coupling::*;
+pub use nonlinear::contract::*;

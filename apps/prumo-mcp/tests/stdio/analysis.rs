@@ -4,7 +4,7 @@ use crate::access_tests::{sdk_options, wire};
 use prumo_domain::model::ModelEdit;
 use uuid::Uuid;
 
-fn edit(host: &ProjectService, revision: u64, value: Value) -> prumo_domain::Project {
+pub(super) fn edit(host: &ProjectService, revision: u64, value: Value) -> prumo_domain::Project {
     let edit: ModelEdit = serde_json::from_value(value).unwrap();
     host.edit_model(revision, edit).unwrap()
 }

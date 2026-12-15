@@ -16,13 +16,15 @@
 use crate::analysis::validate;
 use crate::constitutive::{LawQuantity, LawState, UniaxialLaw};
 use crate::contract::*;
+use super::contract::{GeometricFormulation, NonlinearReport};
 use crate::element::{AssembledBar, BarSegment, End, Kind, Matrix12, Props, Vector12};
 use crate::fiber::{self, Fiber, FiberSection, SectionStudy, SectionStudyResult};
-use crate::sparse::{self, FactorOutcome, SymmetricTriplets};
+use crate::sparse::SymmetricTriplets;
+use super::newton::*;
 use nalgebra::{DMatrix, DVector, Matrix3, SMatrix, Vector3};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 pub const NONLINEAR_METHOD: &str = "Incremental-iterativo, Newton-Raphson completo com tangente consistente; controle de carga ou de deslocamento (sistema aumentado); bissecção do incremento declarada; LDL^T em perfil sem pivotamento, admitindo pivôs negativos (contados)";
 pub const MAX_LAWS: usize = 1_000;
@@ -34,8 +36,8 @@ pub const MAX_INTEGRATION_POINTS: u32 = 5;
 /// Material points (fibers × integration points × elements) held in memory.
 pub const MAX_STATE_POINTS: usize = 5_000_000;
 pub const MAX_SOURCE_CHARACTERS: usize = 2_000;
-const DOF_LABELS: [&str; 6] = ["ux", "uy", "uz", "rx", "ry", "rz"];
-const MAX_MODE_COMPONENTS: usize = 12;
+pub(crate) const DOF_LABELS: [&str; 6] = ["ux", "uy", "uz", "rx", "ry", "rz"];
+pub(crate) const MAX_MODE_COMPONENTS: usize = 12;
 
 pub const HYPOTHESES: [&str; 7] = [
     "Pequenos deslocamentos e pequenas deformações: equilíbrio na configuração inicial (sem segunda ordem geométrica, que pertence à PRU-026).",
@@ -51,7 +53,7 @@ pub const HYPOTHESES: [&str; 7] = [
 /// analysis; the linear engine is used unchanged otherwise.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct NonlinearModel {
+pub struct PhysicalModel {
     pub laws: Vec<UniaxialLaw>,
     #[serde(default)]
     pub sections: Vec<FiberSection>,
@@ -139,12 +141,16 @@ pub struct NonlinearControls {
     /// Halvings of a failed increment before declaring non-convergence.
     pub max_bisections: u32,
     /// ‖R‖∞ / load scale (largest of the external load, the internal forces
-    /// and the largest load applied so far in the path).
-    pub residual_tolerance: f64,
-    /// ‖δu‖∞ / ‖Δu of the step‖∞, translations and rotations separately.
+    /// and the largest load applied so far in the path); at most
+    /// [`super::contract::MAX_FORCE_TOLERANCE`], as in PRU-026.
+    pub force_tolerance: f64,
+    /// ‖δu‖∞ / ‖u‖∞ with rotations times the characteristic length (the
+    /// longest sub-element), as in PRU-026; at most
+    /// [`super::contract::MAX_DISPLACEMENT_TOLERANCE`].
     pub displacement_tolerance: f64,
-    /// |δuᵀ·R| of the iteration / |δuᵀ·R| of the first iteration of the step
-    /// (R includes the load increment of the iteration under displacement control).
+    /// |δuᵀ·R| of the iteration / |δuᵀ·R| of the first correction (1 at the
+    /// first one; R includes the load increment of the iteration under
+    /// displacement control); at most [`super::contract::MAX_ENERGY_TOLERANCE`].
     pub energy_tolerance: f64,
     /// Converged steps of one path (bisections included).
     pub max_steps: u32,
@@ -159,7 +165,7 @@ impl Default for NonlinearControls {
         Self {
             max_iterations: 50,
             max_bisections: 6,
-            residual_tolerance: 1.0e-8,
+            force_tolerance: 1.0e-8,
             displacement_tolerance: 1.0e-8,
             energy_tolerance: 1.0e-12,
             max_steps: 2_000,
@@ -198,6 +204,8 @@ pub struct NonlinearMemberSummary {
 pub enum PathStatus {
     Converged,
     NotConverged,
+    /// Negative pivots of the tangent at a converged state (Sturm count).
+    Unstable,
     OutsideDomain,
     LimitExceeded,
     Cancelled,
@@ -207,7 +215,7 @@ pub enum PathStatus {
 /// One converged (sub)increment.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct StepRecord {
+pub struct PhysicalStepRecord {
     pub stage: usize,
     pub step: u32,
     /// Progress of the stage, 0 to 1.
@@ -224,8 +232,13 @@ pub struct StepRecord {
     pub inelastic_points: usize,
     pub outside_domain_points: usize,
     /// Converged displacements of every discrete node (6 per node, global
-    /// axes, order of `NonlinearReport::discrete_nodes`).
+    /// axes, order of `PhysicalReport::discrete_nodes`). Empty when the
+    /// analysis is blocked.
     pub displacements: Vec<f64>,
+    /// Displacement-controlled stage: value of the controlled degree (m or
+    /// rad, global axes) at the end of the step. None under load control and
+    /// when the analysis is blocked.
+    pub control_value: Option<f64>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -262,7 +275,7 @@ pub struct PathReport {
     /// Some stage reverses the load or the controlled displacement.
     pub load_reversal: bool,
     pub stages: Vec<StageReport>,
-    pub steps: Vec<StepRecord>,
+    pub steps: Vec<PhysicalStepRecord>,
     pub failure: Option<PathFailure>,
 }
 
@@ -314,7 +327,7 @@ pub struct CaseState {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct NonlinearReport {
+pub struct PhysicalReport {
     pub method: String,
     pub hypotheses: Vec<String>,
     pub laws: Vec<LawSummary>,
@@ -334,7 +347,7 @@ pub struct NonlinearReport {
 
 // ---------------------------------------------------------------- helpers ---
 
-fn diag(severity: Severity, code: &str, message: String) -> Diagnostic {
+pub(crate) fn diag(severity: Severity, code: &str, message: String) -> Diagnostic {
     Diagnostic {
         severity,
         code: code.into(),
@@ -347,18 +360,17 @@ fn diag(severity: Severity, code: &str, message: String) -> Diagnostic {
     }
 }
 
-fn error(code: &str, message: String) -> Diagnostic {
+pub(crate) fn error(code: &str, message: String) -> Diagnostic {
     diag(Severity::Error, code, message)
 }
 
 /// Fim de etapa convergida: etapa, deslocamentos, avaliação, forças
 /// externas e piso do equilíbrio.
-type StageEnd = (usize, Vec<f64>, Evaluation, Vec<f64>, f64);
+pub(crate) type StageEnd = (usize, Vec<f64>, Evaluation, Vec<f64>, f64);
 /// Etapa refeita pelo cliente: deslocamentos, avaliação, forças externas,
 /// fração alcançada e piso do equilíbrio.
-type ReplayedStage = (Vec<f64>, Evaluation, Vec<f64>, f64, f64);
 
-fn gauss(points: u32) -> Vec<(f64, f64)> {
+pub(crate) fn gauss(points: u32) -> Vec<(f64, f64)> {
     // Abscissas on [0, 1] and weights summing to 1.
     let raw: &[(f64, f64)] = match points {
         1 => &[(0.0, 2.0)],
@@ -394,7 +406,7 @@ fn gauss(points: u32) -> Vec<(f64, f64)> {
 
 /// Interior nodes created by the subdivision of nonlinear members.
 pub fn interior_nodes(input: &AnalysisInput) -> usize {
-    input.nonlinear.as_ref().map_or(0, |model| {
+    input.physical.as_ref().map_or(0, |model| {
         model
             .members
             .iter()
@@ -404,7 +416,7 @@ pub fn interior_nodes(input: &AnalysisInput) -> usize {
 }
 
 /// Material points held by the analysis (refused above [`MAX_STATE_POINTS`]).
-pub fn state_points(model: &NonlinearModel) -> usize {
+pub fn state_points(model: &PhysicalModel) -> usize {
     let fibers: BTreeMap<&str, usize> = model
         .sections
         .iter()
@@ -426,21 +438,24 @@ pub fn state_points(model: &NonlinearModel) -> usize {
 
 /// Checks of the nonlinear content. Errors refuse the analysis before any
 /// allocation proportional to the model.
-pub fn validate_nonlinear(input: &AnalysisInput, model: &NonlinearModel) -> Vec<Diagnostic> {
+pub fn validate_physical(input: &AnalysisInput, model: &PhysicalModel) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let c = &model.controls;
-    let tol = |v: f64| v.is_finite() && v > 0.0 && v < 1.0;
+    for message in tolerance_errors(
+        c.force_tolerance,
+        c.displacement_tolerance,
+        c.energy_tolerance,
+    ) {
+        out.push(error("nonlinear_tolerance_above_cap", message));
+    }
     if !(1..=1_000).contains(&c.max_iterations)
         || c.max_bisections > 20
-        || !tol(c.residual_tolerance)
-        || !tol(c.displacement_tolerance)
-        || !tol(c.energy_tolerance)
         || !(1..=100_000).contains(&c.max_steps)
         || !(c.divergence_ratio.is_finite() && c.divergence_ratio > 1.0)
         || c.max_history_values == 0
         || c.max_history_values > 50_000_000
     {
-        out.push(error("invalid_nonlinear_controls", "Controles: 1 a 1000 iterações, até 20 bissecções, tolerâncias em (0, 1), 1 a 100000 passos, razão de divergência > 1 e histórico até 5e7 valores.".into()));
+        out.push(error("invalid_nonlinear_controls", "Controles: 1 a 1000 iterações, até 20 bissecções, 1 a 100000 passos, razão de divergência > 1 e histórico até 5e7 valores.".into()));
     }
     if !input.shells.is_empty() {
         out.push(error("nonlinear_shells_pending", "Cascas ainda não participam da análise não linear física; nenhuma casca é linearizada em silêncio.".into()));
@@ -769,9 +784,11 @@ pub fn validate_nonlinear(input: &AnalysisInput, model: &NonlinearModel) -> Vec<
                 .any(|k| !k.is_finite() || k.abs() > 1.0e3)
             || !study.axial_force_n.is_finite()
             || !(study.characteristic_length_m.is_finite() && study.characteristic_length_m > 0.0)
-            || !tol(study.tolerance)
+            || !(study.tolerance.is_finite()
+                && study.tolerance > 0.0
+                && study.tolerance <= super::contract::MAX_FORCE_TOLERANCE)
         {
-            out.push(error("invalid_section_study", format!("Estudo de seção '{}': seção existente, 1 a {} curvaturas finitas, força normal finita, comprimento característico positivo e tolerância em (0, 1).", study.id, fiber::MAX_STUDY_POINTS)));
+            out.push(error("invalid_section_study", format!("Estudo de seção '{}': seção existente, 1 a {} curvaturas finitas, força normal finita, comprimento característico positivo e tolerância em (0, 1e-6].", study.id, fiber::MAX_STUDY_POINTS)));
         }
     }
     if model.paths.is_empty() && model.section_studies.is_empty() {
@@ -783,7 +800,7 @@ pub fn validate_nonlinear(input: &AnalysisInput, model: &NonlinearModel) -> Vec<
     out
 }
 
-fn flexible_length(input: &AnalysisInput, member: &Member) -> Option<(Vector3<f64>, Vector3<f64>)> {
+pub(crate) fn flexible_length(input: &AnalysisInput, member: &Member) -> Option<(Vector3<f64>, Vector3<f64>)> {
     let find = |id: &str| {
         input
             .nodes
@@ -800,68 +817,68 @@ fn flexible_length(input: &AnalysisInput, member: &Member) -> Option<(Vector3<f6
 // ------------------------------------------------------------ discrete model ---
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Slot {
+pub(crate) enum Slot {
     Inactive,
     Free(usize),
     Prescribed(usize),
 }
 
-struct FiberElement {
-    member: usize,
-    nodes: [usize; 2],
-    length: f64,
+pub(crate) struct FiberElement {
+    pub(crate) member: usize,
+    pub(crate) nodes: [usize; 2],
+    pub(crate) length: f64,
     /// Global node dofs → local flexible-end dofs.
-    transformation: Matrix12,
-    truss: bool,
-    section: usize,
-    gauss: Vec<(f64, f64)>,
-    gj: f64,
+    pub(crate) transformation: Matrix12,
+    pub(crate) truss: bool,
+    pub(crate) section: usize,
+    pub(crate) gauss: Vec<(f64, f64)>,
+    pub(crate) gj: f64,
     /// Offset of the first material point in the state vector.
-    state_offset: usize,
-    x0: f64,
+    pub(crate) state_offset: usize,
+    pub(crate) x0: f64,
 }
 
-struct LinearElement {
-    bar: AssembledBar,
-    k: DMatrix<f64>,
+pub(crate) struct LinearElement {
+    pub(crate) bar: AssembledBar,
+    pub(crate) k: DMatrix<f64>,
 }
 
-enum MemberKind {
+pub(crate) enum MemberKind {
     Linear(usize),
     Fiber(Vec<usize>),
 }
 
-struct MemberMap {
-    id: String,
-    length: f64,
-    kind: MemberKind,
-    truss: bool,
+pub(crate) struct MemberMap {
+    pub(crate) id: String,
+    pub(crate) length: f64,
+    pub(crate) kind: MemberKind,
+    pub(crate) truss: bool,
 }
 
 pub(crate) struct Model {
-    labels: Vec<String>,
-    positions: Vec<Vector3<f64>>,
-    user_nodes: usize,
-    frames: Vec<Matrix3<f64>>,
-    slots: Vec<[Slot; 6]>,
-    free: usize,
-    prescribed: usize,
-    linear: Vec<LinearElement>,
-    fiber: Vec<FiberElement>,
-    sections: Vec<Vec<Fiber>>,
-    section_ids: Vec<String>,
-    springs: Vec<(usize, usize, usize)>,
+    pub(crate) labels: Vec<String>,
+    pub(crate) positions: Vec<Vector3<f64>>,
+    pub(crate) user_nodes: usize,
+    pub(crate) frames: Vec<Matrix3<f64>>,
+    pub(crate) slots: Vec<[Slot; 6]>,
+    pub(crate) free: usize,
+    pub(crate) prescribed: usize,
+    pub(crate) linear: Vec<LinearElement>,
+    pub(crate) fiber: Vec<FiberElement>,
+    pub(crate) sections: Vec<Vec<Fiber>>,
+    pub(crate) section_ids: Vec<String>,
+    pub(crate) springs: Vec<(usize, usize, usize)>,
     /// Linear support springs (node, dof in node frame, stiffness).
-    support_springs: Vec<(usize, usize, f64)>,
-    members: Vec<MemberMap>,
-    state_points: usize,
-    node_index: BTreeMap<String, usize>,
-    supported: Vec<bool>,
+    pub(crate) support_springs: Vec<(usize, usize, f64)>,
+    pub(crate) members: Vec<MemberMap>,
+    pub(crate) state_points: usize,
+    pub(crate) node_index: BTreeMap<String, usize>,
+    pub(crate) supported: Vec<bool>,
 }
 
-fn build(
+pub(crate) fn build(
     input: &AnalysisInput,
-    model: &NonlinearModel,
+    model: &PhysicalModel,
     out: &mut Vec<Diagnostic>,
 ) -> Option<Model> {
     let node_index: BTreeMap<String, usize> = input
@@ -1141,27 +1158,27 @@ fn build(
 
 #[derive(Clone)]
 pub(crate) struct State {
-    points: Vec<LawState>,
-    springs: Vec<LawState>,
+    pub(crate) points: Vec<LawState>,
+    pub(crate) springs: Vec<LawState>,
 }
 
-struct Evaluation {
+pub(crate) struct Evaluation {
     /// Internal forces on all node dofs, node frames (6 per node).
-    internal: Vec<f64>,
-    tangent: Option<SymmetricTriplets>,
-    state: State,
-    inelastic: usize,
-    outside: usize,
+    pub(crate) internal: Vec<f64>,
+    pub(crate) tangent: Option<SymmetricTriplets>,
+    pub(crate) state: State,
+    pub(crate) inelastic: usize,
+    pub(crate) outside: usize,
     /// Local end forces of each fiber element (forces nodes exert on it).
-    fiber_forces: Vec<Vector12>,
+    pub(crate) fiber_forces: Vec<Vector12>,
     /// Section results per fiber element and integration point.
-    sections: Vec<Vec<IntegrationPointResult>>,
-    spring_results: Vec<SpringStateResult>,
-    outside_members: BTreeSet<usize>,
-    outside_springs: BTreeSet<usize>,
+    pub(crate) sections: Vec<Vec<IntegrationPointResult>>,
+    pub(crate) spring_results: Vec<SpringStateResult>,
+    pub(crate) outside_members: BTreeSet<usize>,
+    pub(crate) outside_springs: BTreeSet<usize>,
 }
 
-fn to_frame(model: &Model, global: &[f64]) -> Vec<f64> {
+pub(crate) fn to_frame(model: &Model, global: &[f64]) -> Vec<f64> {
     let mut out = vec![0.0; global.len()];
     for (i, frame) in model.frames.iter().enumerate() {
         for g in 0..2 {
@@ -1177,7 +1194,7 @@ fn to_frame(model: &Model, global: &[f64]) -> Vec<f64> {
     out
 }
 
-fn to_global(model: &Model, framed: &[f64]) -> Vec<f64> {
+pub(crate) fn to_global(model: &Model, framed: &[f64]) -> Vec<f64> {
     let mut out = vec![0.0; framed.len()];
     for (i, frame) in model.frames.iter().enumerate() {
         for g in 0..2 {
@@ -1194,7 +1211,7 @@ fn to_global(model: &Model, framed: &[f64]) -> Vec<f64> {
 }
 
 /// 12×12 block-diagonal transformation global → node frames of an element.
-fn frame_block(model: &Model, nodes: [usize; 2]) -> Matrix12 {
+pub(crate) fn frame_block(model: &Model, nodes: [usize; 2]) -> Matrix12 {
     let mut t = Matrix12::zeros();
     for (k, n) in nodes.iter().enumerate() {
         for g in 0..2 {
@@ -1205,7 +1222,7 @@ fn frame_block(model: &Model, nodes: [usize; 2]) -> Matrix12 {
     t
 }
 
-fn element_vector(u: &[f64], nodes: [usize; 2]) -> Vector12 {
+pub(crate) fn element_vector(u: &[f64], nodes: [usize; 2]) -> Vector12 {
     let mut v = Vector12::zeros();
     for (k, n) in nodes.iter().enumerate() {
         for d in 0..6 {
@@ -1215,7 +1232,7 @@ fn element_vector(u: &[f64], nodes: [usize; 2]) -> Vector12 {
     v
 }
 
-fn b_matrix(length: f64, s: f64) -> SMatrix<f64, 3, 12> {
+pub(crate) fn b_matrix(length: f64, s: f64) -> SMatrix<f64, 3, 12> {
     let l = length;
     let mut b = SMatrix::<f64, 3, 12>::zeros();
     b[(0, 0)] = -1.0 / l;
@@ -1234,7 +1251,7 @@ fn b_matrix(length: f64, s: f64) -> SMatrix<f64, 3, 12> {
     b
 }
 
-fn evaluate(
+pub(crate) fn evaluate(
     model: &Model,
     laws: &[UniaxialLaw],
     committed: &State,
@@ -1431,7 +1448,7 @@ fn evaluate(
 // ------------------------------------------------------------ load vectors ---
 
 /// External nodal load of Σ factor·case in node frames (6 per node).
-fn load_vector(model: &Model, input: &AnalysisInput, factors: &[CaseFactor]) -> Vec<f64> {
+pub(crate) fn load_vector(model: &Model, input: &AnalysisInput, factors: &[CaseFactor]) -> Vec<f64> {
     let mut global = vec![0.0; 6 * model.positions.len()];
     for f in factors {
         let Some(case) = input.load_cases.iter().find(|c| c.id == f.case) else {
@@ -1455,11 +1472,8 @@ fn load_vector(model: &Model, input: &AnalysisInput, factors: &[CaseFactor]) -> 
     to_frame(model, &global)
 }
 
-fn norm_inf(v: &[f64]) -> f64 {
-    v.iter().fold(0.0_f64, |m, x| m.max(x.abs()))
-}
 
-fn free_part(model: &Model, all: &[f64]) -> Vec<f64> {
+pub(crate) fn free_part(model: &Model, all: &[f64]) -> Vec<f64> {
     let mut out = vec![0.0; model.free];
     for (i, slots) in model.slots.iter().enumerate() {
         for (d, slot) in slots.iter().enumerate() {
@@ -1471,7 +1485,7 @@ fn free_part(model: &Model, all: &[f64]) -> Vec<f64> {
     out
 }
 
-fn active_norm(model: &Model, all: &[f64]) -> f64 {
+pub(crate) fn active_norm(model: &Model, all: &[f64]) -> f64 {
     let mut m = 0.0_f64;
     for (i, slots) in model.slots.iter().enumerate() {
         for (d, slot) in slots.iter().enumerate() {
@@ -1484,7 +1498,7 @@ fn active_norm(model: &Model, all: &[f64]) -> f64 {
 }
 
 /// Residual ratio of a state: ‖F − f_int‖∞ over free dofs / load scale.
-fn residual(model: &Model, external: &[f64], internal: &[f64], peak: f64) -> (Vec<f64>, f64) {
+pub(crate) fn residual(model: &Model, external: &[f64], internal: &[f64], peak: f64) -> (Vec<f64>, f64) {
     let r: Vec<f64> = free_part(model, external)
         .iter()
         .zip(free_part(model, internal))
@@ -1501,37 +1515,8 @@ fn residual(model: &Model, external: &[f64], internal: &[f64], peak: f64) -> (Ve
     (r, ratio)
 }
 
-fn group_ratio(model: &Model, delta: &[f64], step: &[f64], total: &[f64]) -> f64 {
-    // Translations and rotations separately (different units). The step
-    // increment is floored at 1e-12 of the total displacement: an increment
-    // below the arithmetic precision of the state cannot be resolved better.
-    let mut worst = 0.0_f64;
-    for group in 0..2 {
-        let (mut d, mut s, mut u) = (0.0_f64, 0.0_f64, 0.0_f64);
-        for (i, slots) in model.slots.iter().enumerate() {
-            for k in 0..3 {
-                let dof = 3 * group + k;
-                if let Slot::Free(r) = slots[dof] {
-                    d = d.max(delta[r].abs());
-                    s = s.max(step[r].abs());
-                    u = u.max(total[6 * i + dof].abs());
-                }
-            }
-        }
-        let s = s.max(1.0e-12 * u);
-        let ratio = if s > 0.0 {
-            d / s
-        } else if d > 0.0 {
-            f64::INFINITY
-        } else {
-            0.0
-        };
-        worst = worst.max(ratio);
-    }
-    worst
-}
 
-fn expand(model: &Model, free: &[f64]) -> Vec<f64> {
+pub(crate) fn expand(model: &Model, free: &[f64]) -> Vec<f64> {
     let mut all = vec![0.0; 6 * model.positions.len()];
     for (i, slots) in model.slots.iter().enumerate() {
         for (d, slot) in slots.iter().enumerate() {
@@ -1543,604 +1528,9 @@ fn expand(model: &Model, free: &[f64]) -> Vec<f64> {
     all
 }
 
-// ---------------------------------------------------------------- solution ---
-
-struct StepOutcome {
-    u: Vec<f64>,
-    lambda: f64,
-    eval: Evaluation,
-    iterations: u32,
-    residual_ratio: f64,
-    displacement_ratio: f64,
-    energy_ratio: f64,
-    negative_pivots: usize,
-}
-
-struct StepFailure {
-    reason: &'static str,
-    message: String,
-    iterations: u32,
-    residual_ratio: Option<f64>,
-    mode: Vec<ModeComponent>,
-}
-
-enum Control<'a> {
-    Load {
-        start: &'a [f64],
-        target: &'a [f64],
-        fraction: f64,
-    },
-    Displacement {
-        base: &'a [f64],
-        pattern: &'a [f64],
-        equation: usize,
-        value: f64,
-        lambda: f64,
-    },
-}
-
-fn mode_components(model: &Model, mode: &[f64]) -> Vec<ModeComponent> {
-    let mut components: Vec<ModeComponent> = Vec::new();
-    for (i, slots) in model.slots.iter().enumerate() {
-        for (d, slot) in slots.iter().enumerate() {
-            if let Slot::Free(r) = slot
-                && mode[*r].abs() > 1.0e-6
-            {
-                components.push(ModeComponent {
-                    node: model.labels[i].clone(),
-                    dof: DOF_LABELS[d].into(),
-                    value: mode[*r],
-                });
-            }
-        }
-    }
-    components.sort_by(|a, b| b.value.abs().total_cmp(&a.value.abs()));
-    components.truncate(MAX_MODE_COMPONENTS);
-    components
-}
-
-#[allow(clippy::too_many_arguments)]
-fn solve_step(
-    model: &Model,
-    laws: &[UniaxialLaw],
-    controls: &NonlinearControls,
-    committed: &State,
-    u_start: &[f64],
-    control: &Control<'_>,
-    peak: f64,
-    order: &[usize],
-    pivot_tolerance: f64,
-    cancel: &AtomicBool,
-) -> Result<StepOutcome, StepFailure> {
-    let mut u = u_start.to_vec();
-    let mut lambda = match control {
-        Control::Load { .. } => 0.0,
-        Control::Displacement { lambda, .. } => *lambda,
-    };
-    let external = |lambda: f64| -> Vec<f64> {
-        match control {
-            Control::Load {
-                start,
-                target,
-                fraction,
-            } => start
-                .iter()
-                .zip(target.iter())
-                .map(|(a, b)| a + fraction * (b - a))
-                .collect(),
-            Control::Displacement { base, pattern, .. } => base
-                .iter()
-                .zip(pattern.iter())
-                .map(|(a, p)| a + lambda * p)
-                .collect(),
-        }
-    };
-    let mut eval = evaluate(model, laws, committed, &u, true, false);
-    let mut f_ext = external(lambda);
-    let (mut r, first_ratio) = residual(model, &f_ext, &eval.internal, peak);
-    let mut ratio = first_ratio;
-    let mut first_energy: Option<f64> = None;
-    let mut step_total = vec![0.0; model.free];
-    let mut negative;
-    let fail = |reason, message, iterations, ratio: Option<f64>, mode| StepFailure {
-        reason,
-        message,
-        iterations,
-        residual_ratio: ratio,
-        mode,
-    };
-    let needs_motion = matches!(control, Control::Displacement { equation, value, .. } if free_part(model, &u)[*equation] != *value);
-    if ratio <= controls.residual_tolerance && !needs_motion && eval.outside == 0 {
-        return Ok(StepOutcome {
-            u,
-            lambda,
-            eval,
-            iterations: 0,
-            residual_ratio: ratio,
-            displacement_ratio: 0.0,
-            energy_ratio: 0.0,
-            negative_pivots: 0,
-        });
-    }
-    for iteration in 1..=controls.max_iterations {
-        if cancel.load(Ordering::Acquire) {
-            return Err(fail(
-                "cancelled",
-                "Cálculo cancelado.".into(),
-                iteration,
-                Some(ratio),
-                Vec::new(),
-            ));
-        }
-        let Some(tangent) = eval.tangent.take() else {
-            return Err(fail(
-                "internal",
-                "Tangente ausente.".into(),
-                iteration,
-                None,
-                Vec::new(),
-            ));
-        };
-        let factor = match sparse::factor_indefinite(
-            &tangent,
-            order.to_vec(),
-            pivot_tolerance,
-            1,
-            cancel,
-        ) {
-            FactorOutcome::Factored(f) => f,
-            FactorOutcome::Cancelled => {
-                return Err(fail(
-                    "cancelled",
-                    "Cálculo cancelado.".into(),
-                    iteration,
-                    Some(ratio),
-                    Vec::new(),
-                ));
-            }
-            FactorOutcome::Singular(zeros) => {
-                let mode = zeros
-                    .first()
-                    .map(|z| mode_components(model, &z.mode))
-                    .unwrap_or_default();
-                return Err(fail("singular_tangent", "Matriz tangente singular: mecanismo, rótula plástica completa, tirante frouxo ou apoio que levantou sem outra rigidez. Nenhuma rigidez é acrescentada.".into(), iteration, Some(ratio), mode));
-            }
-        };
-        negative = factor.negative_pivots;
-        let mut delta = factor.solve(&r);
-        // Out-of-balance force of the iteration: R plus the load increment of
-        // the bordered system (the energy criterion uses it).
-        let mut effective = r.clone();
-        if let Control::Displacement {
-            pattern,
-            equation,
-            value,
-            ..
-        } = control
-        {
-            let p = free_part(model, pattern);
-            let du_p = factor.solve(&p);
-            let current = free_part(model, &u)[*equation];
-            let needed = value - current;
-            if du_p[*equation].abs() <= f64::MIN_POSITIVE || !du_p[*equation].is_finite() {
-                return Err(fail("control_lost", "O padrão de carga não move o grau controlado: o controle de deslocamento não tem solução.".into(), iteration, Some(ratio), Vec::new()));
-            }
-            let dl = (needed - delta[*equation]) / du_p[*equation];
-            for (d, q) in delta.iter_mut().zip(&du_p) {
-                *d += dl * q;
-            }
-            for (e, q) in effective.iter_mut().zip(&p) {
-                *e += dl * q;
-            }
-            lambda += dl;
-        }
-        if delta.iter().any(|v| !v.is_finite()) {
-            return Err(fail(
-                "diverged",
-                "Incremento não finito.".into(),
-                iteration,
-                Some(ratio),
-                Vec::new(),
-            ));
-        }
-        let energy = delta
-            .iter()
-            .zip(&effective)
-            .map(|(a, b)| a * b)
-            .sum::<f64>()
-            .abs();
-        let first = *first_energy.get_or_insert(energy);
-        for (t, d) in step_total.iter_mut().zip(&delta) {
-            *t += d;
-        }
-        let delta_all = expand(model, &delta);
-        for (ui, di) in u.iter_mut().zip(&delta_all) {
-            *ui += di;
-        }
-        eval = evaluate(model, laws, committed, &u, true, false);
-        f_ext = external(lambda);
-        let (next_r, next_ratio) = residual(model, &f_ext, &eval.internal, peak);
-        r = next_r;
-        ratio = next_ratio;
-        let displacement_ratio = group_ratio(model, &delta, &step_total, &u);
-        let energy_ratio = if first > 0.0 { energy / first } else { 0.0 };
-        if !ratio.is_finite()
-            || ratio > controls.divergence_ratio * first_ratio.max(controls.residual_tolerance)
-        {
-            return Err(fail(
-                "diverged",
-                format!(
-                    "O resíduo cresceu para {ratio:.3e} (inicial {first_ratio:.3e}): divergência."
-                ),
-                iteration,
-                Some(ratio),
-                Vec::new(),
-            ));
-        }
-        if ratio <= controls.residual_tolerance
-            && displacement_ratio <= controls.displacement_tolerance
-            && energy_ratio <= controls.energy_tolerance
-        {
-            return Ok(StepOutcome {
-                u,
-                lambda,
-                eval,
-                iterations: iteration,
-                residual_ratio: ratio,
-                displacement_ratio,
-                energy_ratio,
-                negative_pivots: negative,
-            });
-        }
-    }
-    Err(fail(
-        "max_iterations",
-        format!(
-            "Sem convergência em {} iterações (resíduo {ratio:.3e}).",
-            controls.max_iterations
-        ),
-        controls.max_iterations,
-        Some(ratio),
-        Vec::new(),
-    ))
-}
-
-struct PathRun {
-    report: PathReport,
-    cases: Vec<StageEnd>,
-    diagnostics: Vec<Diagnostic>,
-}
-
-fn initial_order(model: &Model, laws: &[UniaxialLaw]) -> Vec<usize> {
-    let virgin = State {
-        points: vec![LawState::default(); model.state_points],
-        springs: vec![LawState::default(); model.springs.len()],
-    };
-    let eval = evaluate(
-        model,
-        laws,
-        &virgin,
-        &vec![0.0; 6 * model.positions.len()],
-        true,
-        false,
-    );
-    eval.tangent
-        .map(|t| sparse::reverse_cuthill_mckee(&t))
-        .unwrap_or_default()
-}
-
-#[allow(clippy::too_many_lines)]
-fn run_path(
-    input: &AnalysisInput,
-    nl: &NonlinearModel,
-    model: &Model,
-    path: &LoadPath,
-    order: &[usize],
-    cancel: &AtomicBool,
-) -> PathRun {
-    let controls = &nl.controls;
-    let laws = &nl.laws;
-    let mut committed = State {
-        points: vec![LawState::default(); model.state_points],
-        springs: vec![LawState::default(); model.springs.len()],
-    };
-    let mut u = vec![0.0; 6 * model.positions.len()];
-    let mut f_now = vec![0.0; 6 * model.positions.len()];
-    let mut peak = 0.0_f64;
-    let mut report = PathReport {
-        id: path.id.clone(),
-        status: PathStatus::Converged,
-        path_dependent: false,
-        load_reversal: false,
-        stages: Vec::new(),
-        steps: Vec::new(),
-        failure: None,
-    };
-    let mut cases = Vec::new();
-    let mut diagnostics = Vec::new();
-    let mut steps = 0_u32;
-    let mut previous_direction: Option<Vec<f64>> = None;
-    let mut warned_negative = false;
-    let history_dependent = laws.iter().any(|l| l.model.path_dependent());
-    'stages: for (si, stage) in path.stages.iter().enumerate() {
-        let pattern = load_vector(model, input, &stage.loads);
-        let (target_load, control_eq, control_target) = match &stage.control {
-            StageControl::Load => (pattern.clone(), None, 0.0),
-            StageControl::Displacement { node, dof, target } => {
-                let n = model.node_index[node];
-                // Displacement control in global axes on a node whose frame is the identity.
-                let Slot::Free(eq) = model.slots[n][*dof] else {
-                    report.status = PathStatus::NotConverged;
-                    report.failure = Some(PathFailure {
-                        stage: si,
-                        fraction: 0.0,
-                        reason: "control_dof_not_free".into(),
-                        message: format!(
-                            "O grau {} do nó '{node}' não é livre e ativo; não pode ser controlado.",
-                            DOF_LABELS[*dof]
-                        ),
-                        iterations: 0,
-                        residual_ratio: None,
-                        bisection_level: 0,
-                    });
-                    break 'stages;
-                };
-                if model.frames[n] != Matrix3::identity() {
-                    report.status = PathStatus::NotConverged;
-                    report.failure = Some(PathFailure {
-                        stage: si,
-                        fraction: 0.0,
-                        reason: "control_dof_rotated".into(),
-                        message: format!(
-                            "O nó '{node}' tem apoio em eixos girados; o controle de deslocamento usa eixos globais."
-                        ),
-                        iterations: 0,
-                        residual_ratio: None,
-                        bisection_level: 0,
-                    });
-                    break 'stages;
-                }
-                (Vec::new(), Some(eq), *target)
-            }
-        };
-        let start_load = f_now.clone();
-        let start_u = free_part(model, &u);
-        let start_value = control_eq.map_or(0.0, |eq| start_u[eq]);
-        // Load reversal: the stage drives the load (or the controlled
-        // displacement) against the direction of the previous stage.
-        let direction: Vec<f64> = match control_eq {
-            None => target_load
-                .iter()
-                .zip(&start_load)
-                .map(|(t, s)| t - s)
-                .collect(),
-            Some(_) => pattern
-                .iter()
-                .map(|p| p * (control_target - start_value).signum())
-                .collect(),
-        };
-        if let Some(previous) = &previous_direction {
-            let dot: f64 = previous.iter().zip(&direction).map(|(a, b)| a * b).sum();
-            report.load_reversal |= dot < 0.0;
-        }
-        previous_direction = Some(direction);
-        let mut fraction = 0.0_f64;
-        let mut lambda = 0.0_f64;
-        let mut stage_end = None;
-        let mut size = 1.0 / f64::from(stage.increments);
-        let mut level = 0_u32;
-        while fraction < 1.0 {
-            // Snap to the grid j/increments (and to 1) so that rounding never
-            // leaves a step of the size of the arithmetic noise.
-            let grid = f64::from(stage.increments);
-            let mut next = fraction + size;
-            let nearest = (next * grid).round() / grid;
-            if (next - nearest).abs() <= 1.0e-9 / grid {
-                next = nearest;
-            }
-            if next >= 1.0 - 1.0e-9 / grid {
-                next = 1.0;
-            }
-            if steps >= controls.max_steps {
-                report.status = PathStatus::LimitExceeded;
-                report.failure = Some(PathFailure {
-                    stage: si,
-                    fraction,
-                    reason: "max_steps".into(),
-                    message: format!("Limite de {} passos atingido.", controls.max_steps),
-                    iterations: 0,
-                    residual_ratio: None,
-                    bisection_level: level,
-                });
-                break 'stages;
-            }
-            let control = match control_eq {
-                None => Control::Load {
-                    start: &start_load,
-                    target: &target_load,
-                    fraction: next,
-                },
-                Some(eq) => Control::Displacement {
-                    base: &start_load,
-                    pattern: &pattern,
-                    equation: eq,
-                    value: start_value + next * (control_target - start_value),
-                    lambda,
-                },
-            };
-            let peak_step = match control_eq {
-                None => {
-                    let f: Vec<f64> = start_load
-                        .iter()
-                        .zip(&target_load)
-                        .map(|(a, b)| a + next * (b - a))
-                        .collect();
-                    peak.max(active_norm(model, &f))
-                }
-                Some(_) => peak,
-            };
-            match solve_step(
-                model,
-                laws,
-                controls,
-                &committed,
-                &u,
-                &control,
-                peak_step,
-                order,
-                input.settings.pivot_tolerance,
-                cancel,
-            ) {
-                Ok(outcome) => {
-                    steps += 1;
-                    u = outcome.u;
-                    lambda = outcome.lambda;
-                    f_now = match control_eq {
-                        None => start_load
-                            .iter()
-                            .zip(&target_load)
-                            .map(|(a, b)| a + next * (b - a))
-                            .collect(),
-                        Some(_) => start_load
-                            .iter()
-                            .zip(&pattern)
-                            .map(|(a, p)| a + lambda * p)
-                            .collect(),
-                    };
-                    peak = peak.max(active_norm(model, &f_now));
-                    if next >= 1.0 || outcome.eval.outside > 0 {
-                        // Section results of the stage end, from the state
-                        // committed before the step (as at convergence).
-                        let finished = evaluate(model, laws, &committed, &u, false, true);
-                        stage_end = Some((finished, peak_step.max(active_norm(model, &f_now))));
-                    }
-                    committed = outcome.eval.state.clone();
-                    if history_dependent && outcome.eval.inelastic > 0 {
-                        report.path_dependent = true;
-                    }
-                    fraction = next;
-                    report.steps.push(StepRecord {
-                        stage: si,
-                        step: steps,
-                        fraction,
-                        load_factor: if control_eq.is_some() {
-                            lambda
-                        } else {
-                            fraction
-                        },
-                        iterations: outcome.iterations,
-                        residual_ratio: outcome.residual_ratio,
-                        displacement_ratio: outcome.displacement_ratio,
-                        energy_ratio: outcome.energy_ratio,
-                        bisection_level: level,
-                        negative_pivots: outcome.negative_pivots,
-                        inelastic_points: outcome.eval.inelastic,
-                        outside_domain_points: outcome.eval.outside,
-                        displacements: to_global(model, &u),
-                    });
-                    if outcome.negative_pivots > 0 && !warned_negative {
-                        warned_negative = true;
-                        diagnostics.push(diag(Severity::Warning, "negative_tangent_pivots", format!("Caminho '{}', etapa '{}', passo {steps}: {} pivô(s) negativo(s) na tangente; o equilíbrio está além de um ponto limite ou num ramo descendente.", path.id, stage.id, outcome.negative_pivots)));
-                    }
-                    if outcome.eval.outside > 0 {
-                        report.status = PathStatus::OutsideDomain;
-                        let members: Vec<&str> = outcome
-                            .eval
-                            .outside_members
-                            .iter()
-                            .map(|m| input.members[*m].id.as_str())
-                            .collect();
-                        let springs: Vec<&str> = outcome
-                            .eval
-                            .outside_springs
-                            .iter()
-                            .map(|s| nl.springs[*s].id.as_str())
-                            .collect();
-                        report.failure = Some(PathFailure {
-                            stage: si,
-                            fraction,
-                            reason: "outside_law_domain".into(),
-                            message: format!(
-                                "{} ponto(s) fora do domínio declarado da lei (barras {members:?}, molas {springs:?}): ruptura, esmagamento ou extrapolação. O resultado não é aceito.",
-                                outcome.eval.outside
-                            ),
-                            iterations: outcome.iterations,
-                            residual_ratio: Some(outcome.residual_ratio),
-                            bisection_level: level,
-                        });
-                        break 'stages;
-                    }
-                }
-                Err(failure) => {
-                    if failure.reason == "cancelled" {
-                        report.status = PathStatus::Cancelled;
-                        break 'stages;
-                    }
-                    if level < controls.max_bisections {
-                        level += 1;
-                        size = (next - fraction) * 0.5;
-                        continue;
-                    }
-                    report.status = PathStatus::NotConverged;
-                    let mut d = Diagnostic {
-                        mode: failure.mode.clone(),
-                        ..error(
-                            "nonlinear_not_converged",
-                            format!(
-                                "Caminho '{}', etapa '{}': sem solução convergida a {:.4} da etapa após {} bissecções ({}). {}",
-                                path.id, stage.id, next, level, failure.reason, failure.message
-                            ),
-                        )
-                    };
-                    if let Some(first) = failure.mode.first() {
-                        d.node = Some(first.node.clone());
-                        d.dof = Some(first.dof.clone());
-                    }
-                    diagnostics.push(d);
-                    report.failure = Some(PathFailure {
-                        stage: si,
-                        fraction,
-                        reason: failure.reason.into(),
-                        message: failure.message,
-                        iterations: failure.iterations,
-                        residual_ratio: failure.residual_ratio,
-                        bisection_level: level,
-                    });
-                    break 'stages;
-                }
-            }
-        }
-        report.stages.push(StageReport {
-            id: stage.id.clone(),
-            case_id: format!("{}/{}", path.id, stage.id),
-            completed: true,
-            load_factor: if control_eq.is_some() { lambda } else { 1.0 },
-        });
-        let (final_eval, floor) = match stage_end {
-            Some(end) => end,
-            // A stage already at its target (no step): the committed state is exact.
-            None => (evaluate(model, laws, &committed, &u, false, true), peak),
-        };
-        cases.push((si, u.clone(), final_eval, f_now.clone(), floor));
-    }
-    for stage in path.stages.iter().skip(report.stages.len()) {
-        report.stages.push(StageReport {
-            id: stage.id.clone(),
-            case_id: format!("{}/{}", path.id, stage.id),
-            completed: false,
-            load_factor: 0.0,
-        });
-    }
-    PathRun {
-        report,
-        cases,
-        diagnostics,
-    }
-}
-
 // ------------------------------------------------------------- results -----
 
-fn case_result(
+pub(crate) fn case_result(
     model: &Model,
     case_id: String,
     u_frame: &[f64],
@@ -2203,7 +1593,7 @@ fn case_result(
 
 /// Reactions: force the supports and the springs to ground exert on the
 /// structure (global axes), at supported nodes and nodes with springs.
-fn reactions(
+pub(crate) fn reactions(
     model: &Model,
     u_frame: &[f64],
     eval: &Evaluation,
@@ -2239,7 +1629,7 @@ fn reactions(
         .collect()
 }
 
-fn stations_from(ends: &[(f64, Vector12)], truss: bool) -> Vec<StationForces> {
+pub(crate) fn stations_from(ends: &[(f64, Vector12)], truss: bool) -> Vec<StationForces> {
     let mut out = Vec::new();
     let station = |x: f64, f: Vector3<f64>, m: Vector3<f64>| StationForces {
         x_m: x,
@@ -2260,7 +1650,7 @@ fn stations_from(ends: &[(f64, Vector12)], truss: bool) -> Vec<StationForces> {
     out
 }
 
-fn member_result(
+pub(crate) fn member_result(
     model: &Model,
     member: &MemberMap,
     u_frame: &[f64],
@@ -2312,7 +1702,7 @@ fn member_result(
     }
 }
 
-fn end_station(f: &Vector12, length: f64, truss: bool) -> StationForces {
+pub(crate) fn end_station(f: &Vector12, length: f64, truss: bool) -> StationForces {
     StationForces {
         x_m: length,
         n_n: f[6],
@@ -2325,7 +1715,7 @@ fn end_station(f: &Vector12, length: f64, truss: bool) -> StationForces {
 }
 
 /// Global equilibrium of the applied nodal loads (input) and the reactions.
-fn equilibrium(
+pub(crate) fn equilibrium(
     model: &Model,
     external_frame: &[f64],
     reactions: &[NodeReaction],
@@ -2396,24 +1786,49 @@ fn equilibrium(
     }
 }
 
-/// Tolerance of the global equilibrium of a nonlinear state: the Newton
-/// residual is bounded per degree of freedom, so the resultant of the
-/// residuals is bounded by their number times the residual tolerance.
-pub fn equilibrium_tolerance(
-    input: &AnalysisInput,
-    controls: &NonlinearControls,
-    free: usize,
-) -> f64 {
-    input
-        .settings
-        .equilibrium_tolerance
-        .max(controls.residual_tolerance * (free.max(1) as f64))
+/// Relative tolerance of the global equilibrium of a stage (engine and
+/// client): the fixed value of the common contract, independent of the
+/// number of free degrees and of the convergence tolerances; the solver
+/// setting can only make it stricter.
+pub fn stage_equilibrium_tolerance(input: &AnalysisInput) -> f64 {
+    super::geometric::equilibrium_tolerance(input)
 }
 
 // ------------------------------------------------------------------ entry ---
 
-fn report_skeleton(model: &NonlinearModel, discrete: &Model) -> NonlinearReport {
+/// Report of a physically nonlinear analysis in the common nonlinear report.
+pub(crate) fn physical_report(report: PhysicalReport) -> NonlinearReport {
     NonlinearReport {
+        formulation: GeometricFormulation::FirstOrder,
+        method: NONLINEAR_METHOD.into(),
+        convergence_criteria: CRITERIA.into(),
+        domain: HYPOTHESES.iter().map(|h| (*h).into()).collect(),
+        segments_per_member: 1,
+        cases: Vec::new(),
+        physical: Some(report),
+    }
+}
+
+/// Report of a refused input: what was declared, nothing computed.
+pub(crate) fn refused_report(model: &PhysicalModel) -> PhysicalReport {
+    PhysicalReport {
+        method: NONLINEAR_METHOD.into(),
+        hypotheses: HYPOTHESES.iter().map(|h| (*h).into()).collect(),
+        laws: Vec::new(),
+        members: Vec::new(),
+        springs: model.springs.clone(),
+        controls: model.controls.clone(),
+        discrete_nodes: Vec::new(),
+        paths: Vec::new(),
+        section_studies: Vec::new(),
+        states: Vec::new(),
+        superposition_valid: false,
+        simplified_coefficients: Vec::new(),
+    }
+}
+
+pub(crate) fn report_skeleton(model: &PhysicalModel, discrete: &Model) -> PhysicalReport {
+    PhysicalReport {
         method: NONLINEAR_METHOD.into(),
         hypotheses: HYPOTHESES.iter().map(|h| (*h).into()).collect(),
         laws: model
@@ -2466,7 +1881,7 @@ fn report_skeleton(model: &NonlinearModel, discrete: &Model) -> NonlinearReport 
     }
 }
 
-fn section_studies(nl: &NonlinearModel) -> Vec<SectionStudyResult> {
+pub(crate) fn section_studies(nl: &PhysicalModel) -> Vec<SectionStudyResult> {
     let laws: BTreeMap<&str, usize> = nl
         .laws
         .iter()
@@ -2489,11 +1904,11 @@ pub(crate) fn analyse_nonlinear(
     cancel: &AtomicBool,
     result: &mut AnalysisResult,
 ) {
-    let Some(nl) = &input.nonlinear else {
+    let Some(nl) = &input.physical else {
         return;
     };
     let mut diagnostics = validate(input);
-    diagnostics.extend(validate_nonlinear(input, nl));
+    diagnostics.extend(validate_physical(input, nl));
     if diagnostics.iter().any(|d| d.severity == Severity::Error) {
         let limit = diagnostics
             .iter()
@@ -2505,12 +1920,14 @@ pub(crate) fn analyse_nonlinear(
         } else {
             AnalysisStatus::Refused
         };
+        result.nonlinear = Some(physical_report(refused_report(nl)));
         return;
     }
     let Some(model) = build(input, nl, &mut diagnostics) else {
         diagnostics.sort_by_key(|d| d.severity);
         result.diagnostics = diagnostics;
         result.status = AnalysisStatus::Refused;
+        result.nonlinear = Some(physical_report(refused_report(nl)));
         return;
     };
     result.dofs = DofSummary {
@@ -2536,7 +1953,7 @@ pub(crate) fn analyse_nonlinear(
         }
     }
     let order = initial_order(&model, &nl.laws);
-    let tolerance = equilibrium_tolerance(input, &nl.controls, model.free);
+    let tolerance = stage_equilibrium_tolerance(input);
     let mut status = AnalysisStatus::Solved;
     let mut cases = Vec::new();
     let mut states = Vec::new();
@@ -2549,6 +1966,7 @@ pub(crate) fn analyse_nonlinear(
         let path_status = match run.report.status {
             PathStatus::Converged | PathStatus::NotRun => AnalysisStatus::Solved,
             PathStatus::NotConverged => AnalysisStatus::NotConverged,
+            PathStatus::Unstable => AnalysisStatus::Unstable,
             PathStatus::OutsideDomain => AnalysisStatus::OutsideDomain,
             PathStatus::LimitExceeded => AnalysisStatus::LimitExceeded,
             PathStatus::Cancelled => AnalysisStatus::Cancelled,
@@ -2612,10 +2030,10 @@ pub(crate) fn analyse_nonlinear(
     result.status = status;
     diagnostics.sort_by_key(|d| d.severity);
     result.diagnostics = diagnostics;
-    result.nonlinear = Some(report);
+    result.nonlinear = Some(physical_report(report));
 }
 
-fn case_state(nl: &NonlinearModel, model: &Model, case_id: &str, eval: &Evaluation) -> CaseState {
+pub(crate) fn case_state(nl: &PhysicalModel, model: &Model, case_id: &str, eval: &Evaluation) -> CaseState {
     let members = model
         .members
         .iter()
@@ -2646,308 +2064,3 @@ fn case_state(nl: &NonlinearModel, model: &Model, case_id: &str, eval: &Evaluati
     }
 }
 
-// ------------------------------------------------------- independent recheck ---
-
-/// The client does not trust the isolated worker: it rebuilds the model from
-/// the input and replays every converged step from the returned displacements
-/// (the constitutive history is reconstructed step by step), recomputes the
-/// residual of each step against the declared tolerance and value, the
-/// outside-domain flags, the final displacements, reactions and member end
-/// forces of every stage, and the global equilibrium of each stage.
-#[allow(clippy::too_many_lines)]
-pub fn recheck(input: &AnalysisInput, result: &AnalysisResult) -> Result<(), String> {
-    let refused = matches!(
-        result.status,
-        AnalysisStatus::Refused | AnalysisStatus::LimitExceeded
-    );
-    let (Some(nl), Some(report)) = (&input.nonlinear, &result.nonlinear) else {
-        return if (input.nonlinear.is_none() && result.nonlinear.is_none())
-            || (input.nonlinear.is_some() && refused && result.cases.is_empty())
-        {
-            Ok(())
-        } else {
-            Err("presença do relatório não linear".into())
-        };
-    };
-    if matches!(
-        result.status,
-        AnalysisStatus::Refused | AnalysisStatus::LimitExceeded
-    ) && report.paths.is_empty()
-    {
-        return Ok(());
-    }
-    if report.superposition_valid
-        || !report.simplified_coefficients.is_empty()
-        || report.controls != nl.controls
-    {
-        return Err("superposição, coeficientes simplificados ou controles".into());
-    }
-    let laws_ok = report.laws.len() == nl.laws.len()
-        && report.laws.iter().zip(&nl.laws).all(|(s, l)| {
-            s.law == *l
-                && s.path_dependent == l.model.path_dependent()
-                && s.unloading_rule == l.model.unloading_rule()
-        });
-    if !laws_ok {
-        return Err("leis e parâmetros do resultado".into());
-    }
-    if report.section_studies != section_studies(nl) {
-        return Err("estudos momento-curvatura".into());
-    }
-    let mut diagnostics = Vec::new();
-    let Some(model) = build(input, nl, &mut diagnostics) else {
-        return Err("modelo não reconstruído".into());
-    };
-    if report.discrete_nodes != model.labels || report.paths.len() != nl.paths.len() {
-        return Err("nós discretos ou caminhos".into());
-    }
-    let tolerance = equilibrium_tolerance(input, &nl.controls, model.free);
-    let mut expected_cases = Vec::new();
-    let mut any_failure = false;
-    for (path, run) in nl.paths.iter().zip(&report.paths) {
-        if run.id != path.id {
-            return Err("identidade do caminho".into());
-        }
-        if run.status == PathStatus::NotRun {
-            any_failure = true;
-            continue;
-        }
-        let mut committed = State {
-            points: vec![LawState::default(); model.state_points],
-            springs: vec![LawState::default(); model.springs.len()],
-        };
-        let mut peak = 0.0_f64;
-        let mut f_now = vec![0.0; 6 * model.positions.len()];
-        let mut last_stage: Option<usize> = None;
-        let mut stage_start = f_now.clone();
-        let mut stage_fraction = 0.0;
-        let mut inelastic_history = false;
-        let history_dependent = nl.laws.iter().any(|l| l.model.path_dependent());
-        let mut finals: BTreeMap<usize, ReplayedStage> = BTreeMap::new();
-        let mut outside_seen = false;
-        for (k, step) in run.steps.iter().enumerate() {
-            if outside_seen {
-                return Err("passo após ponto fora do domínio".into());
-            }
-            let Some(stage) = path.stages.get(step.stage) else {
-                return Err("etapa do passo".into());
-            };
-            if last_stage != Some(step.stage) {
-                if last_stage.is_some_and(|s| step.stage != s + 1)
-                    || (last_stage.is_none() && step.stage != 0)
-                {
-                    return Err("sequência de etapas".into());
-                }
-                if let Some(s) = last_stage
-                    && finals.get(&s).is_none_or(|f| f.3 != 1.0)
-                {
-                    return Err("etapa anterior incompleta".into());
-                }
-                stage_start = f_now.clone();
-                stage_fraction = 0.0;
-                last_stage = Some(step.stage);
-            }
-            if !(step.fraction > stage_fraction && step.fraction <= 1.0)
-                || step.displacements.len() != 6 * model.positions.len()
-            {
-                return Err(format!("passo {}: fração ou dimensão", k + 1));
-            }
-            stage_fraction = step.fraction;
-            let u = to_frame(&model, &step.displacements);
-            for (i, slots) in model.slots.iter().enumerate() {
-                for (d, slot) in slots.iter().enumerate() {
-                    if !matches!(slot, Slot::Free(_)) && u[6 * i + d] != 0.0 {
-                        return Err(format!(
-                            "passo {}: grau restringido ou inativo deslocado",
-                            k + 1
-                        ));
-                    }
-                }
-            }
-            let pattern = load_vector(&model, input, &stage.loads);
-            let external: Vec<f64> = match &stage.control {
-                StageControl::Load => {
-                    if step.load_factor != step.fraction {
-                        return Err("fator de carga".into());
-                    }
-                    stage_start
-                        .iter()
-                        .zip(&pattern)
-                        .map(|(a, b)| a + step.fraction * (b - a))
-                        .collect()
-                }
-                StageControl::Displacement { node, dof, target } => {
-                    let start_value =
-                        if let Some((u0, ..)) = finals.get(&(step.stage.wrapping_sub(1))) {
-                            to_global(&model, u0)[6 * model.node_index[node] + dof]
-                        } else {
-                            0.0
-                        };
-                    let expected = start_value + step.fraction * (target - start_value);
-                    let actual = step.displacements[6 * model.node_index[node] + dof];
-                    if (actual - expected).abs() > 1.0e-9 * expected.abs().max(1.0e-12) + 1.0e-15 {
-                        return Err(format!("passo {}: deslocamento controlado", k + 1));
-                    }
-                    stage_start
-                        .iter()
-                        .zip(&pattern)
-                        .map(|(a, p)| a + step.load_factor * p)
-                        .collect()
-                }
-            };
-            let peak_step = peak.max(active_norm(&model, &external));
-            let eval = evaluate(&model, &nl.laws, &committed, &u, false, true);
-            let (_, ratio) = residual(&model, &external, &eval.internal, peak_step);
-            if ratio.is_nan()
-                || ratio > nl.controls.residual_tolerance
-                || (ratio - step.residual_ratio).abs()
-                    > 1.0e-6 * nl.controls.residual_tolerance + 1.0e-14
-            {
-                return Err(format!(
-                    "passo {}: resíduo recalculado {ratio:.3e} contra declarado {:.3e}",
-                    k + 1,
-                    step.residual_ratio
-                ));
-            }
-            if eval.outside != step.outside_domain_points || eval.inelastic != step.inelastic_points
-            {
-                return Err(format!(
-                    "passo {}: pontos fora do domínio ou inelásticos",
-                    k + 1
-                ));
-            }
-            outside_seen = eval.outside > 0;
-            inelastic_history |= history_dependent && eval.inelastic > 0;
-            peak = peak.max(active_norm(&model, &external));
-            f_now = external.clone();
-            committed = eval.state.clone();
-            finals.insert(
-                step.stage,
-                (
-                    u,
-                    eval,
-                    external,
-                    step.fraction,
-                    peak_step.max(active_norm(&model, &f_now)),
-                ),
-            );
-        }
-        if run.path_dependent != inelastic_history {
-            return Err("dependência de caminho declarada".into());
-        }
-        match run.status {
-            PathStatus::OutsideDomain if !outside_seen => {
-                return Err("estado fora do domínio sem ponto fora".into());
-            }
-            PathStatus::Converged => {
-                if outside_seen
-                    || finals.len() != path.stages.len()
-                    || finals.values().any(|f| f.3 != 1.0)
-                {
-                    return Err("caminho declarado convergido sem completar as etapas".into());
-                }
-            }
-            _ if outside_seen && run.status != PathStatus::OutsideDomain => {
-                return Err("ponto fora do domínio não declarado".into());
-            }
-            _ => any_failure = true,
-        }
-        if run.status == PathStatus::Converged {
-            for (si, stage) in path.stages.iter().enumerate() {
-                let (u, eval, external, _, floor) = &finals[&si];
-                let case_id = format!("{}/{}", path.id, stage.id);
-                expected_cases.push(case_result(
-                    &model, case_id, u, eval, external, tolerance, *floor,
-                ));
-            }
-        }
-    }
-    let solved = result.status == AnalysisStatus::Solved;
-    if solved == any_failure {
-        return Err("estado global contra estados dos caminhos".into());
-    }
-    if !solved {
-        return Ok(());
-    }
-    if result.cases.len() != expected_cases.len() {
-        return Err("número de etapas com resultado".into());
-    }
-    let close = |a: f64, b: f64, scale: f64| {
-        (a - b).abs() <= 1.0e-9 * scale.max(a.abs()).max(b.abs()) + 1.0e-12
-    };
-    for (got, want) in result.cases.iter().zip(&expected_cases) {
-        if got.id != want.id || !want.equilibrium.passed || !got.equilibrium.passed {
-            return Err(format!("etapa '{}': identidade ou equilíbrio", want.id));
-        }
-        let dscale = want
-            .displacements
-            .iter()
-            .flat_map(|d| {
-                d.translation_m
-                    .into_iter()
-                    .flatten()
-                    .chain(d.rotation_rad.into_iter().flatten())
-            })
-            .fold(0.0_f64, |m, v| m.max(v.abs()));
-        for (a, b) in got.displacements.iter().zip(&want.displacements) {
-            let pairs = a
-                .translation_m
-                .into_iter()
-                .flatten()
-                .zip(b.translation_m.into_iter().flatten())
-                .chain(
-                    a.rotation_rad
-                        .into_iter()
-                        .flatten()
-                        .zip(b.rotation_rad.into_iter().flatten()),
-                );
-            if a.node != b.node || pairs.clone().any(|(x, y)| !close(x, y, dscale)) {
-                return Err(format!("etapa '{}': deslocamentos", want.id));
-            }
-        }
-        if got.displacements.len() != want.displacements.len()
-            || got.reactions.len() != want.reactions.len()
-        {
-            return Err(format!("etapa '{}': nós ou reações", want.id));
-        }
-        let rscale = want
-            .reactions
-            .iter()
-            .flat_map(|r| r.force_n.iter().chain(&r.moment_nm))
-            .fold(1.0_f64, |m, v| m.max(v.abs()));
-        for (a, b) in got.reactions.iter().zip(&want.reactions) {
-            if a.node != b.node
-                || a.force_n
-                    .iter()
-                    .chain(&a.moment_nm)
-                    .zip(b.force_n.iter().chain(&b.moment_nm))
-                    .any(|(x, y)| !close(*x, *y, rscale))
-            {
-                return Err(format!("etapa '{}': reações", want.id));
-            }
-        }
-        if got.members.len() != want.members.len() {
-            return Err(format!("etapa '{}': barras", want.id));
-        }
-        for (a, b) in got.members.iter().zip(&want.members) {
-            let fscale = b
-                .end_forces_local
-                .iter()
-                .flatten()
-                .fold(1.0_f64, |m, v| m.max(v.abs()));
-            if a.member != b.member
-                || a.end_forces_local
-                    .iter()
-                    .flatten()
-                    .zip(b.end_forces_local.iter().flatten())
-                    .any(|(x, y)| !close(*x, *y, fscale))
-            {
-                return Err(format!(
-                    "etapa '{}': esforços da barra '{}'",
-                    want.id, b.member
-                ));
-            }
-        }
-    }
-    Ok(())
-}

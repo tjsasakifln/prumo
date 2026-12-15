@@ -76,8 +76,8 @@ fn model(
     laws: Vec<UniaxialLaw>,
     sections: Vec<FiberSection>,
     members: Vec<NonlinearMember>,
-) -> NonlinearModel {
-    NonlinearModel {
+) -> PhysicalModel {
+    PhysicalModel {
         laws,
         sections,
         members,
@@ -393,8 +393,8 @@ fn cracked_section_stiffness_matches_transformed_section() {
 
 // ----------------------------------------------------- análise estrutural ---
 
-fn with_nonlinear(mut base: AnalysisInput, nl: NonlinearModel) -> AnalysisInput {
-    base.nonlinear = Some(nl);
+fn with_nonlinear(mut base: AnalysisInput, nl: PhysicalModel) -> AnalysisInput {
+    base.physical = Some(nl);
     base
 }
 
@@ -531,7 +531,7 @@ fn linear_case_reproduces_the_linear_engine() {
     nl.paths = single_stage("Q", 1);
     let result = solved_nl(&with_nonlinear(base.clone(), nl));
     compare_cases(&result.cases[0], &linear.cases[0], TOL);
-    let report = result.nonlinear.as_ref().unwrap();
+    let report = result.nonlinear.as_ref().unwrap().physical.as_ref().unwrap();
     assert!(!report.superposition_valid);
     assert!(report.simplified_coefficients.is_empty());
     assert!(!report.paths[0].path_dependent);
@@ -578,7 +578,7 @@ fn three_bar(
     theta: f64,
     cases: Vec<LoadCase>,
     law_model: LawModel,
-) -> (AnalysisInput, NonlinearModel) {
+) -> (AnalysisInput, PhysicalModel) {
     let l = 2.0;
     let dx = l * theta.tan();
     let area = 1.0e-3;
@@ -667,7 +667,7 @@ fn three_bar_truss_yield_unload_reload_matches_closed_form() {
     assert!((n1 + 2.0 * c * n2).abs() <= EXACT * fya);
     // Recarga elástica até o mesmo estado.
     assert!(close(-uz(2), delta, EXACT));
-    let report = result.nonlinear.as_ref().unwrap();
+    let report = result.nonlinear.as_ref().unwrap().physical.as_ref().unwrap();
     assert!(report.paths[0].path_dependent);
     assert!(report.paths[0].load_reversal);
     assert!(
@@ -721,7 +721,7 @@ fn nonlinear_combination_is_solved_not_superposed() {
         uz("G+Q/G+Q") > 1.05 * superposed,
         "a soma das respostas subestimaria o deslocamento"
     );
-    assert!(!result.nonlinear.as_ref().unwrap().superposition_valid);
+    assert!(!result.nonlinear.as_ref().unwrap().physical.as_ref().unwrap().superposition_valid);
 }
 
 #[test]
@@ -799,6 +799,9 @@ fn load_order_changes_a_plastic_result_and_is_reported() {
             .nonlinear
             .as_ref()
             .unwrap()
+            .physical
+            .as_ref()
+            .unwrap()
             .paths
             .iter()
             .all(|p| p.path_dependent)
@@ -812,6 +815,9 @@ fn load_order_changes_a_plastic_result_and_is_reported() {
     assert!(
         elastic
             .nonlinear
+            .as_ref()
+            .unwrap()
+            .physical
             .as_ref()
             .unwrap()
             .paths
@@ -845,7 +851,7 @@ fn load_beyond_capacity_is_not_converged_and_never_a_result() {
         .expect("diagnóstico");
     assert_eq!(d.severity, Severity::Error);
     assert_eq!(d.node.as_deref(), Some("B"));
-    let report = result.nonlinear.unwrap();
+    let report = result.nonlinear.unwrap().physical.unwrap();
     let path = &report.paths[0];
     assert_eq!(path.status, PathStatus::NotConverged);
     let failure = path.failure.as_ref().unwrap();
@@ -979,7 +985,7 @@ fn compression_only_support_lifts_off() {
         p * l.powi(3) / (3.0 * ei),
         EXACT
     ));
-    let state = &result.nonlinear.as_ref().unwrap().states;
+    let state = &result.nonlinear.as_ref().unwrap().physical.as_ref().unwrap().states;
     assert!(
         state[1].springs[0].force_on_node_si == 0.0,
         "apoio levantado sem força"
@@ -1037,7 +1043,7 @@ fn multilinear_spring_is_elastic_and_path_independent() {
     assert!(close(displacement(&result, 0, "N")[0], 0.02, EXACT));
     assert!(displacement(&result, 1, "N")[0].abs() <= 1.0e-12);
     assert!(close(displacement(&result, 2, "N")[0], -0.015, EXACT));
-    assert!(!result.nonlinear.unwrap().paths[0].path_dependent);
+    assert!(!result.nonlinear.unwrap().physical.unwrap().paths[0].path_dependent);
 }
 
 #[test]
@@ -1052,7 +1058,7 @@ fn state_outside_the_declared_law_is_not_a_result() {
             .any(|d| d.code == "law_outside_domain" && d.severity == Severity::Error)
     );
     assert_eq!(
-        result.nonlinear.unwrap().paths[0].status,
+        result.nonlinear.unwrap().physical.unwrap().paths[0].status,
         PathStatus::OutsideDomain
     );
 }
@@ -1140,7 +1146,7 @@ fn cantilever(elements: u32, layers: u32, control: Option<f64>, increments: u32)
 fn cantilever_errors(elements: u32) -> Vec<f64> {
     let result = solved_nl(&cantilever(elements, 400, None, 19));
     let pc = plastic_moment() / CANTILEVER_L;
-    let steps = &result.nonlinear.as_ref().unwrap().paths[0].steps;
+    let steps = &result.nonlinear.as_ref().unwrap().physical.as_ref().unwrap().paths[0].steps;
     [10_usize, 16, 18, 19]
         .iter()
         .map(|&k| {
@@ -1184,7 +1190,7 @@ fn displacement_control_approaches_the_collapse_load() {
     let tip_yield = (pc / 1.5) * CANTILEVER_L.powi(3) / (3.0 * ei);
     let target = 6.0 * tip_yield;
     let result = solved_nl(&cantilever(64, 100, Some(target), 30));
-    let steps = &result.nonlinear.as_ref().unwrap().paths[0].steps;
+    let steps = &result.nonlinear.as_ref().unwrap().physical.as_ref().unwrap().paths[0].steps;
     let last = steps.last().unwrap();
     assert!(close(-last.displacements[7], target, 1.0e-9));
     // Inversão da referência: P tal que δ(P) = alvo (bissecção).
@@ -1206,7 +1212,7 @@ fn displacement_control_approaches_the_collapse_load() {
     assert!(last.load_factor < pc * (1.0 + TOL) && reference > 0.95 * pc);
     // Sensibilidade ao incremento: 15 passos dão o mesmo ponto (2e-3).
     let coarse = solved_nl(&cantilever(64, 100, Some(target), 15));
-    let coarse_last = coarse.nonlinear.as_ref().unwrap().paths[0]
+    let coarse_last = coarse.nonlinear.as_ref().unwrap().physical.as_ref().unwrap().paths[0]
         .steps
         .last()
         .unwrap()
@@ -1327,7 +1333,7 @@ fn L_MINUS(h: f64) -> f64 {
 }
 
 fn work_and_force(result: &AnalysisResult, end: usize) -> (f64, f64) {
-    let steps = &result.nonlinear.as_ref().unwrap().paths[0].steps;
+    let steps = &result.nonlinear.as_ref().unwrap().physical.as_ref().unwrap().paths[0].steps;
     let (mut w, mut u0, mut p0) = (0.0, 0.0, 0.0);
     for s in steps {
         let (u, p) = (s.displacements[6 * end], s.load_factor);
@@ -1363,12 +1369,11 @@ fn crack_band_regularization_makes_dissipation_mesh_objective() {
         let (rf, rw) = softening_reference(n, etu, target);
         assert!(close(force, rf, TOL), "n = {n}: força {force} contra {rf}");
         assert!(close(work, rw, TOL), "n = {n}: trabalho {work} contra {rw}");
-        assert!(
-            result
-                .diagnostics
-                .iter()
-                .any(|d| d.code == "negative_tangent_pivots")
-        );
+        // Ramo descendente sob controle de deslocamento: com o grau
+        // controlado restringido, a tangente do estado convergido não tem
+        // pivô negativo (contagem de Sturm no estado aceito).
+        let steps = &result.nonlinear.as_ref().unwrap().physical.as_ref().unwrap().paths[0].steps;
+        assert!(steps.iter().all(|s| s.negative_pivots == 0));
         dissipated.push(work - 0.5 * force * target);
     }
     let max = dissipated.iter().copied().fold(f64::MIN, f64::max);
@@ -1397,6 +1402,32 @@ fn crack_band_regularization_makes_dissipation_mesh_objective() {
         plain.push(work - 0.5 * force * target);
     }
     assert!(plain[1] < 0.5 * plain[0], "sem regularização {plain:?}");
+}
+
+/// A2: um estado convergido sob controle de carga com pivô negativo na
+/// tangente desse estado (ramo descendente) é instável e não é resultado.
+#[test]
+fn load_control_on_a_descending_branch_is_unstable() {
+    let ft = 0.99 * FT;
+    let target = 0.5 * 2.0 * GF / ft;
+    let softening = TensionSoftening::FractureEnergy {
+        fracture_energy_n_per_m: GF,
+    };
+    let first = solved_nl(&softening_bar(2, softening, target, 100));
+    let report = first.nonlinear.as_ref().unwrap().physical.as_ref().unwrap();
+    let held = report.paths[0].stages[0].load_factor;
+    assert!(held > 0.0 && held < BAR_A * ft, "ramo descendente: {held}");
+    let mut input = softening_bar(2, softening, target, 100);
+    let path = &mut input.physical.as_mut().unwrap().paths[0];
+    path.stages.push(stage("mantém", &[("P", held)], 1));
+    let result = run(&input);
+    assert_eq!(result.status, AnalysisStatus::Unstable, "{:?}", result.diagnostics);
+    assert!(result.cases.is_empty());
+    let report = result.nonlinear.as_ref().unwrap().physical.as_ref().unwrap();
+    assert_eq!(report.paths[0].status, PathStatus::Unstable);
+    assert!(report.states.is_empty());
+    assert!(report.paths[0].steps.iter().all(|s| s.displacements.is_empty()));
+    assert!(result.diagnostics.iter().any(|d| d.code == "nonlinear_unstable"));
 }
 
 // ------------------------------------------------ concreto armado fissurado ---
@@ -1461,7 +1492,7 @@ fn cracked_member_reports_reduced_stiffness_and_secant_unloading() {
     // Momento de fissuração da seção bruta ≈ ft·b·h²/6 = 25 kN·m; carga de
     // 20 kN no balanço de 3 m: 60 kN·m no engaste (fissurado), aço elástico.
     let result = solved_nl(&rc_cantilever(20.0e3));
-    let report = result.nonlinear.as_ref().unwrap();
+    let report = result.nonlinear.as_ref().unwrap().physical.as_ref().unwrap();
     let state = &report.states[0];
     let root = &state.members[0].points[0];
     let tip = state.members[0].points.last().unwrap();
@@ -1529,7 +1560,7 @@ fn section_study_runs_inside_the_analysis_and_is_rechecked() {
         tolerance: 1.0e-10,
     });
     let result = solved_nl(&with_nonlinear(base, nl));
-    let study = &result.nonlinear.as_ref().unwrap().section_studies[0];
+    let study = &result.nonlinear.as_ref().unwrap().physical.as_ref().unwrap().section_studies[0];
     assert!(study.complete);
     let last = study.points.last().unwrap();
     assert!(
@@ -1614,11 +1645,25 @@ fn undeclared_or_unsupported_content_is_refused_with_a_code() {
     );
     // Controles fora do domínio.
     let mut x = nl.clone();
-    x.controls.residual_tolerance = 0.0;
+    x.controls.max_iterations = 0;
     assert!(
         refused_code(&with_nonlinear(base.clone(), x))
             .contains(&"invalid_nonlinear_controls".to_string())
     );
+    // Tolerâncias: zero ou acima do teto comum (PRU-026) são recusadas, não truncadas.
+    for (field, value) in [(0, 0.0), (0, 1.0e-6 * 1.5), (1, 1.0e-3 * 1.5), (2, 1.0e-3 * 1.5)] {
+        let mut x = nl.clone();
+        match field {
+            0 => x.controls.force_tolerance = value,
+            1 => x.controls.displacement_tolerance = value,
+            _ => x.controls.energy_tolerance = value,
+        }
+        assert!(
+            refused_code(&with_nonlinear(base.clone(), x))
+                .contains(&"nonlinear_tolerance_above_cap".to_string()),
+            "campo {field} = {value}"
+        );
+    }
 }
 
 #[test]
@@ -1707,11 +1752,11 @@ fn recheck_detects_tampered_nonlinear_results() {
     };
     // Deslocamento de um passo intermediário (a história plástica muda).
     tamper("passo intermediário", &|r| {
-        r.nonlinear.as_mut().unwrap().paths[0].steps[1].displacements[2] *= 1.01
+        r.nonlinear.as_mut().unwrap().physical.as_mut().unwrap().paths[0].steps[1].displacements[2] *= 1.01
     });
     // Resíduo declarado diferente do recalculado.
     tamper("resíduo declarado", &|r| {
-        r.nonlinear.as_mut().unwrap().paths[0].steps[0].residual_ratio = 1.0e-9
+        r.nonlinear.as_mut().unwrap().physical.as_mut().unwrap().paths[0].steps[0].residual_ratio = 1.0e-9
     });
     // Deslocamento final do resultado.
     tamper("deslocamento final", &|r| {
@@ -1724,66 +1769,119 @@ fn recheck_detects_tampered_nonlinear_results() {
     // Parâmetro da lei no relatório.
     tamper("parâmetro da lei", &|r| {
         if let LawModel::Bilinear { yield_si, .. } =
-            &mut r.nonlinear.as_mut().unwrap().laws[0].law.model
+            &mut r.nonlinear.as_mut().unwrap().physical.as_mut().unwrap().laws[0].law.model
         {
             *yield_si *= 2.0;
         }
     });
     // Superposição declarada válida.
     tamper("superposição", &|r| {
-        r.nonlinear.as_mut().unwrap().superposition_valid = true
+        r.nonlinear.as_mut().unwrap().physical.as_mut().unwrap().superposition_valid = true
     });
     // Dependência de caminho ocultada.
     tamper("dependência de caminho", &|r| {
-        r.nonlinear.as_mut().unwrap().paths[0].path_dependent = false
+        r.nonlinear.as_mut().unwrap().physical.as_mut().unwrap().paths[0].path_dependent = false
     });
     // Caminho não convergido declarado como resolvido: remove a última etapa.
     tamper("etapa removida", &|r| {
-        let path = &mut r.nonlinear.as_mut().unwrap().paths[0];
+        let path = &mut r.nonlinear.as_mut().unwrap().physical.as_mut().unwrap().paths[0];
         path.steps.retain(|s| s.stage == 0);
     });
 }
 
 #[test]
 fn each_convergence_criterion_is_required() {
-    // Cada critério é exigido sozinho: com os outros dois frouxos, todos os
-    // passos aceitos ainda atendem ao critério mantido estrito. Dois níveis:
-    // 0,9 (o preditor pode ser aceito sem iterar) e 1e-3 (todo passo itera).
+    // Cada critério é exigido sozinho: com os outros dois no teto comum
+    // (força 1e-6, deslocamento e energia 1e-3), todos os passos aceitos
+    // ainda atendem ao critério mantido estrito, e todo passo faz ao menos
+    // uma correção.
     let strict = NonlinearControls::default();
-    for (kept, loose) in (0..3).flat_map(|k| [(k, 0.9), (k, 1.0e-3)]) {
+    let caps = [
+        prumo_solver::MAX_FORCE_TOLERANCE,
+        prumo_solver::MAX_DISPLACEMENT_TOLERANCE,
+        prumo_solver::MAX_ENERGY_TOLERANCE,
+    ];
+    for kept in 0..3 {
         let mut input = cantilever(8, 50, None, 4);
-        let nl = input.nonlinear.as_mut().unwrap();
-        nl.controls.residual_tolerance = if kept == 0 {
-            strict.residual_tolerance
+        let nl = input.physical.as_mut().unwrap();
+        nl.controls.force_tolerance = if kept == 0 {
+            strict.force_tolerance
         } else {
-            loose
+            caps[0]
         };
         nl.controls.displacement_tolerance = if kept == 1 {
             strict.displacement_tolerance
         } else {
-            loose
+            caps[1]
         };
         nl.controls.energy_tolerance = if kept == 2 {
             strict.energy_tolerance
         } else {
-            loose
+            caps[2]
         };
         let result = solved_nl(&input);
-        let path = &result.nonlinear.as_ref().unwrap().paths[0];
+        let path = &result.nonlinear.as_ref().unwrap().physical.as_ref().unwrap().paths[0];
         assert!(
-            path.steps.iter().any(|s| s.iterations > 1),
+            path.steps.iter().any(|s| s.iterations > 2),
             "regime plástico"
         );
+        assert!(path.steps.iter().all(|s| s.iterations >= 1));
         for step in &path.steps {
             let (value, limit) = match kept {
-                0 => (step.residual_ratio, strict.residual_tolerance),
+                0 => (step.residual_ratio, strict.force_tolerance),
                 1 => (step.displacement_ratio, strict.displacement_tolerance),
                 _ => (step.energy_ratio, strict.energy_tolerance),
             };
             assert!(
                 value <= limit,
-                "critério {kept}, frouxo {loose}: {value:e} > {limit:e}"
+                "critério {kept}: {value:e} > {limit:e}"
             );
         }
     }
+}
+
+/// A1: mola linear de 1000 N/m, etapas de 100 N e 150 N. Com tolerâncias de
+/// 0,5 o preditor da segunda etapa (u = 0,100 m, resíduo relativo 1/3) era
+/// aceito sem iterar. Tolerâncias acima do teto comum são recusadas; no teto,
+/// a segunda etapa itera e chega a u = 0,150 m.
+#[test]
+fn loose_tolerances_are_refused_and_the_predictor_is_never_accepted() {
+    let build = |tol: f64| {
+        let base = input(
+            vec![node("N", [0.0; 3])],
+            vec![],
+            vec![support("N", [O, F, F, F, F, F])],
+            vec![case("P", vec![nodal("N", [1.0, 0.0, 0.0], [0.0; 3])])],
+        );
+        let mut nl = model(
+            vec![law(
+                "mola",
+                LawQuantity::ForceDisplacement,
+                LawModel::Linear { modulus_si: 1000.0 },
+            )],
+            vec![],
+            vec![],
+        );
+        nl.springs.push(NonlinearSpring {
+            id: "m".into(),
+            node: "N".into(),
+            dof: 0,
+            law: "mola".into(),
+        });
+        nl.paths = vec![path(
+            "p",
+            vec![stage("a", &[("P", 100.0)], 1), stage("b", &[("P", 150.0)], 1)],
+        )];
+        nl.controls.force_tolerance = tol;
+        nl.controls.displacement_tolerance = tol;
+        nl.controls.energy_tolerance = tol;
+        with_nonlinear(base, nl)
+    };
+    assert!(refused_code(&build(0.5)).contains(&"nonlinear_tolerance_above_cap".to_string()));
+    let mut at_cap = build(1.0e-3);
+    at_cap.physical.as_mut().unwrap().controls.force_tolerance = prumo_solver::MAX_FORCE_TOLERANCE;
+    let result = solved_nl(&at_cap);
+    assert!(close(displacement(&result, 1, "N")[0], 0.150, EXACT));
+    let steps = &result.nonlinear.as_ref().unwrap().physical.as_ref().unwrap().paths[0].steps;
+    assert!(steps.iter().all(|s| s.iterations >= 1));
 }

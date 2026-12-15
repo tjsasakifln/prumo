@@ -45,6 +45,8 @@ mod patterns_tests;
 mod references_tests;
 #[path = "stdio/review.rs"]
 mod review_tests;
+#[path = "stdio/second_order.rs"]
+mod second_order_tests;
 #[path = "stdio/storage.rs"]
 mod storage_tests;
 #[path = "stdio/transactions.rs"]
