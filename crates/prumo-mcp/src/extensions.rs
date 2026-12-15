@@ -150,6 +150,13 @@ struct AnalysisArgs {
     surfaces: Option<prumo_app::SurfaceMeshOptions>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NonlinearArgs {
+    expected_revision: u64,
+    options: prumo_app::NonlinearAnalysisOptions,
+}
+
 impl AnalysisArgs {
     fn options(self) -> (u64, LinearAnalysisOptions) {
         let defaults = LinearAnalysisOptions::default();
@@ -208,6 +215,8 @@ pub(super) enum Operation {
     AnalysisLast,
     MeshStudy(u64, LinearAnalysisOptions),
     MeshStudyLast,
+    NonlinearRun(u64, Box<prumo_app::NonlinearAnalysisOptions>),
+    NonlinearLast,
 }
 impl Operation {
     pub(super) fn parse(name: &str, args: Value) -> Option<Result<Self, ErrorData>> {
@@ -280,6 +289,9 @@ impl Operation {
             }),
             "prumo.analysis.mesh_study_last" => decode::<Empty>(args).map(|_| Self::MeshStudyLast),
             "prumo.analysis.last" => decode::<Empty>(args).map(|_| Self::AnalysisLast),
+            "prumo.analysis.nonlinear_run" => decode::<NonlinearArgs>(args)
+                .map(|a| Self::NonlinearRun(a.expected_revision, Box::new(a.options))),
+            "prumo.analysis.nonlinear_last" => decode::<Empty>(args).map(|_| Self::NonlinearLast),
             _ => return None,
         })
     }
@@ -292,7 +304,9 @@ impl Operation {
             | Self::AnalysisRun(..)
             | Self::AnalysisLast
             | Self::MeshStudy(..)
-            | Self::MeshStudyLast => AccessScope::Calculation,
+            | Self::MeshStudyLast
+            | Self::NonlinearRun(..)
+            | Self::NonlinearLast => AccessScope::Calculation,
             _ => AccessScope::Read,
         }
     }
@@ -358,6 +372,10 @@ impl Operation {
                 serde_json::to_value(service.run_linear_analysis(revision, options, cancel)?)?
             }
             Self::AnalysisLast => serde_json::to_value(service.last_linear_analysis()?)?,
+            Self::NonlinearRun(revision, options) => {
+                serde_json::to_value(service.run_nonlinear_analysis(revision, *options, cancel)?)?
+            }
+            Self::NonlinearLast => serde_json::to_value(service.last_nonlinear_analysis()?)?,
             Self::MeshStudy(revision, options) => {
                 serde_json::to_value(service.run_mesh_study(revision, options, cancel)?)?
             }
@@ -618,6 +636,20 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
             true,
         ));
         result.push(definition(
+            "prumo.analysis.nonlinear_run",
+            "Executa a análise não linear física (PRU-027) num processo isolado: barras por fibras com as leis constitutivas declaradas no projeto (put_constitutive_law, put_fiber_section, put_nonlinear_member, put_nonlinear_spring em edit_mechanics), Newton-Raphson completo com controle de carga ou de deslocamento e bissecção, convergência simultânea por resíduo, deslocamento e energia. Cada trajetória parte do estado virgem; cada ação nodal é um caso (action_id) e sem action_id o fator multiplica todas as ações; combinações não são superpostas. Retorna leis e parâmetros com a origem, histórico de passos, estados de cada ponto de integração (rigidez tangente, fissuração, plastificação), estudos momento-curvatura e a dependência de trajetória. Não convergência, mecanismo e estado fora do domínio da lei são informados com diagnóstico, nunca aprovados; o cliente refaz cada passo antes de aceitar a resposta. Cascas e vínculos acoplados são recusados. Não aplica coeficientes normativos simplificados, não dimensiona e não libera emissão.",
+            nonlinear_args(),
+            &["expected_revision", "options"],
+            false,
+        ));
+        result.push(definition(
+            "prumo.analysis.nonlinear_last",
+            "Consulta o último resultado de análise não linear desta sessão e se ele ainda corresponde ao modelo, às leis, às seções de fibras, às molas, aos apoios e às ações atuais.",
+            json!({}),
+            &[],
+            true,
+        ));
+        result.push(definition(
             "prumo.analysis.last",
             "Consulta o último resultado de análise linear desta sessão e se ele ainda corresponde ao modelo, ao material, às seções, aos apoios e às ações atuais.",
             json!({}),
@@ -627,4 +659,56 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
         result.push(definition("prumo.catalogue.section","Calcula área, centroide, inércias e torção de Saint-Venant para seção homogênea isotrópica na versão atual do catálogo. Retorna método e convergência; torção sem convergência não possui valor liberado. Não dimensiona o projeto.",json!({"entry_id":id}),&["entry_id"],true));
     }
     result
+}
+
+/// Esquema das opções da análise não linear. Os limites são conferidos de
+/// novo no serviço (`check_options`) e no motor, qualquer que seja o cliente.
+fn nonlinear_args() -> Value {
+    use prumo_app::nonlinear as nl;
+    let label = json!({"type":"string","minLength":1,"maxLength":nl::MAX_LABEL_CHARACTERS,"pattern":"^[^/]+$"});
+    let id = json!({"type":"string","format":"uuid"});
+    let finite = json!({"type":"number"});
+    let control = json!({"oneOf":[
+        {"type":"object","additionalProperties":false,"properties":{"kind":{"const":"load"}},"required":["kind"]},
+        {"type":"object","additionalProperties":false,"properties":{"kind":{"const":"displacement"},
+            "node_id":id,"dof":{"type":"string","enum":["ux","uy","uz","rx","ry","rz"]},"target":finite},
+            "required":["kind","node_id","dof","target"],
+            "description":"Fator de carga incógnito; o deslocamento do grau (eixos de engenharia, m ou rad) vai até target. Traça ponto limite e amolecimento."}
+    ]});
+    let stage = json!({"type":"object","additionalProperties":false,"properties":{
+        "id":label,
+        "loads":{"type":"array","maxItems":nl::MAX_LOADS_PER_STAGE,"items":{"type":"object","additionalProperties":false,
+            "properties":{"action_id":{"oneOf":[{"type":"null"},id]},"factor":finite},"required":["factor"]},
+            "description":"Total ao fim da etapa (não incremento): Σ fator·ação. Sem action_id, todas as ações."},
+        "increments":{"type":"integer","minimum":1},
+        "control":control},
+        "required":["id","loads","increments","control"]});
+    let path = json!({"type":"object","additionalProperties":false,"properties":{
+        "id":label,"stages":{"type":"array","minItems":1,"maxItems":nl::MAX_STAGES,"items":stage}},
+        "required":["id","stages"]});
+    let study = json!({"type":"object","additionalProperties":false,"properties":{
+        "id":label,"section_id":id,"axis":{"type":"string","enum":["z","y"]},
+        "axial_force_n":finite,
+        "curvatures_per_m":{"type":"array","minItems":1,"maxItems":nl::MAX_STUDY_POINTS,"items":finite},
+        "characteristic_length_m":{"type":"number","exclusiveMinimum":0},
+        "tolerance":{"type":"number","exclusiveMinimum":0}},
+        "required":["id","section_id","axis","axial_force_n","curvatures_per_m","characteristic_length_m","tolerance"]});
+    let positive = json!({"type":"number","exclusiveMinimum":0});
+    let controls = json!({"type":"object","additionalProperties":false,"properties":{
+        "max_iterations":{"type":"integer","minimum":1},"max_bisections":{"type":"integer","minimum":0},
+        "residual_tolerance":positive,"displacement_tolerance":positive,"energy_tolerance":positive,
+        "max_steps":{"type":"integer","minimum":1},"divergence_ratio":positive,
+        "max_history_values":{"type":"integer","minimum":1}},
+        "required":["max_iterations","max_bisections","residual_tolerance","displacement_tolerance",
+            "energy_tolerance","max_steps","divergence_ratio","max_history_values"],
+        "description":"Critérios fixados antes do cálculo e copiados no resultado; o motor recusa valores fora dos seus limites."});
+    json!({
+        "expected_revision":{"type":"integer","minimum":1},
+        "options":{"type":"object","additionalProperties":false,"properties":{
+            "base":{"type":"object","description":"Opções da tradução comum (as mesmas de prumo.analysis.run, sem expected_revision)."},
+            "paths":{"type":"array","maxItems":nl::MAX_PATHS,"items":path},
+            "section_studies":{"type":"array","maxItems":nl::MAX_SECTION_STUDIES,"items":study},
+            "controls":controls},
+            "required":["paths"]}
+    })
 }

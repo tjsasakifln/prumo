@@ -56,6 +56,7 @@ pub struct SubstructureRequest {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LinearAnalysisOptions {
+    #[serde(default = "default_formulation")]
     pub formulation: solver::Formulation,
     /// Justificativa registrada para Euler-Bernoulli fora do domínio de esbeltez.
     #[serde(default)]
@@ -76,6 +77,10 @@ pub struct LinearAnalysisOptions {
     /// Subsistemas condensados na solução, com recuperação dos internos.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub substructures: Vec<SubstructureRequest>,
+}
+
+const fn default_formulation() -> solver::Formulation {
+    solver::Formulation::EulerBernoulli
 }
 
 const fn default_deformation_ratio() -> f64 {
