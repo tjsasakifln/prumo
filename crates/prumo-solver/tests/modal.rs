@@ -1106,6 +1106,7 @@ fn client_refuses_altered_frequency_omitted_mode_participation_shape_and_mass() 
     // recomputes them from the modes.
     for change in [
         &(|r: &mut ModalReport| r.modes[0].frequency_hz *= 1.01) as &dyn Fn(&mut ModalReport),
+        &|r| r.modes[0].angular_frequency_rad_per_s *= 1.01,
         &|r| r.modes[0].period_s *= 1.01,
         &|r| r.modes[0].multiplicity = 3,
         &|r| r.modes[0].cumulative_ratio[1] = 1.0,
