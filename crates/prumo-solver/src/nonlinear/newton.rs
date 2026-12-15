@@ -3,14 +3,14 @@
 //! geometric procedure (PRU-026): one definition of each criterion, of the
 //! residual scale and of the stability (Sturm) count at the converged state.
 
+use super::contract::{MAX_DISPLACEMENT_TOLERANCE, MAX_ENERGY_TOLERANCE, MAX_FORCE_TOLERANCE};
+use super::material::*;
 use crate::constitutive::{LawState, UniaxialLaw};
 use crate::contract::*;
+use crate::sparse::SymmetricTriplets;
 use crate::sparse::{self, FactorOutcome};
 use nalgebra::Matrix3;
 use std::sync::atomic::{AtomicBool, Ordering};
-use super::contract::{MAX_DISPLACEMENT_TOLERANCE, MAX_ENERGY_TOLERANCE, MAX_FORCE_TOLERANCE};
-use super::material::*;
-use crate::sparse::SymmetricTriplets;
 
 // ------------------------------------------------- common contract (026/027) ---
 
@@ -25,7 +25,11 @@ pub fn tolerance_errors(force: f64, displacement: f64, energy: f64) -> Vec<Strin
     let mut out = Vec::new();
     for (name, value, cap) in [
         ("force_tolerance", force, MAX_FORCE_TOLERANCE),
-        ("displacement_tolerance", displacement, MAX_DISPLACEMENT_TOLERANCE),
+        (
+            "displacement_tolerance",
+            displacement,
+            MAX_DISPLACEMENT_TOLERANCE,
+        ),
         ("energy_tolerance", energy, MAX_ENERGY_TOLERANCE),
     ] {
         if !(value.is_finite() && value > 0.0 && value <= cap) {
@@ -87,7 +91,6 @@ pub(crate) fn energy_ratio(iteration: u32, work: f64, reference: f64) -> f64 {
         ratio(work, reference)
     }
 }
-
 
 // ---------------------------------------------------------------- solution ---
 
@@ -365,7 +368,15 @@ pub(crate) fn solve_step(
             // Stability at the converged state: Sturm count of the tangent
             // factored there (never the one of the previous iteration).
             let negative_pivots = sturm_count(&mut eval, control, order, pivot_tolerance, cancel)
-                .map_err(|reason| fail(reason, "Tangente do estado convergido singular ou cálculo cancelado.".into(), iteration, Some(ratio), Vec::new()))?;
+                .map_err(|reason| {
+                fail(
+                    reason,
+                    "Tangente do estado convergido singular ou cálculo cancelado.".into(),
+                    iteration,
+                    Some(ratio),
+                    Vec::new(),
+                )
+            })?;
             return Ok(StepOutcome {
                 u,
                 lambda,
@@ -641,11 +652,18 @@ pub(crate) fn run_path(
                         let message = format!(
                             "{} pivô(s) negativo(s) da tangente no estado convergido ({}): ponto limite ultrapassado, ramo descendente sob controle de carga ou bifurcação. Nada é aceito; use controle de deslocamento para seguir o ramo.",
                             outcome.negative_pivots,
-                            if control_eq.is_some() { "com o grau controlado restringido" } else { "controle de carga" }
+                            if control_eq.is_some() {
+                                "com o grau controlado restringido"
+                            } else {
+                                "controle de carga"
+                            }
                         );
                         diagnostics.push(error(
                             "nonlinear_unstable",
-                            format!("Caminho '{}', etapa '{}', fração {fraction:.4}: {message}", path.id, stage.id),
+                            format!(
+                                "Caminho '{}', etapa '{}', fração {fraction:.4}: {message}",
+                                path.id, stage.id
+                            ),
                         ));
                         report.failure = Some(PathFailure {
                             stage: si,
@@ -748,4 +766,3 @@ pub(crate) fn run_path(
         diagnostics,
     }
 }
-

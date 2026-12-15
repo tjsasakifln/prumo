@@ -153,6 +153,48 @@ pub fn ids(state: &MechanicsState) -> BTreeSet<Uuid> {
         .collect()
 }
 
+/// Hipóteses que uma análise não linear física consome: todas as barras por
+/// fibras e molas, as seções dessas barras e dos estudos pedidos, e as leis
+/// citadas por essas seções e molas. Leis e seções declaradas e não usadas
+/// ficam fora do pedido e das fontes, e mudá-las não torna o resultado
+/// obsoleto.
+pub fn used_ids(state: &MechanicsState, studied_sections: &BTreeSet<Uuid>) -> BTreeSet<Uuid> {
+    let mut used: BTreeSet<Uuid> = state
+        .nonlinear_members
+        .iter()
+        .map(|x| x.id)
+        .chain(state.nonlinear_springs.iter().map(|x| x.id))
+        .collect();
+    let sections: BTreeSet<Uuid> = state
+        .nonlinear_members
+        .iter()
+        .map(|x| x.spec.section_id)
+        .chain(studied_sections.iter().copied())
+        .collect();
+    let mut laws: BTreeSet<String> = state
+        .nonlinear_springs
+        .iter()
+        .map(|x| x.spec.law_id.to_string())
+        .collect();
+    for section in state
+        .fiber_sections
+        .iter()
+        .filter(|x| sections.contains(&x.id))
+    {
+        used.insert(section.id);
+        laws.extend(section.spec.patches.iter().map(|p| p.law.clone()));
+        laws.extend(section.spec.points.iter().map(|p| p.law.clone()));
+    }
+    used.extend(
+        state
+            .laws
+            .iter()
+            .filter(|x| laws.contains(&x.id.to_string()))
+            .map(|x| x.id),
+    );
+    used
+}
+
 pub(crate) fn validate(project: &Project, state: &MechanicsState) -> Result<(), DomainError> {
     if state.laws.len() > MAX_LAWS || state.fiber_sections.len() > MAX_SECTIONS {
         return Err(DomainError::ModelLimit);
@@ -230,7 +272,10 @@ pub(crate) fn validate(project: &Project, state: &MechanicsState) -> Result<(), 
         // The same checks and codes as the engine (prumo-mechanics).
         let truss = crate::framing::analytical_behavior(project, m.member_id)?
             == crate::framing::MemberBehavior::AxialOnly;
-        let released = state.releases.iter().any(|r| r.spec.member_id == m.member_id);
+        let released = state
+            .releases
+            .iter()
+            .any(|r| r.spec.member_id == m.member_id);
         if let Some((code, message)) = prumo_mechanics::limits::fiber_member_errors(
             truss,
             m.elements,

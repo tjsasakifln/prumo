@@ -13,14 +13,14 @@
 //! displacement and energy criteria are not all met, or report a point
 //! outside the declared domain of a law as a result. Geometric nonlinearity is
 //! not included (small displacements); it belongs to PRU-026.
+use super::contract::{GeometricFormulation, NonlinearReport};
+use super::newton::*;
 use crate::analysis::validate;
 use crate::constitutive::{LawQuantity, LawState, UniaxialLaw};
 use crate::contract::*;
-use super::contract::{GeometricFormulation, NonlinearReport};
 use crate::element::{AssembledBar, BarSegment, End, Kind, Matrix12, Props, Vector12};
 use crate::fiber::{self, Fiber, FiberSection, SectionStudy, SectionStudyResult};
 use crate::sparse::SymmetricTriplets;
-use super::newton::*;
 use nalgebra::{DMatrix, DVector, Matrix3, SMatrix, Vector3};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -393,7 +393,6 @@ pub(crate) type StageEnd = (CaseResult, CaseState);
 pub fn crack_band_length(element_length: f64) -> f64 {
     element_length
 }
-
 
 pub(crate) fn gauss(points: u32) -> Vec<(f64, f64)> {
     // Abscissas on [0, 1] and weights summing to 1.
@@ -873,7 +872,10 @@ pub fn validate_physical(input: &AnalysisInput, model: &PhysicalModel) -> Vec<Di
     out
 }
 
-pub(crate) fn flexible_length(input: &AnalysisInput, member: &Member) -> Option<(Vector3<f64>, Vector3<f64>)> {
+pub(crate) fn flexible_length(
+    input: &AnalysisInput,
+    member: &Member,
+) -> Option<(Vector3<f64>, Vector3<f64>)> {
     let find = |id: &str| {
         input
             .nodes
@@ -1532,7 +1534,11 @@ pub(crate) fn evaluate(
 // ------------------------------------------------------------ load vectors ---
 
 /// External nodal load of Σ factor·case in node frames (6 per node).
-pub(crate) fn load_vector(model: &Model, input: &AnalysisInput, factors: &[CaseFactor]) -> Vec<f64> {
+pub(crate) fn load_vector(
+    model: &Model,
+    input: &AnalysisInput,
+    factors: &[CaseFactor],
+) -> Vec<f64> {
     let mut global = vec![0.0; 6 * model.positions.len()];
     for f in factors {
         let Some(case) = input.load_cases.iter().find(|c| c.id == f.case) else {
@@ -1555,7 +1561,6 @@ pub(crate) fn load_vector(model: &Model, input: &AnalysisInput, factors: &[CaseF
     }
     to_frame(model, &global)
 }
-
 
 pub(crate) fn free_part(model: &Model, all: &[f64]) -> Vec<f64> {
     let mut out = vec![0.0; model.free];
@@ -1582,7 +1587,12 @@ pub(crate) fn active_norm(model: &Model, all: &[f64]) -> f64 {
 }
 
 /// Residual ratio of a state: ‖F − f_int‖∞ over free dofs / load scale.
-pub(crate) fn residual(model: &Model, external: &[f64], internal: &[f64], peak: f64) -> (Vec<f64>, f64) {
+pub(crate) fn residual(
+    model: &Model,
+    external: &[f64],
+    internal: &[f64],
+    peak: f64,
+) -> (Vec<f64>, f64) {
     let r: Vec<f64> = free_part(model, external)
         .iter()
         .zip(free_part(model, internal))
@@ -1598,7 +1608,6 @@ pub(crate) fn residual(model: &Model, external: &[f64], internal: &[f64], peak: 
     };
     (r, ratio)
 }
-
 
 pub(crate) fn expand(model: &Model, free: &[f64]) -> Vec<f64> {
     let mut all = vec![0.0; 6 * model.positions.len()];
@@ -1977,7 +1986,9 @@ pub(crate) fn section_studies(nl: &PhysicalModel, cancel: &AtomicBool) -> Vec<Se
         .filter_map(|study| {
             let section = nl.sections.iter().find(|s| s.id == study.section)?;
             let fibers = section.fibers(&laws);
-            Some(fiber::moment_curvature_with(study, &fibers, &nl.laws, cancel))
+            Some(fiber::moment_curvature_with(
+                study, &fibers, &nl.laws, cancel,
+            ))
         })
         .collect()
 }
@@ -2115,7 +2126,12 @@ pub(crate) fn analyse_nonlinear(
     result.nonlinear = Some(physical_report(report));
 }
 
-pub(crate) fn case_state(nl: &PhysicalModel, model: &Model, case_id: &str, eval: &Evaluation) -> CaseState {
+pub(crate) fn case_state(
+    nl: &PhysicalModel,
+    model: &Model,
+    case_id: &str,
+    eval: &Evaluation,
+) -> CaseState {
     let members = model
         .members
         .iter()
@@ -2145,4 +2161,3 @@ pub(crate) fn case_state(nl: &PhysicalModel, model: &Model, case_id: &str, eval:
         springs,
     }
 }
-

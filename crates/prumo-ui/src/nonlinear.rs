@@ -62,6 +62,9 @@ fn status_text(status: &str) -> &'static str {
         "outside_domain" => {
             "Estado fora do domínio declarado de uma lei: nenhum resultado foi aceito."
         }
+        "unstable" => {
+            "Instável: a rigidez tangente no estado convergido tem pivôs negativos (ramo descendente sob controle de carga). Nenhum resultado foi aceito."
+        }
         "refused_by_translation" => "Modelo recusado antes do cálculo. Veja os motivos abaixo.",
         "refused" => "O motor recusou a entrada. Veja os diagnósticos.",
         "singular_mechanism" => "Mecanismo: nenhum resultado foi aceito.",
@@ -166,7 +169,9 @@ fn show_report(ui: &mut egui::Ui, report: &Value, current: bool) {
         );
     }
     let result = &report["result"];
-    let nl = &result["nonlinear"];
+    // Contrato não linear comum (PRU-026/027): o relatório físico fica em
+    // `nonlinear.physical`.
+    let nl = &result["nonlinear"]["physical"];
     if !nl.is_object() {
         return;
     }
@@ -184,11 +189,12 @@ fn show_report(ui: &mut egui::Ui, report: &Value, current: bool) {
         }
     });
     for path in nl["paths"].as_array().into_iter().flatten() {
+        let steps = path["steps"].as_array().map_or(&[][..], Vec::as_slice);
         ui.label(format!(
             "Trajetória {}: {} | {} passos | {}{}",
             path["id"].as_str().unwrap_or(""),
             path["status"].as_str().unwrap_or(""),
-            path["steps"].as_array().map_or(0, Vec::len),
+            steps.len(),
             if path["path_dependent"] == true {
                 "depende da trajetória (não superponível)"
             } else {
@@ -200,21 +206,95 @@ fn show_report(ui: &mut egui::Ui, report: &Value, current: bool) {
                 ""
             }
         ));
+        // Valores principais do último passo aceito: fator de carga e, sob
+        // controle de deslocamento, o deslocamento do grau controlado.
+        if let Some(last) = steps.last() {
+            let control = last["control_value"]
+                .as_f64()
+                .map_or_else(String::new, |v| {
+                    format!(" | deslocamento de controle {v:.6e}")
+                });
+            ui.label(format!(
+                "Trajetória {}: último passo aceito com fator de carga {:.6e}{control}",
+                path["id"].as_str().unwrap_or(""),
+                last["load_factor"].as_f64().unwrap_or(f64::NAN),
+            ));
+        }
         if let Some(message) = path["failure"]["message"].as_str() {
             ui.colored_label(Color32::LIGHT_RED, message);
         }
     }
+    // Rigidez à flexão tangente condensada (fissurada ou plastificada) por
+    // barra: o menor valor entre os pontos de integração no estado final.
+    for state in nl["states"].as_array().into_iter().flatten() {
+        for member in state["members"].as_array().into_iter().flatten() {
+            let weakest = member["points"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| {
+                    Some((
+                        p["flexural_tangent_ratio_z"].as_f64()?,
+                        p["flexural_tangent_z_nm2"].as_f64()?,
+                        p["x_m"].as_f64()?,
+                    ))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((ratio, stiffness, x)) = weakest {
+                ui.label(format!(
+                    "Caso {} | barra {}: menor rigidez tangente EIz {stiffness:.6e} N·m² ({ratio:.4} da inicial) em x = {x:.4} m",
+                    state["case_id"].as_str().unwrap_or(""),
+                    member["member"].as_str().unwrap_or(""),
+                ));
+            }
+        }
+    }
     for study in nl["section_studies"].as_array().into_iter().flatten() {
+        let points = study["points"].as_array().map_or(&[][..], Vec::as_slice);
+        let id = study["id"].as_str().unwrap_or("");
         ui.label(format!(
-            "Estudo {}: {} pontos momento-curvatura ({})",
-            study["id"].as_str().unwrap_or(""),
-            study["points"].as_array().map_or(0, Vec::len),
+            "Estudo {id}: {} pontos momento-curvatura ({}){}",
+            points.len(),
             if study["complete"] == true {
                 "completo"
             } else {
                 "incompleto"
-            }
+            },
+            study["stopped"]
+                .as_str()
+                .map_or_else(String::new, |s| format!(", interrompido: {s}"))
         ));
+        ui.collapsing(format!("Tabela momento-curvatura {id}"), |ui| {
+            egui::Grid::new(format!("mk-{id}"))
+                .striped(true)
+                .show(ui, |ui| {
+                    ui.label("κ (1/m)");
+                    ui.label("M (N·m)");
+                    ui.label("EI secante (N·m²)");
+                    ui.label("EI tangente (N·m²)");
+                    ui.end_row();
+                    for point in points {
+                        ui.label(format!(
+                            "{:.6e}",
+                            point["curvature_per_m"].as_f64().unwrap_or(f64::NAN)
+                        ));
+                        ui.label(format!(
+                            "{:.6e}",
+                            point["moment_nm"].as_f64().unwrap_or(f64::NAN)
+                        ));
+                        ui.label(
+                            point["secant_stiffness_nm2"]
+                                .as_f64()
+                                .map_or_else(|| "-".into(), |v| format!("{v:.6e}")),
+                        );
+                        ui.label(format!(
+                            "{:.6e}",
+                            point["tangent_stiffness_nm2"].as_f64().unwrap_or(f64::NAN)
+                        ));
+                        ui.end_row();
+                    }
+                });
+        });
     }
     ui.collapsing("Hipóteses do motor", |ui| {
         for text in nl["hypotheses"].as_array().into_iter().flatten() {

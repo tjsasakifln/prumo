@@ -492,8 +492,8 @@ impl LawModel {
                         (-fc, 0.0)
                     }
                 };
-                let outside = -strain > *ecu
-                    || (regularized.is_none() && *ft > 0.0 && strain > ft / e0);
+                let outside =
+                    -strain > *ecu || (regularized.is_none() && *ft > 0.0 && strain > ft / e0);
                 let (value, tangent) = if strain >= 0.0 {
                     if strain >= committed.max_tension_strain {
                         state.max_tension_strain = strain;

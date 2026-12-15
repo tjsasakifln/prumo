@@ -53,7 +53,11 @@ pub fn blocking(
     report: &NonlinearReport,
 ) -> Result<(), String> {
     if !is_blocked(status) {
-        if report.cases.iter().any(|c| c.state != NonlinearState::Converged) {
+        if report
+            .cases
+            .iter()
+            .any(|c| c.state != NonlinearState::Converged)
+        {
             return Err("caso não convergido num resultado resolvido".into());
         }
         return Ok(());
@@ -110,7 +114,12 @@ pub fn recheck(input: &AnalysisInput, result: &AnalysisResult) -> Result<(), Str
 /// Client replay of a physically nonlinear answer, with the default budget
 /// and no external cancellation.
 pub fn recheck_physical(input: &AnalysisInput, result: &AnalysisResult) -> Result<(), String> {
-    recheck_physical_with(input, result, &AtomicBool::new(false), DEFAULT_RECHECK_BUDGET)
+    recheck_physical_with(
+        input,
+        result,
+        &AtomicBool::new(false),
+        DEFAULT_RECHECK_BUDGET,
+    )
 }
 
 /// Client replay of a physically nonlinear answer: the analysis is run again
@@ -181,10 +190,26 @@ pub fn recheck_physical_with(
         ));
     }
     let pairs = [
-        ("diagnósticos", to_value(&result.diagnostics)?, to_value(&expected.diagnostics)?),
-        ("graus de liberdade", to_value(&result.dofs)?, to_value(&expected.dofs)?),
-        ("etapas", to_value(&result.cases)?, to_value(&expected.cases)?),
-        ("relatório não linear", to_value(&result.nonlinear)?, to_value(&expected.nonlinear)?),
+        (
+            "diagnósticos",
+            to_value(&result.diagnostics)?,
+            to_value(&expected.diagnostics)?,
+        ),
+        (
+            "graus de liberdade",
+            to_value(&result.dofs)?,
+            to_value(&expected.dofs)?,
+        ),
+        (
+            "etapas",
+            to_value(&result.cases)?,
+            to_value(&expected.cases)?,
+        ),
+        (
+            "relatório não linear",
+            to_value(&result.nonlinear)?,
+            to_value(&expected.nonlinear)?,
+        ),
     ];
     for (what, got, want) in &pairs {
         let mut at = String::new();
@@ -213,9 +238,7 @@ fn same(a: &Value, b: &Value, at: &mut String) -> bool {
             }
             match (x.as_f64(), y.as_f64()) {
                 (Some(p), Some(q)) => {
-                    p == q
-                        || (p - q).abs()
-                            <= CLIENT_COMPARISON_TOLERANCE * p.abs().max(q.abs())
+                    p == q || (p - q).abs() <= CLIENT_COMPARISON_TOLERANCE * p.abs().max(q.abs())
                 }
                 _ => false,
             }

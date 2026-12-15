@@ -134,7 +134,9 @@ async fn nonlinear_tools_edit_hypotheses_run_and_report_staleness() {
     .await;
     assert_eq!(report["status"], "solved", "{report}");
     assert_eq!(report["engineering_release"], false);
-    let nl = &report["result"]["nonlinear"];
+    // Contrato não linear comum: o relatório físico fica em `physical`.
+    assert_eq!(report["result"]["nonlinear"]["formulation"], "first_order");
+    let nl = &report["result"]["nonlinear"]["physical"];
     assert_eq!(nl["superposition_valid"], false);
     assert_eq!(nl["laws"][0]["law"]["source"], law(250.0e6)["source"]);
     let case = report["result"]["cases"]

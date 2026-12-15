@@ -225,7 +225,13 @@ fn distributable_worker_matches_the_closed_form_of_the_three_bar_truss() {
     let residual = delta - p * L / (ea * (1.0 + 2.0 * c.powi(3)));
     assert!((-uz(0) - delta).abs() <= EXACT * delta);
     assert!((-uz(1) - residual).abs() <= EXACT * delta);
-    let report = result.nonlinear.as_ref().unwrap().physical.as_ref().unwrap();
+    let report = result
+        .nonlinear
+        .as_ref()
+        .unwrap()
+        .physical
+        .as_ref()
+        .unwrap();
     assert!(report.paths[0].path_dependent);
     assert!(!report.superposition_valid);
     assert_eq!(
@@ -247,7 +253,14 @@ fn worker_reports_collapse_as_not_converged() {
     .unwrap();
     assert_eq!(result.status, AnalysisStatus::NotConverged);
     assert!(result.cases.is_empty());
-    let path = &result.nonlinear.as_ref().unwrap().physical.as_ref().unwrap().paths[0];
+    let path = &result
+        .nonlinear
+        .as_ref()
+        .unwrap()
+        .physical
+        .as_ref()
+        .unwrap()
+        .paths[0];
     assert_eq!(path.status, PathStatus::NotConverged);
     // O último passo convergido fica abaixo da carga de colapso.
     let last = path.steps.last().unwrap();
@@ -263,6 +276,10 @@ fn tampered_nonlinear_answers_are_refused_by_the_client() {
         ("tamper_nonlinear_step", three_bar(p)),
         ("tamper_nonlinear_law", three_bar(p)),
         ("tamper_nonlinear_path", three_bar(p)),
+        ("tamper_nonlinear_state", three_bar(p)),
+        ("tamper_nonlinear_pivots", three_bar(p)),
+        ("tamper_nonlinear_iterations", three_bar(p)),
+        ("tamper_nonlinear_hypotheses", three_bar(p)),
         ("tamper_nonlinear_converged", three_bar(1.1 * collapse)),
     ] {
         let (directory, path) = fault_binary(mode);

@@ -380,7 +380,13 @@ fn elastic_range_matches_the_closed_form_and_collapse_is_not_converged() {
     // Uma trajetória não convergida impede a aprovação do conjunto.
     assert_eq!(report.status, "not_converged", "{}", report.status);
     let result = report.result.as_ref().unwrap();
-    let nl = result.nonlinear.as_ref().unwrap().physical.as_ref().unwrap();
+    let nl = result
+        .nonlinear
+        .as_ref()
+        .unwrap()
+        .physical
+        .as_ref()
+        .unwrap();
     assert!(!nl.superposition_valid);
     assert!(nl.simplified_coefficients.is_empty());
     assert_eq!(nl.laws[0].law.source, steel(FY).source);
@@ -439,7 +445,16 @@ fn displacement_control_reaches_the_plastic_collapse_load() {
             }]),
         );
         assert_eq!(report.status, "solved", "{report:#?}");
-        let nl = report.result.as_ref().unwrap().nonlinear.as_ref().unwrap().physical.as_ref().unwrap();
+        let nl = report
+            .result
+            .as_ref()
+            .unwrap()
+            .nonlinear
+            .as_ref()
+            .unwrap()
+            .physical
+            .as_ref()
+            .unwrap();
         let path = &nl.paths[0];
         assert!(path.path_dependent);
         path.steps.last().unwrap().load_factor * ACTION_KN * 1.0e3
@@ -539,6 +554,31 @@ fn changing_the_law_invalidates_only_the_nonlinear_result() {
             )
             .is_err()
     );
+
+    // B4: lei declarada e não usada fica fora do pedido e das fontes; mudá-la
+    // não torna o resultado obsoleto.
+    let unused = Uuid::new_v4();
+    mechanics(
+        &service,
+        MechanicsEdit::PutConstitutiveLaw {
+            id: unused,
+            law: steel(400.0e6),
+        },
+    )
+    .unwrap();
+    let report = run(&service, options(vec![path("p", 1.0)]));
+    assert_eq!(report.status, "solved", "{report:#?}");
+    let record = report.record_id.unwrap();
+    mechanics(
+        &service,
+        MechanicsEdit::PutConstitutiveLaw {
+            id: unused,
+            law: steel(450.0e6),
+        },
+    )
+    .unwrap();
+    assert_eq!(record_state(&service, record), ResultState::Current);
+    assert!(service.last_nonlinear_analysis().unwrap().unwrap().current);
 
     mechanics(
         &service,
@@ -652,6 +692,25 @@ fn domain_refuses_incomplete_hypotheses_and_linear_refuses_nonlinear_springs() {
         },
     };
     assert!(mechanics(&service, restrained).is_err());
+    // Barra de pórtico com um ponto de Gauss: mesma regra e código do motor.
+    let one_point = mechanics(
+        &service,
+        MechanicsEdit::PutNonlinearMember {
+            id: Uuid::new_v4(),
+            member: NonlinearMemberInput {
+                member_id: ids.member,
+                section_id: ids.section,
+                elements: 2,
+                integration_points: 1,
+                justification: "Teste de recusa.".into(),
+            },
+        },
+    )
+    .unwrap_err();
+    assert!(
+        format!("{one_point:?}").contains("invalid_nonlinear_discretization"),
+        "{one_point:?}"
+    );
     // Lei referenciada não pode ser retirada.
     assert!(mechanics(&service, MechanicsEdit::Remove { id: ids.law }).is_err());
     assert_eq!(service.read().unwrap().revision, revision + 1);

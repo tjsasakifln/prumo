@@ -15,6 +15,8 @@
 // one of them would hide that correspondence.
 #![allow(clippy::needless_range_loop)]
 
+use super::contract::*;
+use super::newton::{displacement_change, norm_inf, ratio};
 use crate::analysis::{
     self, DOF_LABELS, Discrete, axes_matrix, diagnostic, empty_result, error_member, error_node,
 };
@@ -22,8 +24,6 @@ use crate::contract::*;
 use crate::corotational::{CoBar, EndState, exp_so3, log_so3};
 use crate::element::{AssembledBar, BarSegment, Element, SpanLoad, loads_before, local_stiffness};
 use crate::geometric::{CondensedTangent, geometric_local, segment_fixed_end_forces};
-use super::contract::*;
-use super::newton::{displacement_change, norm_inf, ratio};
 use crate::sparse::{self, FactorOutcome, SymmetricTriplets};
 use crate::stability;
 use nalgebra::{DMatrix, DVector, Matrix3, Vector3};
@@ -413,8 +413,6 @@ struct State {
     force_floor: f64,
 }
 
-
-
 fn characteristic_length(geometry: &Geometry) -> f64 {
     geometry
         .bars
@@ -422,7 +420,6 @@ fn characteristic_length(geometry: &Geometry) -> f64 {
         .fold(0.0_f64, |m, b| m.max(b.bar.length))
         .max(f64::MIN_POSITIVE)
 }
-
 
 /// Rebuilds the bar segments on displaced node positions: chord, length and
 /// local axes follow the imperfect geometry; span loads keep their global

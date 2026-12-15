@@ -262,7 +262,13 @@ pub fn translate_nonlinear(
             &[],
         ));
     }
-    for id in prumo_domain::nonlinear::ids(&state) {
+    let studied: BTreeSet<Uuid> = options
+        .section_studies
+        .iter()
+        .map(|s| s.section_id)
+        .collect();
+    let used = prumo_domain::nonlinear::used_ids(&state, &studied);
+    for id in used.iter().copied() {
         sources.insert(SourceKey {
             kind: SourceKind::MechanicalHypothesis,
             id,
@@ -396,8 +402,18 @@ pub fn translate_nonlinear(
         .collect();
     input.label = format!("{}@{}/nao-linear", project.id, project.revision);
     input.physical = Some(PhysicalModel {
-        laws: state.laws.iter().map(|l| l.to_solver()).collect(),
-        sections: state.fiber_sections.iter().map(|s| s.to_solver()).collect(),
+        laws: state
+            .laws
+            .iter()
+            .filter(|l| used.contains(&l.id))
+            .map(|l| l.to_solver())
+            .collect(),
+        sections: state
+            .fiber_sections
+            .iter()
+            .filter(|s| used.contains(&s.id))
+            .map(|s| s.to_solver())
+            .collect(),
         members,
         springs,
         paths,
@@ -560,12 +576,8 @@ fn physical_summary(
             "Entrada sem análise não linear física.".into(),
         ));
     };
-    let hypotheses = serde_json::to_vec(&(
-        &model.laws,
-        &model.sections,
-        &model.members,
-        &model.springs,
-    ))?;
+    let hypotheses =
+        serde_json::to_vec(&(&model.laws, &model.sections, &model.members, &model.springs))?;
     let physical = result.nonlinear.as_ref().and_then(|r| r.physical.as_ref());
     Ok(InspectionPayload::PhysicalNonlinearAnalysis(Box::new(
         PhysicalNonlinearSummary {

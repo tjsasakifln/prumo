@@ -720,8 +720,8 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
 /// Esquema das opções da análise não linear. Os limites são conferidos de
 /// novo no serviço (`check_options`) e no motor, qualquer que seja o cliente.
 fn nonlinear_args() -> Value {
-    use prumo_solver::{MAX_DISPLACEMENT_TOLERANCE, MAX_ENERGY_TOLERANCE, MAX_FORCE_TOLERANCE};
     use prumo_app::nonlinear as nl;
+    use prumo_solver::{MAX_DISPLACEMENT_TOLERANCE, MAX_ENERGY_TOLERANCE, MAX_FORCE_TOLERANCE};
     let label = json!({"type":"string","minLength":1,"maxLength":nl::MAX_LABEL_CHARACTERS,"pattern":"^[^/]+$"});
     let id = json!({"type":"string","format":"uuid"});
     let finite = json!({"type":"number"});

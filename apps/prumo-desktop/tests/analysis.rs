@@ -453,7 +453,7 @@ fn section_connection_and_condensation_are_driven_by_real_widgets() {
 fn nonlinear_panel_runs_the_shared_service_and_marks_a_changed_law() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("nonlinear.prumo");
-    let (host, _, _) = cantilever(&path);
+    let (host, _, tip) = cantilever(&path);
     let member = host.read().unwrap().model.analytical_members[0].id;
     let law_id = Uuid::new_v4();
     let law = |fy: f64| {
@@ -478,6 +478,20 @@ fn nonlinear_panel_runs_the_shared_service_and_marks_a_changed_law() {
     }
     drop(host);
     let mut desktop = Desktop::new(path.clone());
+    // B6: controle de deslocamento e estudo de seção, para conferir os
+    // valores principais mostrados pelo painel.
+    desktop.view.nonlinear.options = json!({
+        "paths": [
+            {"id": "carga", "stages": [{"id": "c", "loads": [{"factor": 1.0}], "increments": 4,
+                "control": {"kind": "load"}}]},
+            {"id": "deslocamento", "stages": [{"id": "d", "loads": [{"factor": 1.0}], "increments": 4,
+                "control": {"kind": "displacement", "node_id": tip, "dof": "uz", "target": -0.002}}]}
+        ],
+        "section_studies": [{"id": "mk", "section_id": section_id, "axis": "y", "axial_force_n": 0.0,
+            "curvatures_per_m": [0.0, 0.001, 0.005, 0.02], "characteristic_length_m": 1.0,
+            "tolerance": 1.0e-8}]
+    })
+    .to_string();
     {
         let mut harness = Harness::builder()
             .with_size(eframe::egui::vec2(1400.0, 4000.0))
@@ -493,11 +507,36 @@ fn nonlinear_panel_runs_the_shared_service_and_marks_a_changed_law() {
             harness.step();
         }
         assert!(harness.query_by_label(expected).is_some());
+        // Valores principais pelo mesmo serviço: deslocamento de controle,
+        // rigidez tangente por barra e tabela momento-curvatura.
+        assert!(
+            !harness
+                .query_all_by_label_contains("deslocamento de controle -2.000000e-3")
+                .collect::<Vec<_>>()
+                .is_empty()
+        );
+        assert!(
+            !harness
+                .query_all_by_label_contains("menor rigidez tangente EIz")
+                .collect::<Vec<_>>()
+                .is_empty()
+        );
+        assert!(
+            harness
+                .query_by_label("Estudo mk: 4 pontos momento-curvatura (completo)")
+                .is_some()
+        );
+        harness.get_by_label("Tabela momento-curvatura mk").click();
+        harness.run();
+        assert!(harness.query_by_label("EI secante (N·m²)").is_some());
     }
     assert!(!desktop.view.is_error, "{}", desktop.view.notice);
     let report = desktop.view.nonlinear.report.clone().unwrap();
     assert_eq!(report["status"], "solved");
-    assert_eq!(report["result"]["nonlinear"]["superposition_valid"], false);
+    assert_eq!(
+        report["result"]["nonlinear"]["physical"]["superposition_valid"],
+        false
+    );
     assert!(desktop.view.nonlinear.current);
 
     // A mesma hipótese editada pelo painel invalida o resultado.

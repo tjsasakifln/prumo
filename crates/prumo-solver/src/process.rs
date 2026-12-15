@@ -435,8 +435,7 @@ fn verify(
     // convergence, a hidden path dependence or a non-converged path reported
     // as solved are refused.
     // The replay is cancellable and bounded by what remains of the deadline.
-    if let Err(e) =
-        crate::nonlinear::recheck::recheck_physical_with(input, result, cancel, budget)
+    if let Err(e) = crate::nonlinear::recheck::recheck_physical_with(input, result, cancel, budget)
     {
         if cancel.load(Ordering::Acquire) {
             return Err(WorkerError::Cancelled);

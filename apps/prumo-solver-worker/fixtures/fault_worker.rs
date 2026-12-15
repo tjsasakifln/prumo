@@ -63,6 +63,30 @@ fn main() {
             let start = out.find(key).unwrap() + key.len();
             let end = start + out[start..].find([',', '}']).unwrap();
             out.replace_range(start..end, "1.0e9");
+        } else if name.starts_with("tamper_nonlinear_state") {
+            // PRU-027 (A3): altera a força normal do primeiro ponto de
+            // integração do estado final; deslocamentos ficam intactos.
+            let key = "\"n_n\":";
+            let start = out.find(key).unwrap() + key.len();
+            let end = start + out[start..].find([',', '}']).unwrap();
+            let value: f64 = out[start..end].parse().unwrap();
+            out.replace_range(start..end, &format!("{:?}", 1.01 * value + 1.0));
+        } else if name.starts_with("tamper_nonlinear_pivots") {
+            // Oculta um pivô negativo (instabilidade) declarando zero → um,
+            // o que a reconferência compara com a contagem refeita.
+            out = out.replacen("\"negative_pivots\":0", "\"negative_pivots\":1", 1);
+        } else if name.starts_with("tamper_nonlinear_iterations") {
+            // Declara mais iterações no primeiro passo da história.
+            let at = out.find("\"steps\":[{").unwrap();
+            let start = at + out[at..].find("\"iterations\":").unwrap() + 13;
+            let end = start + out[start..].find([',', '}']).unwrap();
+            let value: u64 = out[start..end].parse().unwrap();
+            out.replace_range(start..end, &(value + 1).to_string());
+        } else if name.starts_with("tamper_nonlinear_hypotheses") {
+            // Troca o texto da primeira hipótese declarada do motor.
+            let key = "\"hypotheses\":[\"";
+            let start = out.find(key).unwrap() + key.len();
+            out.insert_str(start, "Adulterada: ");
         } else if name.starts_with("tamper_nonlinear_path") {
             // Oculta a dependência do caminho de carga.
             out = out.replacen("\"path_dependent\":true", "\"path_dependent\":false", 1);

@@ -41,3 +41,34 @@ pub mod limits {
         out
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::limits::fiber_member_errors;
+
+    fn codes(truss: bool, elements: u32, points: u32, released: bool) -> Vec<&'static str> {
+        fiber_member_errors(truss, elements, points, released)
+            .into_iter()
+            .map(|(code, _)| code)
+            .collect()
+    }
+
+    #[test]
+    fn member_discretization_rules() {
+        assert!(codes(false, 4, 2, false).is_empty());
+        assert!(codes(true, 1, 1, false).is_empty());
+        assert_eq!(
+            codes(false, 4, 1, false),
+            ["invalid_nonlinear_discretization"]
+        );
+        assert_eq!(
+            codes(false, 0, 3, false),
+            ["invalid_nonlinear_discretization"]
+        );
+        assert_eq!(codes(true, 2, 1, false), ["truss_subdivision_mechanism"]);
+        assert_eq!(
+            codes(false, 2, 3, true),
+            ["nonlinear_member_release_pending"]
+        );
+    }
+}
