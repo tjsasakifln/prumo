@@ -7,13 +7,16 @@
 //! de modo que as trajetórias declaram a ordem e os fatores das ações; o caso
 //! `acoes` reúne todas. Cada trajetória parte do estado virgem e nenhuma
 //! resposta é superposta.
-use crate::analysis::{TranslationIssue, issue, status_name, summary, translate_base};
+use crate::analysis::{TranslationIssue, issue, status_name, translate_base};
 use crate::{
     AccessMode, AccessScope, AppError, LinearAnalysisOptions, ProjectService, invalid_input,
 };
 use prumo_domain::Project;
 use prumo_domain::canonical::{hash_bytes, model_snapshot};
-use prumo_domain::dependencies::{ResultState, SourceKey, SourceKind, record_linear_analysis};
+use prumo_domain::dependencies::{
+    InspectionPayload, PhysicalNonlinearSummary, ResultState, SourceKey, SourceKind,
+    record_linear_analysis,
+};
 use prumo_domain::mechanics::{self, Dof};
 use prumo_domain::model::force_and_couple_in_engineering;
 use prumo_solver as solver;
@@ -156,6 +159,25 @@ pub fn check_options(options: &NonlinearAnalysisOptions) -> Result<(), AppError>
     if options.paths.len() > MAX_PATHS || options.section_studies.len() > MAX_SECTION_STUDIES {
         return refuse(format!(
             "No máximo {MAX_PATHS} trajetórias e {MAX_SECTION_STUDIES} estudos de seção."
+        ));
+    }
+    // Tetos comuns de tolerância (PRU-026 e PRU-027), também no serviço.
+    let c = &options.controls;
+    if let Some(message) = solver::nonlinear::newton::tolerance_errors(
+        c.force_tolerance,
+        c.displacement_tolerance,
+        c.energy_tolerance,
+    )
+    .into_iter()
+    .next()
+    {
+        return refuse(message);
+    }
+    // Análise física e segunda ordem ainda não combinadas.
+    if options.base.second_order.is_some() {
+        return refuse(format!(
+            "{}: a análise não linear física não aceita a opção de segunda ordem; o motor combinado ainda não foi qualificado.",
+            solver::nonlinear::COMBINED_REFUSAL
         ));
     }
     let stages: usize = options.paths.iter().map(|p| p.stages.len()).sum();
@@ -447,7 +469,7 @@ impl ProjectService {
         let result_sha256 = hash_bytes(&serde_json::to_vec(&result)?);
         report.status = status_name(result.status);
         if self.grant.allows(AccessScope::Model) && self.access == AccessMode::ReadWrite {
-            let payload = summary(&result, &result_sha256, &translation.input);
+            let payload = physical_summary(&result, &result_sha256, &translation.input)?;
             let request = serde_json::json!({
                 "operation": "analysis.nonlinear",
                 "input_sha256": result.input_sha256,
@@ -523,4 +545,48 @@ impl ProjectService {
             *last = Some(report.clone());
         }
     }
+}
+
+/// Registro próprio da análise não linear física (revisão M4): método,
+/// controles, hash das leis, seções, barras e molas, e estado. Nunca é
+/// apresentado como análise linear.
+fn physical_summary(
+    result: &solver::AnalysisResult,
+    result_sha256: &str,
+    input: &solver::AnalysisInput,
+) -> Result<InspectionPayload, AppError> {
+    let Some(model) = &input.physical else {
+        return Err(AppError::InvalidInput(
+            "Entrada sem análise não linear física.".into(),
+        ));
+    };
+    let hypotheses = serde_json::to_vec(&(
+        &model.laws,
+        &model.sections,
+        &model.members,
+        &model.springs,
+    ))?;
+    let physical = result.nonlinear.as_ref().and_then(|r| r.physical.as_ref());
+    Ok(InspectionPayload::PhysicalNonlinearAnalysis(Box::new(
+        PhysicalNonlinearSummary {
+            result_sha256: result_sha256.into(),
+            input_sha256: result.input_sha256.clone(),
+            status: status_name(result.status),
+            engine: result.engine.name.clone(),
+            engine_version: result.engine.version.clone(),
+            method: solver::nonlinear::NONLINEAR_METHOD.into(),
+            force_tolerance: model.controls.force_tolerance,
+            displacement_tolerance: model.controls.displacement_tolerance,
+            energy_tolerance: model.controls.energy_tolerance,
+            max_iterations: model.controls.max_iterations,
+            max_bisections: model.controls.max_bisections,
+            hypotheses_sha256: hash_bytes(&hypotheses),
+            paths: model.paths.len(),
+            stages: model.paths.iter().map(|p| p.stages.len()).sum(),
+            section_studies: model.section_studies.len(),
+            path_dependent: physical.is_some_and(|r| r.paths.iter().any(|p| p.path_dependent)),
+            free_dofs: result.dofs.free,
+            diagnostics: result.diagnostics.len(),
+        },
+    )))
 }

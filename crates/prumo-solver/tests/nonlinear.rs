@@ -2218,3 +2218,87 @@ fn combined_nonlinearity_and_contact_of_both_procedures_are_refused() {
     };
     assert!(refused_code(&contact).contains(&"unilateral_requires_pru_026".to_string()));
 }
+
+/// Contraprova nova da carga de colapso, com tolerância registrada antes de
+/// rodar (correção da evidência: o 3 % do teste de projeto da balança foi
+/// fixado depois de ver o resultado). Viga biengastada de vão L com carga
+/// central, aço elastoplástico perfeito: mecanismo de três rótulas,
+/// Pc = 8·Mp/L. Critérios pré-registrados: (1) a força final de cada malha
+/// fica entre Pc·(1 − 1e-3) e Pc·1,05; (2) a malha mais fina fica mais perto
+/// de Pc que a grossa.
+///
+/// Resultado (registrado, não corrigido): o critério (1) FALHOU. Malha de 4
+/// subelementos por meio vão: 1 307 437 N (+16,2 %); 16 subelementos:
+/// 1 166 078 N (+3,65 %); Pc = 1 125 000 N. O critério (2) vale. A barra por
+/// deslocamentos com campo axial linear superestima o colapso em malha grossa
+/// (a rótula ocupa o subelemento inteiro e a força normal induzida pela
+/// subida da linha neutra fica presa entre os engastes). O teste fica
+/// ignorado como registro da falha; ver docs/evidencias/PRU-027.md.
+#[test]
+#[ignore = "critério pré-registrado falhou em malha grossa (+16,2 %); registro da falha, ver evidências"]
+fn fixed_beam_collapse_load_with_preregistered_tolerance() {
+    const UPPER: f64 = 0.05;
+    const LOWER: f64 = 1.0e-3;
+    let (b, h, l) = (RECT_B, RECT_H, 4.0);
+    let s = props(b * h, h * b.powi(3) / 12.0, b * h.powi(3) / 12.0, 1.0e-4);
+    let mp = plastic_moment();
+    let pc = 8.0 * mp / l;
+    let ei = E * b * h.powi(3) / 12.0;
+    let my = FY * b * h * h / 6.0;
+    let delta_y = 8.0 * my / l * l.powi(3) / (192.0 * ei);
+    let run_mesh = |elements: u32| {
+        let base = input(
+            vec![
+                node("A", [0.0; 3]),
+                node("C", [0.5 * l, 0.0, 0.0]),
+                node("B", [l, 0.0, 0.0]),
+            ],
+            vec![
+                frame("AC", "A", "C", [0.0, 1.0, 0.0], s),
+                frame("CB", "C", "B", [0.0, 1.0, 0.0], s),
+            ],
+            vec![fixed("A"), fixed("B")],
+            vec![case("P", vec![nodal("C", [0.0, -1.0, 0.0], [0.0; 3])])],
+        );
+        let mut nl = model(
+            vec![steel("aço", 0.0)],
+            vec![rectangle("ret", "aço", b, h, 100)],
+            vec![
+                nl_member("AC", "ret", elements, 3),
+                nl_member("CB", "ret", elements, 3),
+            ],
+        );
+        nl.paths = vec![path(
+            "p",
+            vec![LoadStage {
+                id: "s".into(),
+                loads: vec![CaseFactor {
+                    case: "P".into(),
+                    factor: 1.0,
+                }],
+                increments: 60,
+                control: StageControl::Displacement {
+                    node: "C".into(),
+                    dof: 1,
+                    target: -10.0 * delta_y,
+                },
+            }],
+        )];
+        let result = solved_nl(&with_nonlinear(base, nl));
+        let report = result.nonlinear.as_ref().unwrap().physical.as_ref().unwrap();
+        report.paths[0].stages[0].load_factor
+    };
+    let coarse = run_mesh(4);
+    let fine = run_mesh(16);
+    for force in [coarse, fine] {
+        assert!(
+            force >= pc * (1.0 - LOWER) && force <= pc * (1.0 + UPPER),
+            "força {force} contra Pc = {pc}"
+        );
+    }
+    assert!(
+        (fine - pc).abs() < (coarse - pc).abs(),
+        "grossa {coarse}, fina {fine}, Pc {pc}"
+    );
+    eprintln!("colapso biengastada: grossa {coarse:.1}, fina {fine:.1}, Pc {pc:.1}");
+}

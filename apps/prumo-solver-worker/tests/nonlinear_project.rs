@@ -508,6 +508,37 @@ fn changing_the_law_invalidates_only_the_nonlinear_result() {
     let record = report.record_id.unwrap();
     assert_eq!(record_state(&service, record), ResultState::Current);
     assert!(service.last_nonlinear_analysis().unwrap().unwrap().current);
+    // M4: registro próprio, com método, tolerâncias e hash das hipóteses;
+    // nunca um registro de análise linear.
+    let project = service.read().unwrap();
+    let recorded = project
+        .dependencies
+        .results
+        .iter()
+        .find(|t| t.id == record)
+        .unwrap();
+    match &recorded.payload {
+        prumo_domain::dependencies::InspectionPayload::PhysicalNonlinearAnalysis(summary) => {
+            assert_eq!(summary.status, "solved");
+            assert_eq!(summary.method, prumo_solver::nonlinear::NONLINEAR_METHOD);
+            assert_eq!(summary.paths, 1);
+            assert_eq!(summary.hypotheses_sha256.len(), 64);
+            assert!(summary.force_tolerance <= prumo_solver::MAX_FORCE_TOLERANCE);
+        }
+        other => panic!("registro inesperado: {other:?}"),
+    }
+    // Tolerâncias acima do teto comum são recusadas pelo serviço, antes do motor.
+    let mut loose = options(vec![path("p", 1.0)]);
+    loose.controls.force_tolerance = 0.5;
+    assert!(
+        service
+            .run_nonlinear_analysis(
+                service.read().unwrap().revision,
+                loose,
+                &AtomicBool::new(false)
+            )
+            .is_err()
+    );
 
     mechanics(
         &service,
