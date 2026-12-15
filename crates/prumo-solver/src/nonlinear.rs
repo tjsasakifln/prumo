@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub const NONLINEAR_METHOD: &str = "Incremental-iterativo, Newton-Raphson completo com tangente consistente; controle de carga ou de deslocamento (sistema aumentado); bissecção do incremento declarada; LDLᵀ em perfil sem pivotamento, admitindo pivôs negativos (contados)";
+pub const NONLINEAR_METHOD: &str = "Incremental-iterativo, Newton-Raphson completo com tangente consistente; controle de carga ou de deslocamento (sistema aumentado); bissecção do incremento declarada; LDL^T em perfil sem pivotamento, admitindo pivôs negativos (contados)";
 pub const MAX_LAWS: usize = 1_000;
 pub const MAX_SECTIONS: usize = 1_000;
 pub const MAX_PATHS: usize = 100;

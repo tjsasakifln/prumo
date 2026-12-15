@@ -33,6 +33,7 @@ impl Drop for QualificationJob {
 enum AnalysisOutcome {
     Linear(Box<prumo_app::LinearAnalysisReport>),
     MeshStudy(Box<prumo_app::MeshStudyReport>),
+    Nonlinear(Box<prumo_app::NonlinearAnalysisReport>),
 }
 
 struct AnalysisJob {
@@ -356,6 +357,7 @@ impl Desktop {
                 }
             }
             UiAction::RunAnalysis(request) => self.start_analysis(request),
+            UiAction::RunNonlinearAnalysis(request) => self.start_nonlinear_analysis(request),
             UiAction::CancelAnalysis => {
                 if let Some(job) = &self.analysis {
                     job.cancel.store(true, Ordering::Release);
@@ -872,6 +874,51 @@ impl Desktop {
         });
     }
 
+    /// PRU-027: o mesmo serviço de `prumo.analysis.nonlinear_run`.
+    fn start_nonlinear_analysis(&mut self, request: prumo_ui::nonlinear::NonlinearRequest) {
+        if self.analysis.is_some() {
+            return;
+        }
+        if self.view.path != self.view.selected_path {
+            self.view.report(
+                "Abra o arquivo selecionado antes de iniciar a análise.",
+                true,
+            );
+            return;
+        }
+        let options: prumo_app::NonlinearAnalysisOptions =
+            match serde_json::from_value(request.options) {
+                Ok(options) => options,
+                Err(error) => {
+                    self.view.nonlinear.message = format!("Opções inválidas: {error}");
+                    return;
+                }
+            };
+        let service = match self.editor_service() {
+            Ok(service) => service,
+            Err(error) => {
+                self.view.report(error.to_string(), true);
+                return;
+            }
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let (sender, receiver) = mpsc::channel();
+        let revision = request.expected_revision;
+        let thread = thread::spawn(move || {
+            let result = service
+                .run_nonlinear_analysis(revision, options, &worker_cancel)
+                .map(|r| AnalysisOutcome::Nonlinear(Box::new(r)));
+            let _ = sender.send(result);
+        });
+        self.view.nonlinear.running = true;
+        self.analysis = Some(AnalysisJob {
+            cancel,
+            receiver,
+            thread: Some(thread),
+        });
+    }
+
     /// Recebe o resultado do processo de cálculo sem bloquear a interface.
     pub fn poll_analysis(&mut self) {
         let result = self
@@ -891,6 +938,34 @@ impl Desktop {
         };
         self.analysis = None;
         self.view.analysis.running = false;
+        self.view.nonlinear.running = false;
+        if let Ok(AnalysisOutcome::Nonlinear(report)) = &result {
+            let accepted = report.status == "solved";
+            match serde_json::to_value(report) {
+                Ok(value) => self.view.nonlinear.report = Some(value),
+                Err(error) => {
+                    self.view.report(error.to_string(), true);
+                    return;
+                }
+            }
+            if let Some(Ok((project, hash))) =
+                self.service.as_ref().map(ProjectService::read_with_basis)
+            {
+                self.project = Some(project);
+                self.project_basis_sha256 = Some(hash);
+                self.refresh_transactions();
+            }
+            self.refresh_analysis_state();
+            self.view.report(
+                if accepted {
+                    "Análise não linear concluída. Resultado em qualificação, sem dimensionamento."
+                } else {
+                    "A análise não linear não produziu resultado aceito. Confira a trajetória e os diagnósticos."
+                },
+                !accepted,
+            );
+            return;
+        }
         let (status, value, study) = match result {
             Ok(AnalysisOutcome::Linear(report)) => {
                 (report.status.clone(), serde_json::to_value(&report), false)
@@ -898,6 +973,7 @@ impl Desktop {
             Ok(AnalysisOutcome::MeshStudy(report)) => {
                 (report.status.clone(), serde_json::to_value(&report), true)
             }
+            Ok(AnalysisOutcome::Nonlinear(_)) => return,
             Err(error) => {
                 self.view.report(error.to_string(), true);
                 return;
@@ -945,6 +1021,10 @@ impl Desktop {
             self.view.analysis.study_current = matches!(
                 service.last_mesh_study(),
                 Ok(Some((_, current))) if current
+            );
+            self.view.nonlinear.current = matches!(
+                service.last_nonlinear_analysis(),
+                Ok(Some(last)) if last.current
             );
         }
     }

@@ -447,3 +447,90 @@ fn section_connection_and_condensation_are_driven_by_real_widgets() {
             .is_some()
     );
 }
+
+/// PRU-027: hipóteses não lineares e análise pelo painel, com o processo real.
+#[test]
+fn nonlinear_panel_runs_the_shared_service_and_marks_a_changed_law() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("nonlinear.prumo");
+    let (host, _, _) = cantilever(&path);
+    let member = host.read().unwrap().model.analytical_members[0].id;
+    let law_id = Uuid::new_v4();
+    let law = |fy: f64| {
+        json!({"operation":"put_constitutive_law","id":law_id,"law":{"name":"Aço","quantity":"stress_strain",
+            "model":{"bilinear":{"modulus_si":200.0e9,"yield_si":fy,"hardening_modulus_si":0.0,"rule":"kinematic"}},
+            "source":"Parâmetros de ensaio declarados no teste."}})
+    };
+    let section_id = Uuid::new_v4();
+    for command in [
+        law(250.0e6),
+        json!({"operation":"put_fiber_section","id":section_id,"section":{"name":"Fibras",
+            "patches":[{"law":law_id,"y_min_m":-0.1,"y_max_m":0.1,"z_min_m":-0.2,"z_max_m":0.2,
+                "divisions_y":10,"divisions_z":10}]}}),
+        json!({"operation":"put_nonlinear_member","id":Uuid::new_v4(),"member":{"member_id":member,
+            "section_id":section_id,"elements":2,"integration_points":3,"justification":"Fibras."}}),
+    ] {
+        edit(
+            &host,
+            host.read().unwrap().revision,
+            json!({"edit":"edit_mechanics","command":command}),
+        );
+    }
+    drop(host);
+    let mut desktop = Desktop::new(path.clone());
+    {
+        let mut harness = Harness::builder()
+            .with_size(eframe::egui::vec2(1400.0, 4000.0))
+            .build_ui(|ui| desktop.render(ui));
+        harness.get_by_label("Análise não linear física").click();
+        harness.run();
+        harness.get_by_label("Executar análise não linear").click();
+        harness.step();
+        let expected = "Todas as trajetórias convergiram. Confira a dependência de trajetória, os estados e os diagnósticos.";
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while harness.query_by_label(expected).is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            harness.step();
+        }
+        assert!(harness.query_by_label(expected).is_some());
+    }
+    assert!(!desktop.view.is_error, "{}", desktop.view.notice);
+    let report = desktop.view.nonlinear.report.clone().unwrap();
+    assert_eq!(report["status"], "solved");
+    assert_eq!(report["result"]["nonlinear"]["superposition_valid"], false);
+    assert!(desktop.view.nonlinear.current);
+
+    // A mesma hipótese editada pelo painel invalida o resultado.
+    desktop.view.nonlinear.command = law(300.0e6).to_string();
+    {
+        let mut harness = Harness::builder()
+            .with_size(eframe::egui::vec2(1400.0, 4000.0))
+            .build_ui(|ui| desktop.render(ui));
+        harness.get_by_label("Análise não linear física").click();
+        harness.run();
+        harness.get_by_label("Aplicar hipótese não linear").click();
+        harness.run();
+    }
+    assert!(
+        !desktop.view.is_error,
+        "{} | {}",
+        desktop.view.notice, desktop.view.nonlinear.message
+    );
+    assert!(
+        !desktop.view.nonlinear.current,
+        "{} | {} | revisão {}",
+        desktop.view.notice,
+        desktop.view.nonlinear.message,
+        desktop.project.as_ref().unwrap().revision
+    );
+    {
+        let mut harness = Harness::builder()
+            .with_size(eframe::egui::vec2(1400.0, 4000.0))
+            .build_ui(|ui| desktop.render(ui));
+        harness.get_by_label("Análise não linear física").click();
+        harness.run();
+        assert!(harness
+            .query_by_label("Resultado obsoleto: uma lei, seção de fibras, mola, apoio, ação ou o modelo mudou depois do cálculo.")
+            .is_some());
+    }
+}
