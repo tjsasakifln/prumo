@@ -48,6 +48,12 @@ fn domain(formulation: GeometricFormulation) -> Vec<String> {
         "Cada caso é uma combinação completa resolvida a partir do estado inicial sem tensões; resultados não lineares não são superpostos. A sequência de etapas construtivas pertence à PRU-030.".into(),
         "Barras só tração, só compressão e cabos têm rigidez apenas axial; frouxas, não têm rigidez alguma. Apoios unilaterais ficam livres quando a reação mudaria de sentido.".into(),
         "A carga crítica elástica é ferramenta diagnóstica; nunca é resistência de cálculo.".into(),
+        "Flambagem: iteração com deslocamento espectral separado por contagens de Sturm; só o primeiro fator positivo λ₁ é confirmado por Sturm. Fatores superiores podem faltar quando a tração domina; fatores negativos só são informados quando convergiram. Sem compressão até λ = 1e12, o estado é sem fator crítico (no_critical_factor). Modos normalizados com a maior componente nodal positiva.".into(),
+        "Sem flambagem pedida, a primeira ordem confere K + Kg(N) na carga do caso por contagem de Sturm em λ = 1.".into(),
+        "Barras só axiais comprimidas são conferidas contra a carga de Euler biarticulada π²EI/L² (I mínimo, comprimento da barra); acima dela nada é aceito. Não há modo de flambagem local da barra só axial na análise global.".into(),
+        "A protensão de cabos é aplicada proporcionalmente ao fator de carga do caso, junto com as demais ações.".into(),
+        "Cargas nocionais: razão vezes a parcela descendente (−Z) das ações nodais e das forças nodais equivalentes das cargas de vão do caso; nunca ações térmicas, deformações impostas ou protensão. Desaprumo global e cargas nocionais na mesma direção contam a mesma imperfeição duas vezes (aviso sway_and_notional_loads).".into(),
+        "Imperfeição modal: o modo é calculado na geometria com o desaprumo global e os arqueamentos das mesmas opções já aplicados (geometria perfeita quando não há).".into(),
     ];
     match formulation {
         GeometricFormulation::FirstOrder => {
