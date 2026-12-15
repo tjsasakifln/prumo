@@ -2302,3 +2302,79 @@ fn fixed_beam_collapse_load_with_preregistered_tolerance() {
     );
     eprintln!("colapso biengastada: grossa {coarse:.1}, fina {fine:.1}, Pc {pc:.1}");
 }
+
+/// Diagrama momento-curvatura de seção retangular de concreto (parábola-
+/// retângulo, n = 2, sem tração) com armadura elástica, contra a integral
+/// fechada da lei: C = b/κ·∫σ dε e M = b/κ²·∫σ·ε dε + T·(d − x), com a
+/// deformação da fibra comprimida εt obtida aqui por bissecção do
+/// equilíbrio C = T. Tolerância registrada antes de rodar: 1e-4 (2000
+/// camadas, regra do ponto médio).
+#[test]
+fn concrete_moment_curvature_matches_the_closed_integral() {
+    const TOL: f64 = 1.0e-4;
+    let (b, h, d, area_s, es) = (0.2, 0.5, 0.45, 1.5e-3, 200.0e9);
+    let (fc, ec2) = (FC, 0.002);
+    let laws = vec![
+        concrete("c", 0.0, TensionSoftening::Linear { ultimate_strain: 1.0e-3 }),
+        law("s", LawQuantity::StressStrain, LawModel::Linear { modulus_si: es }),
+    ];
+    let mut section = rectangle("rc", "c", b, h, 2000);
+    section.points.push(FiberPoint {
+        law: "s".into(),
+        y_m: h / 2.0 - d,
+        z_m: 0.0,
+        area_m2: area_s,
+    });
+    let index = [("c", 0), ("s", 1)].into_iter().collect();
+    let fibers = section.fibers(&index);
+    let curvatures: Vec<f64> = (1..=8).map(|k| f64::from(k) * 2.5e-3).collect();
+    let study = SectionStudy {
+        id: "pr".into(),
+        section: "rc".into(),
+        axis: BendingAxis::Z,
+        axial_force_n: 0.0,
+        curvatures_per_m: curvatures.clone(),
+        characteristic_length_m: 1.0,
+        tolerance: 1.0e-12,
+    };
+    let result = moment_curvature(&study, &fibers, &laws);
+    // Integrais fechadas da parábola-retângulo (n = 2).
+    let i1 = |e: f64| {
+        if e <= ec2 {
+            fc * (e * e / ec2 - e.powi(3) / (3.0 * ec2 * ec2))
+        } else {
+            fc * (2.0 * ec2 / 3.0 + e - ec2)
+        }
+    };
+    let i2 = |e: f64| {
+        if e <= ec2 {
+            fc * (2.0 * e.powi(3) / (3.0 * ec2) - e.powi(4) / (4.0 * ec2 * ec2))
+        } else {
+            fc * (5.0 * ec2 * ec2 / 12.0 + 0.5 * (e * e - ec2 * ec2))
+        }
+    };
+    // κ = 0,0175/m e 0,02/m levam a fibra comprimida além de εcu = 0,0035:
+    // o estudo para ali (fora do domínio), o que a integral fechada confirma.
+    assert_eq!(result.points.len(), 6, "{:?}", result.stopped);
+    assert_eq!(result.stopped.as_deref(), Some("outside_domain"));
+    for (p, &kappa) in result.points.iter().zip(&curvatures) {
+        // C(εt) − T(εt) cresce com εt.
+        let balance = |et: f64| {
+            let x = et / kappa;
+            b / kappa * i1(et) - es * area_s * kappa * (d - x)
+        };
+        let (mut lo, mut hi) = (0.0, 0.0035);
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            if balance(mid) > 0.0 { hi = mid } else { lo = mid }
+        }
+        let et = 0.5 * (lo + hi);
+        let x = et / kappa;
+        let moment = b / (kappa * kappa) * i2(et) + es * area_s * kappa * (d - x) * (d - x);
+        assert!(
+            close(p.moment_nm.abs(), moment, TOL),
+            "κ = {kappa}: M = {} contra {moment} (εt = {et})",
+            p.moment_nm
+        );
+    }
+}
