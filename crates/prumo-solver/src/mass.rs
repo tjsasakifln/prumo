@@ -505,8 +505,8 @@ pub fn ledger(input: &AnalysisInput, s: &ModalSettings) -> Vec<MassSourceReport>
 pub fn ledger_total(sources: &[MassSourceReport]) -> [f64; 3] {
     let mut total = [0.0; 3];
     for s in sources {
-        for k in 0..3 {
-            total[k] += s.mass_kg[k];
+        for (t, m) in total.iter_mut().zip(s.mass_kg) {
+            *t += m;
         }
     }
     total

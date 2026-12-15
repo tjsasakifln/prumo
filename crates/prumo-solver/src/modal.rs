@@ -1039,7 +1039,9 @@ pub fn recheck(input: &AnalysisInput, result: &AnalysisResult) -> Result<(), Str
         let kphi = system.kff.multiply(&phi);
         let mphi = system.mff.multiply(&phi);
         let rayleigh = dot(&phi, &kphi) / dot(&phi, &mphi);
-        if !((rayleigh - lambda).abs() <= RAYLEIGH_TOLERANCE * lambda) {
+        // NaN compares false: a non-finite quotient is refused too.
+        let rayleigh_close = (rayleigh - lambda).abs() <= RAYLEIGH_TOLERANCE * lambda;
+        if !rayleigh_close {
             return Err(format!(
                 "modo {}: ω² declarado {lambda:e} difere do quociente de Rayleigh {rayleigh:e}",
                 k + 1

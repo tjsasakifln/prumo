@@ -355,7 +355,7 @@ impl Desktop {
                     Err(error) => self.view.report(error.to_string(), true),
                 }
             }
-            UiAction::RunAnalysis(request) => self.start_analysis(request),
+            UiAction::RunAnalysis(request) => self.start_analysis(*request),
             UiAction::CancelAnalysis => {
                 if let Some(job) = &self.analysis {
                     job.cancel.store(true, Ordering::Release);

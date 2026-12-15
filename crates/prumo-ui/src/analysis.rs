@@ -253,7 +253,7 @@ impl AnalysisPanel {
                     match condensed {
                         Ok(condensed_nodes) => {
                             self.message.clear();
-                            actions.push(UiAction::RunAnalysis(request(mesh_study, condensed_nodes)));
+                            actions.push(UiAction::RunAnalysis(Box::new(request(mesh_study, condensed_nodes))));
                         }
                         Err(message) => self.message = message,
                     }

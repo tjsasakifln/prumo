@@ -133,7 +133,7 @@ pub enum UiAction {
     AssessCapability(String),
     RunQualification,
     CancelQualification,
-    RunAnalysis(analysis::AnalysisRequest),
+    RunAnalysis(Box<analysis::AnalysisRequest>),
     CancelAnalysis,
     Command(Box<Command>),
     /// PRU-017: the host reads the chosen local file and imports it.
