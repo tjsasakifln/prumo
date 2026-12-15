@@ -78,6 +78,12 @@ fn main() {
                 let value: f64 = out[start..end].parse().unwrap();
                 out.replace_range(start..end, &format!("{:?}", value + 1.0e-3));
             }
+        } else if name.starts_with("tamper_null") {
+            // Declares the translations of a dependent node inactive.
+            let key = "\"node\":\"T2\",\"translation_m\":";
+            let start = out.find(key).unwrap() + key.len();
+            let end = start + out[start..].find(']').unwrap() + 1;
+            out.replace_range(start..end, "null");
         } else if name.starts_with("tamper_energy") {
             let key = "\"strain_energy_j\":";
             let start = out.find(key).unwrap() + key.len();

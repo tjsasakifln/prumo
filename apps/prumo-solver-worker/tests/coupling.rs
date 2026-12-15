@@ -334,6 +334,13 @@ fn tampered_coupling_answers_are_refused_by_the_client() {
         message.contains("Resíduo recalculado") && message.contains("K·u"),
         "{message}"
     );
+    // A dependent degree declared inactive is refused as such, never read as
+    // zero.
+    let message = tampered("tamper_null", &floor());
+    assert!(
+        message.contains("T2") && message.contains("ausente ou inativo"),
+        "{message}"
+    );
     let message = tampered("tamper_energy", &floor());
     assert!(message.contains("energia de deformação"), "{message}");
 }
