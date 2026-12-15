@@ -6,6 +6,7 @@ pub use prumo_domain::Command;
 pub mod access;
 pub mod analysis;
 mod authoring;
+mod deductions;
 pub mod ledger;
 pub mod loads;
 pub mod shells;

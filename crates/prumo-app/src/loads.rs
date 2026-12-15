@@ -20,8 +20,13 @@
 //! fora do contorno, fora da barra, parede fora do apoio declarado e regra
 //! tributária fora do domínio são recusadas com código e entidade.
 //!
-//! As cargas do domínio hoje são as ações nodais (caso `acoes`). A PRU-031
-//! definirá casos de ação persistidos; esta interface é o ponto de entrada.
+//! Toda ação entra como um registro com a resultante declarada (força e
+//! momento calculados da geometria e do valor pedidos) e as cargas do motor
+//! em que foi distribuída. A diferença entre as duas é conferida antes do
+//! cálculo ([`DISTRIBUTION_TOLERANCE`]) e recusada com código e entidade; o
+//! livro usa a resultante declarada como carga aplicada. As ações nodais do
+//! modelo e, na PRU-031, as ações persistidas entram pelo mesmo caminho
+//! ([`ResolvedLoad`]), associadas por identificador de caso, sem caso fixo.
 use crate::analysis::TranslationIssue;
 use crate::shells::SurfaceMesh;
 use crate::{AppError, invalid_input};
@@ -33,6 +38,7 @@ use prumo_domain::surfaces::{self, EdgeBehavior, LocalPoint};
 use prumo_solver as solver;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 
 /// Gravidade padrão (valor convencional adotado pela 3ª CGPM, 1901), o mesmo
@@ -44,6 +50,22 @@ pub const MAX_LOAD_REQUESTS: usize = 2_000;
 pub const MAX_TRACES: usize = 16;
 pub const MAX_LOAD_CASES: usize = 64;
 pub const MAX_REGION_VERTICES: usize = 512;
+pub const MAX_TRIBUTARY_SURFACES: usize = 1_000;
+/// Caracteres de identificadores de ação e de caso do pedido.
+pub const MAX_ID_CHARS: usize = 64;
+/// Caracteres do identificador rastreado: cobre `peso_proprio:<uuid>` e
+/// `deducao:<uuid>:<uuid>` (81 caracteres).
+pub const MAX_TRACE_ID_CHARS: usize = 128;
+/// Trabalho máximo de distribuição em cascas, estimado antes de executar:
+/// Σ (elementos da malha × vértices da região) por carga de área, mais os
+/// elementos da malha por carga de linha, ponto ou parede.
+pub const MAX_LOAD_WORK: usize = 50_000_000;
+/// Cosseno mínimo entre a direção de uma carga de área e a normal da casca;
+/// abaixo dele a pressão está no plano e é recusada.
+pub const AREA_LOAD_IN_PLANE_COSINE: f64 = 1.0e-6;
+/// Ângulo (graus) entre a direção de uma carga de área e a normal da casca
+/// acima do qual a tradução avisa (`area_load_oblique`).
+pub const AREA_LOAD_OBLIQUE_WARNING_DEG: f64 = 30.0;
 /// Subtrechos de uma carga de linha parcial sobre barra (dois pontos cada).
 pub const MEMBER_SUBSEGMENTS: usize = 8;
 /// Folga entre a base de uma parede e a face da laje ou viga declarada.
@@ -51,16 +73,18 @@ pub const WALL_CONTACT_TOLERANCE_M: f64 = 0.02;
 /// Distância máxima, em planta, entre a borda tributária e o eixo da viga.
 pub const ALIGNMENT_TOLERANCE_M: f64 = 1.0e-3;
 /// Concordância exigida entre a resultante declarada de uma ação e a soma das
-/// cargas em que ela foi distribuída (relativa).
+/// cargas em que ela foi distribuída: força relativa a |F declarada| (ou à
+/// soma dos módulos das cargas, se maior) e momento relativo a essa escala
+/// vezes o raio do modelo em torno do ponto de referência.
 pub const DISTRIBUTION_TOLERANCE: f64 = 1.0e-8;
 const GEOMETRY_EPS: f64 = 1.0e-9;
 
-type V2 = [f64; 2];
-type V3 = [f64; 3];
+pub(crate) type V2 = [f64; 2];
+pub(crate) type V3 = [f64; 3];
 
 // ---------------------------------------------------------------- pedidos
 
-/// Ações a transferir. Vazio: só as ações nodais do modelo (caso `acoes`).
+/// Ações a transferir pelo pedido. Vazio: só as ações nodais do modelo.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoadModelOptions {
@@ -271,7 +295,7 @@ pub struct TributarySummary {
 
 /// Alvo de uma carga do motor, para a atribuição a componentes e pavimentos.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Target {
+pub enum Target {
     Node(String),
     Member(String),
     Shell(String),
@@ -288,12 +312,30 @@ pub(crate) struct Item {
     pub moment: V3,
 }
 
+/// Ação já resolvida por quem chama (ações nodais do modelo; na PRU-031, as
+/// ações persistidas): resultante declarada no registro (força e momento em
+/// relação à origem dos eixos de engenharia, N e N·m) e as cargas do motor
+/// com o alvo de cada uma. Passa pela mesma conferência declarada contra
+/// distribuída e pelo mesmo livro das ações do pedido.
+#[derive(Clone, Debug)]
+pub struct ResolvedLoad {
+    pub record: LoadRecord,
+    pub loads: Vec<(solver::Load, Target)>,
+}
+
+/// Caso de rastreio: ação, caso gerado e registros que o compõem.
+#[derive(Clone, Debug)]
+pub(crate) struct TraceCase {
+    pub load_id: String,
+    pub case: String,
+    pub records: Vec<usize>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct LoadPlan {
     pub records: Vec<LoadRecord>,
     pub items: Vec<Item>,
-    /// Casos de rastreio: (ação, caso).
-    pub traces: Vec<(String, String)>,
+    pub traces: Vec<TraceCase>,
     pub tributary: Vec<TributarySummary>,
     pub gravity_direction: V3,
     pub rules: Vec<String>,
@@ -403,7 +445,7 @@ pub(crate) fn clip_convex(subject: &[V2], convex_ccw: &[V2]) -> Vec<V2> {
     out
 }
 
-fn ccw(poly: &[V2]) -> Vec<V2> {
+pub(crate) fn ccw(poly: &[V2]) -> Vec<V2> {
     let mut p = poly.to_vec();
     if area_centroid(&p).0 < 0.0 {
         p.reverse();
@@ -701,11 +743,26 @@ struct MemberGeo {
     area: Option<f64>,
     shape: Option<SectionShape>,
     density: Option<(Uuid, String, f64)>,
+    /// Barra de treliça: só aceita cargas nos nós.
+    truss: bool,
 }
 
 impl MemberGeo {
     fn point_at(&self, distance: f64) -> V3 {
         add(self.ends[0], scale(self.axis, distance))
+    }
+
+    fn bar(&self) -> crate::deductions::Bar<'_> {
+        crate::deductions::Bar {
+            ends: self.ends,
+            axis: self.axis,
+            local_y: self.local_y,
+            local_z: self.local_z,
+            length: self.length,
+            offsets: self.offsets,
+            shape: self.shape.as_ref(),
+            area: self.area.unwrap_or(0.0),
+        }
     }
 }
 
@@ -720,12 +777,27 @@ struct Ctx<'a> {
     tributary: Vec<TributarySummary>,
     cells: BTreeMap<Uuid, TributaryGeometry>,
     nodes: BTreeMap<String, V3>,
+    warnings: Vec<TranslationIssue>,
+    cancel: &'a AtomicBool,
+    /// Barras que receberam peso próprio pela barra (para as deduções).
+    self_weighted: BTreeSet<Uuid>,
+}
+
+impl Ctx<'_> {
+    fn cancelled(&self) -> Result<(), AppError> {
+        if self.cancel.load(Ordering::Relaxed) {
+            Err(AppError::InvalidInput(
+                "Análise cancelada durante a tradução das cargas; nada foi registrado.".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// Geometria da regra tributária de uma laje.
 struct TributaryGeometry {
     frame: surfaces::SurfaceFrame,
-    outline: Vec<V2>,
     /// Por borda: célula convexa, origem e direção da borda, comprimento e
     /// trechos (início, fim ao longo da borda) de cada barra.
     edges: Vec<TributaryEdgeGeometry>,
@@ -751,8 +823,13 @@ fn world_to_local(frame: &surfaces::SurfaceFrame, p: V3) -> (V2, f64) {
 }
 
 fn valid_id(text: &str, allow_colon: bool) -> bool {
+    let limit = if allow_colon {
+        MAX_TRACE_ID_CHARS
+    } else {
+        MAX_ID_CHARS
+    };
     !text.is_empty()
-        && text.len() <= 64
+        && text.len() <= limit
         && text.chars().all(|c| {
             c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') || (allow_colon && c == ':')
         })
@@ -840,14 +917,84 @@ fn resultant(
 
 // ---------------------------------------------------------------- tradução
 
-#[allow(clippy::too_many_lines)]
+/// Diferença relativa entre a resultante declarada de uma ação (com o
+/// deslocamento de momento declarado da regra tributária) e a resultante
+/// das cargas em que foi distribuída: (força, momento). `None` quando a ação
+/// não tem carga.
+pub(crate) fn distribution_mismatch(
+    declared: (V3, V3),
+    distributed: (V3, V3),
+    absolute_force_sum: f64,
+    span_m: f64,
+) -> Option<(f64, f64)> {
+    let scale_f = norm(declared.0).max(absolute_force_sum);
+    if scale_f <= 0.0 {
+        return None;
+    }
+    let scale_m = scale_f * span_m.max(1.0e-3);
+    Some((
+        norm(sub(distributed.0, declared.0)) / scale_f,
+        norm(sub(distributed.1, declared.1)) / scale_m,
+    ))
+}
+
+/// Estimativa do trabalho de distribuição nas cascas (ver [`MAX_LOAD_WORK`]).
+fn load_work(project: &Project, options: &LoadModelOptions, meshes: &[SurfaceMesh]) -> usize {
+    let quads = |id: Uuid| {
+        meshes
+            .iter()
+            .find(|m| m.object_id == id)
+            .map_or(0, |m| m.quads.len())
+    };
+    let mut work: usize = 0;
+    for a in &options.area_loads {
+        let vertices = a.region.as_ref().map_or(1, Vec::len);
+        work = work.saturating_add(quads(a.surface_id).saturating_mul(vertices));
+    }
+    for l in &options.line_loads {
+        if let LineTarget::Surface { surface_id, .. } = &l.target {
+            work = work.saturating_add(quads(*surface_id));
+        }
+    }
+    for p in &options.point_loads {
+        if let PointTarget::Surface { surface_id, .. } = &p.target {
+            work = work.saturating_add(quads(*surface_id));
+        }
+    }
+    for w in &options.wall_loads {
+        if let WallTarget::Surface { surface_id } = &w.target {
+            let vertices = project
+                .objects
+                .iter()
+                .find(|o| o.id == w.wall_id)
+                .and_then(|o| surfaces::metadata(o).ok().flatten())
+                .map_or(1, |r| {
+                    r.surface.outline.len()
+                        + r.surface
+                            .openings
+                            .iter()
+                            .map(|o| o.outline.len())
+                            .sum::<usize>()
+                });
+            work = work.saturating_add(quads(*surface_id).saturating_mul(vertices));
+        }
+    }
+    if options.self_weight.is_some() {
+        work = work.saturating_add(meshes.iter().map(|m| m.quads.len()).sum::<usize>());
+    }
+    work
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(crate) fn translate_loads(
     project: &Project,
     options: &LoadModelOptions,
+    resolved: Vec<ResolvedLoad>,
     input: &mut solver::AnalysisInput,
     meshes: &[SurfaceMesh],
     sources: &mut BTreeSet<SourceKey>,
     issues: &mut Vec<TranslationIssue>,
+    cancel: &AtomicBool,
 ) -> Result<LoadPlan, AppError> {
     let gravity_direction = options
         .self_weight
@@ -865,31 +1012,46 @@ pub(crate) fn translate_loads(
         components: Vec::new(),
         element_component: BTreeMap::new(),
     };
-    // Limites conferidos antes de alocar.
+    // Limites conferidos antes de traduzir qualquer ação (o pedido já foi
+    // lido e validado pelo esquema; aqui nada é distribuído ainda).
     let requests = options.area_loads.len()
         + options.line_loads.len()
         + options.point_loads.len()
         + options.wall_loads.len();
     if requests > MAX_LOAD_REQUESTS
         || options.trace.len() > MAX_TRACES
-        || options.tributary_surfaces.len() > 1_000
+        || options.tributary_surfaces.len() > MAX_TRIBUTARY_SURFACES
         || options.area_loads.iter().any(|a| {
             a.region
                 .as_ref()
                 .is_some_and(|r| r.len() > MAX_REGION_VERTICES)
         })
     {
-        issues.push(issue("load_limits_exceeded", format!("Até {MAX_LOAD_REQUESTS} ações, {MAX_TRACES} rastreios, 1000 superfícies tributárias e {MAX_REGION_VERTICES} vértices por região."), &[]));
+        issues.push(issue("load_limits_exceeded", format!("Até {MAX_LOAD_REQUESTS} ações, {MAX_TRACES} rastreios, {MAX_TRIBUTARY_SURFACES} superfícies tributárias e {MAX_REGION_VERTICES} vértices por região."), &[]));
+        return Ok(plan);
+    }
+    let work = load_work(project, options, meshes);
+    if work > MAX_LOAD_WORK {
+        issues.push(issue(
+            "load_work_exceeded",
+            format!(
+                "A distribuição pedida exige cerca de {work} operações de recorte nas malhas (limite {MAX_LOAD_WORK}); reduza as regiões, o número de ações ou o refinamento."
+            ),
+            &[],
+        ));
         return Ok(plan);
     }
     // Identificadores e casos.
-    let mut ids = BTreeSet::new();
+    let mut ids: BTreeSet<String> = resolved.iter().map(|r| r.record.id.clone()).collect();
     let mut bad = Vec::new();
     let check_case = |case: &str, bad: &mut Vec<String>| {
         if !valid_id(case, false) {
             bad.push(format!("caso '{case}'"));
         }
     };
+    for r in &resolved {
+        check_case(&r.record.case_id, &mut bad);
+    }
     for (id, case, origin) in options
         .area_loads
         .iter()
@@ -926,11 +1088,40 @@ pub(crate) fn translate_loads(
         issues.push(issue(
             "invalid_load_request",
             format!(
-                "Ações recusadas: {}. Identificadores e casos usam até 64 letras, algarismos, '_', '-' ou '.'.",
+                "Ações recusadas: {}. Identificadores e casos usam até {MAX_ID_CHARS} letras, algarismos, '_', '-' ou '.'.",
                 bad.join("; ")
             ),
             &[],
         ));
+        return Ok(plan);
+    }
+    // Repetições que contariam a mesma massa duas vezes.
+    let mut walls = BTreeSet::new();
+    for w in &options.wall_loads {
+        if !walls.insert(w.wall_id) {
+            issues.push(issue(
+                "duplicate_wall_load",
+                format!(
+                    "A parede {} aparece em mais de uma carga de parede (também quando os alvos diferem); o peso seria contado duas vezes.",
+                    w.wall_id
+                ),
+                &[w.wall_id],
+            ));
+        }
+    }
+    let mut tributary = BTreeSet::new();
+    for s in &options.tributary_surfaces {
+        if !tributary.insert(*s) {
+            issues.push(issue(
+                "duplicate_tributary_surface",
+                format!(
+                    "A superfície {s} aparece mais de uma vez nas lajes tributárias; peso e deduções seriam duplicados."
+                ),
+                &[*s],
+            ));
+        }
+    }
+    if !issues.is_empty() {
         return Ok(plan);
     }
 
@@ -1016,6 +1207,7 @@ pub(crate) fn translate_loads(
                 area,
                 shape,
                 density,
+                truss: m.behavior == solver::MemberBehavior::Truss,
             },
         );
     }
@@ -1030,69 +1222,64 @@ pub(crate) fn translate_loads(
         tributary: Vec::new(),
         cells: BTreeMap::new(),
         nodes,
+        warnings: Vec::new(),
+        cancel,
+        self_weighted: BTreeSet::new(),
     };
 
-    // Ações nodais do modelo: caso `acoes`, já traduzidas em ordem.
-    let base = input
-        .load_cases
-        .iter()
-        .position(|c| c.id == crate::analysis::ACTIONS_CASE_ID);
-    if let Some(base) = base {
-        for (action, load) in project
-            .model
-            .actions
-            .iter()
-            .zip(&input.load_cases[base].loads)
+    // Ações já resolvidas (ações nodais do modelo; PRU-031): mesmo caminho.
+    let shells: BTreeSet<&str> = input.shells.iter().map(|s| s.id.as_str()).collect();
+    for r in resolved {
+        let known = r.loads.iter().all(|(_, t)| match t {
+            Target::Node(n) => ctx.nodes.contains_key(n),
+            Target::Member(m) => Uuid::parse_str(m).is_ok_and(|id| ctx.members.contains_key(&id)),
+            Target::Shell(s) => shells.contains(s.as_str()),
+        });
+        if !known || !finite3(&r.record.declared_force_n) || !finite3(&r.record.declared_moment_nm)
         {
-            let solver::Load::Nodal {
-                node,
-                force_n,
-                moment_nm,
-            } = load
-            else {
-                continue;
-            };
-            let p = ctx.nodes.get(node).copied().unwrap_or([0.0; 3]);
-            ctx.records.push(LoadRecord {
-                id: action.id.to_string(),
-                case_id: crate::analysis::ACTIONS_CASE_ID.into(),
-                origin: "acao_nodal".into(),
-                label: action.name.clone(),
-                source_ids: vec![action.id],
-                target_id: Some(action.application_node_id),
-                transfer: "no".into(),
-                declared_force_n: *force_n,
-                declared_moment_nm: add(cross(p, *force_n), *moment_nm),
-                distributed_force_n: [0.0; 3],
-                distributed_moment_nm: [0.0; 3],
-                moment_shift_nm: [0.0; 3],
-                solver_loads: 0,
-                notes: Vec::new(),
-            });
-            ctx.generated
-                .push(vec![(load.clone(), Target::Node(node.clone()))]);
+            ctx.issues.push(issue(
+                "resolved_load_invalid",
+                format!(
+                    "A ação '{}' cita um elemento fora da entrada do motor ou tem resultante não finita.",
+                    r.record.id
+                ),
+                &r.record.source_ids,
+            ));
+            continue;
         }
+        let mut record = r.record;
+        record.distributed_force_n = [0.0; 3];
+        record.distributed_moment_nm = [0.0; 3];
+        record.solver_loads = 0;
+        push_record(&mut ctx, record, r.loads);
     }
     // Lajes tributárias (antes das cargas que as usam).
     for surface_id in &options.tributary_surfaces {
+        ctx.cancelled()?;
         tributary_geometry(&mut ctx, *surface_id, sources)?;
     }
     if let Some(sw) = &options.self_weight {
+        ctx.cancelled()?;
         self_weight(&mut ctx, sw, sources)?;
     }
     for load in &options.area_loads {
+        ctx.cancelled()?;
         area_load(&mut ctx, load, sources)?;
     }
     for load in &options.line_loads {
+        ctx.cancelled()?;
         line_load(&mut ctx, load, sources)?;
     }
     for load in &options.point_loads {
+        ctx.cancelled()?;
         point_load(&mut ctx, load, sources)?;
     }
     for load in &options.wall_loads {
+        ctx.cancelled()?;
         wall_load(&mut ctx, load, gravity_direction, sources)?;
     }
     member_nodes_on_surfaces(&ctx, input, &mut plan.warnings);
+    plan.warnings.append(&mut ctx.warnings);
 
     issues.append(&mut ctx.issues);
     if !issues.is_empty() {
@@ -1101,7 +1288,8 @@ pub(crate) fn translate_loads(
         return Ok(plan);
     }
 
-    // Casos: `acoes` primeiro, depois na ordem em que aparecem.
+    // Casos, por identificador: os já presentes na entrada e depois na
+    // ordem em que aparecem nos registros.
     let mut case_order: Vec<String> = input.load_cases.iter().map(|c| c.id.clone()).collect();
     for record in &ctx.records {
         if !case_order.contains(&record.case_id) {
@@ -1129,7 +1317,11 @@ pub(crate) fn translate_loads(
         let case = format!("{TRACE_PREFIX}{id}");
         if !case_order.contains(&case) {
             case_order.push(case.clone());
-            traces.push((id.clone(), case, matching));
+            traces.push(TraceCase {
+                load_id: id.clone(),
+                case,
+                records: matching,
+            });
         }
     }
     if case_order.len() > MAX_LOAD_CASES {
@@ -1151,11 +1343,7 @@ pub(crate) fn translate_loads(
             });
         }
     }
-    let base_case = crate::analysis::ACTIONS_CASE_ID;
     for (k, record) in ctx.records.iter().enumerate() {
-        if record.case_id == base_case && record.origin == "acao_nodal" {
-            continue; // já presente no caso
-        }
         let case = input
             .load_cases
             .iter_mut()
@@ -1164,12 +1352,13 @@ pub(crate) fn translate_loads(
         case.loads
             .extend(ctx.generated[k].iter().map(|(l, _)| l.clone()));
     }
-    for (_, case, matching) in &traces {
-        let loads: Vec<solver::Load> = matching
+    for trace in &traces {
+        let loads: Vec<solver::Load> = trace
+            .records
             .iter()
             .flat_map(|k| ctx.generated[*k].iter().map(|(l, _)| l.clone()))
             .collect();
-        if let Some(c) = input.load_cases.iter_mut().find(|c| &c.id == case) {
+        if let Some(c) = input.load_cases.iter_mut().find(|c| c.id == trace.case) {
             c.loads = loads;
         }
     }
@@ -1205,13 +1394,20 @@ pub(crate) fn translate_loads(
         shells.insert(s.id.clone(), (area, scale(first, 1.0 / area)));
     }
     let reference = ctx.reference;
+    let span = input
+        .nodes
+        .iter()
+        .map(|n| norm(sub(n.position_m, reference)))
+        .fold(0.0_f64, f64::max);
     for (k, record) in ctx.records.iter_mut().enumerate() {
         let mut f = [0.0; 3];
         let mut m = [0.0; 3];
+        let mut absolute = 0.0;
         for (load, target) in &ctx.generated[k] {
             let (lf, lm) = resultant(load, &ctx.nodes, &member_frames, &shells, reference);
             f = add(f, lf);
             m = add(m, lm);
+            absolute += norm(lf);
             plan.items.push(Item {
                 record: k,
                 load: load.clone(),
@@ -1221,6 +1417,7 @@ pub(crate) fn translate_loads(
                 moment: lm,
             });
         }
+        // Momento declarado: da origem para o ponto de referência.
         record.declared_moment_nm = sub(
             record.declared_moment_nm,
             cross(reference, record.declared_force_n),
@@ -1228,12 +1425,33 @@ pub(crate) fn translate_loads(
         record.distributed_force_n = f;
         record.distributed_moment_nm = m;
         record.solver_loads = ctx.generated[k].len();
-        if record.transfer == "area_tributaria" {
-            record.moment_shift_nm = sub(m, record.declared_moment_nm);
+        let expected = (
+            record.declared_force_n,
+            add(record.declared_moment_nm, record.moment_shift_nm),
+        );
+        if let Some((ef, em)) = distribution_mismatch(expected, (f, m), absolute, span)
+            && ef.max(em) > DISTRIBUTION_TOLERANCE
+        {
+            let mut entities = record.source_ids.clone();
+            entities.extend(record.target_id);
+            issues.push(issue(
+                "load_distribution_mismatch",
+                format!(
+                    "A ação '{}' ({}) foi distribuída com resultante diferente da declarada: erro relativo {ef:.3e} na força e {em:.3e} no momento (limite {DISTRIBUTION_TOLERANCE:.0e}). Nada é calculado com carga perdida ou deslocada.",
+                    record.id, record.label
+                ),
+                &entities,
+            ));
         }
     }
-    for (id, case, matching) in &traces {
-        for k in matching {
+    if !issues.is_empty() {
+        plan.records = ctx.records;
+        plan.tributary = ctx.tributary;
+        plan.items.clear();
+        return Ok(plan);
+    }
+    for trace in &traces {
+        for k in &trace.records {
             let items: Vec<Item> = plan
                 .items
                 .iter()
@@ -1241,12 +1459,12 @@ pub(crate) fn translate_loads(
                 .cloned()
                 .collect();
             for mut item in items {
-                item.case_id = case.clone();
+                item.case_id = trace.case.clone();
                 plan.items.push(item);
             }
         }
-        plan.traces.push((id.clone(), case.clone()));
     }
+    plan.traces = traces;
     components(&ctx, input, &mut plan, sources)?;
     plan.records = ctx.records;
     plan.tributary = ctx.tributary;
@@ -1442,7 +1660,8 @@ fn push_record(ctx: &mut Ctx<'_>, record: LoadRecord, loads: Vec<(solver::Load, 
     ctx.generated.push(loads);
 }
 
-fn new_record(
+/// Registro com resultante declarada nula, a preencher por quem chama.
+pub fn new_record(
     id: String,
     case: &str,
     origin: &str,
@@ -1519,7 +1738,11 @@ fn nodal_in_quad(
 
 fn find_quad(mesh: &SurfaceMesh, p: V2) -> Option<usize> {
     let size = mesh.net_area_m2.sqrt().max(1e-6);
-    (0..mesh.quads.len()).find(|q| quad_contains(&quad_local(mesh, *q), p, 1e-9 * size))
+    let tol = 1e-9 * size;
+    (0..mesh.quads.len()).find(|q| {
+        let quad = quad_local(mesh, *q);
+        boxes_overlap(bounds(&quad), (p, p), tol) && quad_contains(&quad, p, tol)
+    })
 }
 
 fn shell_point(
@@ -1534,14 +1757,44 @@ fn shell_point(
     }
 }
 
+/// Caixa envolvente (mín., máx.) de um polígono.
+fn bounds(poly: &[V2]) -> (V2, V2) {
+    poly.iter().fold(
+        ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]),
+        |(lo, hi), p| {
+            (
+                [lo[0].min(p[0]), lo[1].min(p[1])],
+                [hi[0].max(p[0]), hi[1].max(p[1])],
+            )
+        },
+    )
+}
+
+fn boxes_overlap(a: (V2, V2), b: (V2, V2), tol: f64) -> bool {
+    a.0[0] <= b.1[0] + tol
+        && b.0[0] <= a.1[0] + tol
+        && a.0[1] <= b.1[1] + tol
+        && b.0[1] <= a.1[1] + tol
+}
+
+/// Pressão uniforme na malha, em toda a área ou numa região. Falso quando
+/// um elemento parcialmente coberto não pôde receber as forças nodais.
+#[must_use]
 fn shell_area(
     mesh: &SurfaceMesh,
     region: Option<&[V2]>,
     traction: V3,
     out: &mut Vec<(solver::Load, Target)>,
-) {
+) -> bool {
+    let region_box = region.map(bounds);
+    let tol = 1e-9 * mesh.net_area_m2.sqrt().max(1e-3);
     for q in 0..mesh.quads.len() {
         let quad = quad_local(mesh, q);
+        if let Some(rb) = region_box
+            && !boxes_overlap(rb, bounds(&quad), tol)
+        {
+            continue;
+        }
         let full = quad_area(&quad);
         let (covered, centroid) = match region {
             None => (full, [0.0; 2]),
@@ -1562,14 +1815,16 @@ fn shell_area(
                 },
                 Target::Shell(mesh.shell_ids[q].clone()),
             ));
-        } else {
-            nodal_in_quad(mesh, q, centroid, scale(traction, covered), out);
+        } else if !nodal_in_quad(mesh, q, centroid, scale(traction, covered), out) {
+            return false;
         }
     }
+    true
 }
 
 /// Linha linearmente variável sobre a malha: cada trecho dentro de um
-/// elemento vira duas forças nos terços, levadas aos nós.
+/// elemento vira duas forças nos terços, levadas aos nós. Devolve a fração
+/// do segmento coberta, ou `None` se um ponto não pôde ser levado aos nós.
 fn shell_line(
     mesh: &SurfaceMesh,
     a: V2,
@@ -1577,12 +1832,18 @@ fn shell_line(
     qa: V3,
     qb: V3,
     out: &mut Vec<(solver::Load, Target)>,
-) -> f64 {
+) -> Option<f64> {
     let length = (b[0] - a[0]).hypot(b[1] - a[1]);
     let mut covered: Vec<(f64, f64)> = Vec::new();
     let mut total = 0.0;
+    let segment_box = bounds(&[a, b]);
+    let tol = 1e-9 * mesh.net_area_m2.sqrt().max(1e-3);
     for q in 0..mesh.quads.len() {
-        let quad = ccw(&quad_local(mesh, q));
+        let local = quad_local(mesh, q);
+        if !boxes_overlap(segment_box, bounds(&local), tol) {
+            continue;
+        }
+        let quad = ccw(&local);
         let Some((t0, t1)) = clip_segment_convex(a, b, &quad) else {
             continue;
         };
@@ -1611,12 +1872,14 @@ fn shell_line(
             let l = length * (p1 - p0);
             let f1 = scale(qat(p0), l / 2.0);
             let f2 = scale(qat(p1), l / 2.0);
-            let quadq = q;
-            nodal_in_quad(mesh, quadq, at(p0 + (p1 - p0) / 3.0), f1, out);
-            nodal_in_quad(mesh, quadq, at(p0 + 2.0 * (p1 - p0) / 3.0), f2, out);
+            if !nodal_in_quad(mesh, q, at(p0 + (p1 - p0) / 3.0), f1, out)
+                || !nodal_in_quad(mesh, q, at(p0 + 2.0 * (p1 - p0) / 3.0), f2, out)
+            {
+                return None;
+            }
         }
     }
-    total
+    Some(total)
 }
 
 // ---------------------------------------------------------------- barras
@@ -1873,12 +2136,39 @@ fn area_load(
     let mut out = Vec::new();
     match target {
         SurfaceTarget::Shell(mesh) => {
-            shell_area(
+            // Pressão no plano da casca não é carga de área: recusa.
+            let cosine = dot(direction, mesh.frame.normal()).abs();
+            if cosine < AREA_LOAD_IN_PLANE_COSINE {
+                ctx.issues.push(issue(
+                    "area_load_in_plane",
+                    format!(
+                        "A direção da ação '{}' está no plano da superfície '{}'; pressão paralela à casca não é transferida (use carga de linha ou pontual).",
+                        load.id, mesh.name
+                    ),
+                    &ids,
+                ));
+                return Ok(());
+            }
+            let angle = cosine.min(1.0).acos().to_degrees();
+            if angle > AREA_LOAD_OBLIQUE_WARNING_DEG {
+                ctx.warnings.push(issue(
+                    "area_load_oblique",
+                    format!(
+                        "A direção da ação '{}' faz {angle:.1}° com a normal da superfície '{}' (aviso acima de {AREA_LOAD_OBLIQUE_WARNING_DEG}°); confira se a pressão é mesmo oblíqua.",
+                        load.id, mesh.name
+                    ),
+                    &ids,
+                ));
+            }
+            if !shell_area(
                 mesh,
                 region.as_deref(),
                 scale(direction, load.pressure_pa),
                 &mut out,
-            );
+            ) {
+                not_distributed(ctx, &load.id, &ids);
+                return Ok(());
+            }
         }
         SurfaceTarget::Tributary => {
             record.transfer = "area_tributaria".into();
@@ -1889,11 +2179,56 @@ fn area_load(
             if !tributary_normal(ctx, load.surface_id, direction, &load.id) {
                 return Ok(());
             }
-            out = tributary_area(ctx, load.surface_id, &polys, load.pressure_pa, direction);
+            let result = tributary_area(ctx, load.surface_id, &polys, load.pressure_pa, direction);
+            let Some(loads) = tributary_result(ctx, &mut record, result, load.surface_id) else {
+                return Ok(());
+            };
+            out = loads;
         }
     }
     push_record(ctx, record, out);
     Ok(())
+}
+
+/// Resultado de uma distribuição tributária: sem barra para parte da carga
+/// vira recusa; com sucesso, o deslocamento de momento declarado da regra
+/// (carga levada ao eixo da viga) entra no registro.
+fn tributary_result(
+    ctx: &mut Ctx<'_>,
+    record: &mut LoadRecord,
+    result: Option<(Vec<(solver::Load, Target)>, V3)>,
+    surface_id: Uuid,
+) -> Option<Vec<(solver::Load, Target)>> {
+    match result {
+        Some((out, expected)) => {
+            record.moment_shift_nm = add(
+                record.moment_shift_nm,
+                sub(expected, record.declared_moment_nm),
+            );
+            Some(out)
+        }
+        None => {
+            ctx.issues.push(issue(
+                "tributary_load_off_member",
+                format!(
+                    "Parte da ação '{}' cai num trecho de borda sem barra da viga declarada; a carga não é perdida nem deslocada: a ação é recusada.",
+                    record.id
+                ),
+                &[surface_id],
+            ));
+            None
+        }
+    }
+}
+
+fn not_distributed(ctx: &mut Ctx<'_>, load_id: &str, ids: &[Uuid]) {
+    ctx.issues.push(issue(
+        "load_not_distributed",
+        format!(
+            "A ação '{load_id}' não pôde ser levada aos nós de um elemento da malha (ponto fora do elemento); nada é calculado com carga perdida."
+        ),
+        ids,
+    ));
 }
 
 fn tributary_normal(ctx: &mut Ctx<'_>, surface_id: Uuid, direction: V3, load_id: &str) -> bool {
@@ -1966,7 +2301,12 @@ fn point_load(
                     if !tributary_normal(ctx, *surface_id, unit_or_zero(load.force_n), &load.id) {
                         return Ok(());
                     }
-                    out = tributary_point(ctx, *surface_id, p, load.force_n);
+                    let result = tributary_point(ctx, *surface_id, p, load.force_n);
+                    let Some(loads) = tributary_result(ctx, &mut record, result, *surface_id)
+                    else {
+                        return Ok(());
+                    };
+                    out = loads;
                 }
             }
             push_record(ctx, record, out);
@@ -2101,8 +2441,12 @@ fn line_load(
             let mut out = Vec::new();
             match target {
                 SurfaceTarget::Shell(mesh) => {
-                    let covered =
-                        shell_line(mesh, a, b, load.start_n_per_m, load.end_n_per_m, &mut out);
+                    let Some(covered) =
+                        shell_line(mesh, a, b, load.start_n_per_m, load.end_n_per_m, &mut out)
+                    else {
+                        not_distributed(ctx, &load.id, &[*surface_id]);
+                        return Ok(());
+                    };
                     if (covered - 1.0).abs() > 1e-9 {
                         ctx.issues.push(issue(
                             "load_outside_mesh",
@@ -2120,7 +2464,7 @@ fn line_load(
                     if !tributary_normal(ctx, *surface_id, unit_or_zero(f), &load.id) {
                         return Ok(());
                     }
-                    out = tributary_line(
+                    let result = tributary_line(
                         ctx,
                         *surface_id,
                         a,
@@ -2128,6 +2472,11 @@ fn line_load(
                         load.start_n_per_m,
                         load.end_n_per_m,
                     );
+                    let Some(loads) = tributary_result(ctx, &mut record, result, *surface_id)
+                    else {
+                        return Ok(());
+                    };
+                    out = loads;
                 }
             }
             push_record(ctx, record, out);
@@ -2383,14 +2732,17 @@ fn wall_load(
                     for (a, b, ca, cb) in &strips_all {
                         let (pa, _) = world_to_local(&frame, base_point(*a));
                         let (pb, _) = world_to_local(&frame, base_point(*b));
-                        let covered = shell_line(
+                        let Some(covered) = shell_line(
                             mesh,
                             pa,
                             pb,
                             scale(gravity, *ca),
                             scale(gravity, *cb),
                             &mut out,
-                        );
+                        ) else {
+                            not_distributed(ctx, &load.id, &[load.wall_id, *surface_id]);
+                            return Ok(());
+                        };
                         if (covered - 1.0).abs() > 1e-9 {
                             ctx.issues.push(issue(
                                 "load_outside_mesh",
@@ -2409,18 +2761,26 @@ fn wall_load(
                     if !tributary_normal(ctx, *surface_id, gravity, &load.id) {
                         return Ok(());
                     }
+                    let mut expected = [0.0; 3];
                     for (a, b, ca, cb) in &strips_all {
                         let (pa, _) = world_to_local(&frame, base_point(*a));
                         let (pb, _) = world_to_local(&frame, base_point(*b));
-                        out.extend(tributary_line(
+                        let Some((loads, m)) = tributary_line(
                             ctx,
                             *surface_id,
                             pa,
                             pb,
                             scale(gravity, *ca),
                             scale(gravity, *cb),
-                        ));
+                        ) else {
+                            let _ = tributary_result(ctx, &mut rec, None, *surface_id);
+                            return Ok(());
+                        };
+                        out.extend(loads);
+                        expected = add(expected, m);
                     }
+                    let _ =
+                        tributary_result(ctx, &mut rec, Some((Vec::new(), expected)), *surface_id);
                 }
             }
         }
@@ -2453,7 +2813,7 @@ fn wall_load(
             let off = sub(rel, scale(m.axis, along));
             let vertical = dot(off, gravity);
             let horizontal = sub(off, scale(gravity, vertical));
-            let (half_w, half_h) = section_half_extents(m, gravity);
+            let (half_w, half_h) = crate::deductions::section_half_extents(&m.bar(), gravity);
             if norm(horizontal) > half_w + WALL_CONTACT_TOLERANCE_M
                 || vertical.abs() > half_h + WALL_CONTACT_TOLERANCE_M
             {
@@ -2504,29 +2864,6 @@ fn wall_load(
     }
     push_record(ctx, rec, out);
     Ok(())
-}
-
-/// Meias dimensões da seção: horizontal perpendicular ao eixo e ao longo da
-/// gravidade (caixa envolvente da seção retangular ou circular).
-fn section_half_extents(m: &MemberGeo, gravity: V3) -> (f64, f64) {
-    let (w, h) = match &m.shape {
-        Some(SectionShape::Rectangle { width_m, height_m })
-        | Some(SectionShape::ISection {
-            width_m, height_m, ..
-        })
-        | Some(SectionShape::Box {
-            width_m, height_m, ..
-        }) => (*width_m, *height_m),
-        Some(SectionShape::Circle { diameter_m }) => (*diameter_m, *diameter_m),
-        _ => (0.0, 0.0),
-    };
-    let horizontal = cross(m.axis, gravity);
-    let hn = norm(horizontal).max(f64::MIN_POSITIVE);
-    let hz = scale(horizontal, 1.0 / hn);
-    (
-        0.5 * (w * dot(m.local_y, hz).abs() + h * dot(m.local_z, hz).abs()),
-        0.5 * (w * dot(m.local_y, gravity).abs() + h * dot(m.local_z, gravity).abs()),
-    )
 }
 
 // ---------------------------------------------------------------- área tributária
@@ -2638,10 +2975,25 @@ fn tributary_geometry(
         {
             let (la, da) = world_to_local(&spec.frame, m.nodes[0]);
             let (lb, db) = world_to_local(&spec.frame, m.nodes[1]);
-            let _ = (da, db);
             if distance_line(la, pa, direction) <= ALIGNMENT_TOLERANCE_M
                 && distance_line(lb, pa, direction) <= ALIGNMENT_TOLERANCE_M
             {
+                // A viga deve ficar sob a laje: eixo paralelo ao plano e a
+                // seção tocando a espessura (folga declarada).
+                let (_, half_h) =
+                    crate::deductions::section_half_extents(&m.bar(), spec.frame.normal());
+                let reach = half_h + spec.thickness_m / 2.0 + WALL_CONTACT_TOLERANCE_M;
+                if (da - db).abs() > ALIGNMENT_TOLERANCE_M || da.abs() > reach || db.abs() > reach {
+                    refuse(
+                        "tributary_member_off_slab_plane",
+                        format!(
+                            "A viga '{}' da borda {edge_index} está a {:.4} m e {:.4} m do plano médio da laje '{}' (limite: meia altura da seção + meia espessura + {WALL_CONTACT_TOLERANCE_M} m, e as duas extremidades à mesma cota dentro de {ALIGNMENT_TOLERANCE_M} m).",
+                            m.label, da, db, spec.name
+                        ),
+                        &[m.id],
+                    );
+                    return Ok(());
+                }
                 if norm(m.offsets[0]) > 0.0 || norm(m.offsets[1]) > 0.0 {
                     refuse(
                         "tributary_member_with_offset",
@@ -2669,7 +3021,9 @@ fn tributary_geometry(
             .collect();
         spans.sort_by(|x, y| x.0.total_cmp(&y.0));
         let mut reach = 0.0_f64;
-        let tol = ALIGNMENT_TOLERANCE_M;
+        // Ao longo da borda a cobertura é exata: um vão sem barra perderia a
+        // carga daquela faixa.
+        let tol = GEOMETRY_EPS * length.max(1.0);
         for (a, b) in &spans {
             if *a > reach + tol {
                 break;
@@ -2680,7 +3034,7 @@ fn tributary_geometry(
             refuse(
                 "tributary_edge_not_covered",
                 format!(
-                    "A borda {edge_index} da laje '{}' não está coberta pelas barras da peça de apoio declarada (tolerância {ALIGNMENT_TOLERANCE_M} m em planta).",
+                    "A borda {edge_index} da laje '{}' não está coberta sem vãos pelas barras da peça de apoio declarada (alinhamento até {ALIGNMENT_TOLERANCE_M} m em planta; ao longo da borda, sem vão).",
                     spec.name
                 ),
                 &[support],
@@ -2693,7 +3047,6 @@ fn tributary_geometry(
     let poly = ccw(&outline);
     let mut geometry = TributaryGeometry {
         frame: spec.frame.clone(),
-        outline: poly.clone(),
         edges: Vec::new(),
     };
     let mut total = 0.0;
@@ -2753,6 +3106,31 @@ fn distance_line(p: V2, a: V2, d: V2) -> f64 {
     ((p[0] - a[0]) * d[1] - (p[1] - a[1]) * d[0]).abs()
 }
 
+/// Barra da borda que contém a posição s (m ao longo da borda) e a distância
+/// correspondente no seu trecho flexível.
+fn edge_member<'c>(
+    ctx: &'c Ctx<'_>,
+    edge: &TributaryEdgeGeometry,
+    s: f64,
+) -> Option<(&'c MemberGeo, f64)> {
+    let tol = GEOMETRY_EPS * edge.length.max(1.0);
+    for (id, s0, s1) in &edge.members {
+        let (lo, hi) = (s0.min(*s1), s0.max(*s1));
+        if s >= lo - tol && s <= hi + tol {
+            let m = ctx.members.get(id)?;
+            let distance = ((s - s0) / (s1 - s0) * m.length).clamp(0.0, m.length);
+            return Some((m, distance));
+        }
+    }
+    None
+}
+
+/// Ponto do eixo da viga de borda na posição s: onde a regra tributária põe
+/// a carga (o deslocamento de momento em relação à posição real é declarado).
+fn edge_axis_point(ctx: &Ctx<'_>, edge: &TributaryEdgeGeometry, s: f64) -> Option<V3> {
+    edge_member(ctx, edge, s).map(|(m, d)| m.point_at(d))
+}
+
 /// Leva uma força na posição s da borda à barra que a contém.
 fn edge_point(
     ctx: &Ctx<'_>,
@@ -2760,18 +3138,13 @@ fn edge_point(
     s: f64,
     force: V3,
 ) -> Option<(solver::Load, Target)> {
-    for (id, s0, s1) in &edge.members {
-        let (lo, hi) = (s0.min(*s1), s0.max(*s1));
-        if s >= lo - 1e-9 && s <= hi + 1e-9 {
-            let m = ctx.members.get(id)?;
-            let distance = (s - s0).abs() / (s1 - s0).abs() * m.length;
-            return Some(member_point(m, distance, force, [0.0; 3]));
-        }
-    }
-    None
+    let (m, distance) = edge_member(ctx, edge, s)?;
+    Some(member_point(m, distance, force, [0.0; 3]))
 }
 
 /// Faixa [a, b] da borda com intensidade linear (N/m) → barras da borda.
+/// Falso se algum trecho da faixa não tem barra (a carga seria perdida).
+#[must_use]
 fn edge_strip(
     ctx: &Ctx<'_>,
     edge: &TributaryEdgeGeometry,
@@ -2780,8 +3153,9 @@ fn edge_strip(
     qa: V3,
     qb: V3,
     out: &mut Vec<(solver::Load, Target)>,
-) {
+) -> bool {
     let q = |s: f64| add(scale(qa, (b - s) / (b - a)), scale(qb, (s - a) / (b - a)));
+    let tol = GEOMETRY_EPS * edge.length.max(1.0);
     let mut cursor = a;
     let mut members = edge.members.clone();
     members.sort_by(|x, y| x.1.min(x.2).total_cmp(&y.1.min(y.2)));
@@ -2789,13 +3163,16 @@ fn edge_strip(
         let (lo, hi) = (s0.min(*s1), s0.max(*s1));
         let from = cursor.max(lo);
         let to = b.min(hi);
-        if to - from <= 1e-12 {
+        if to <= from {
             continue;
         }
+        if from > cursor + tol {
+            return false;
+        }
         let Some(m) = ctx.members.get(id) else {
-            continue;
+            return false;
         };
-        let dist = |s: f64| (s - s0) / (s1 - s0) * m.length;
+        let dist = |s: f64| ((s - s0) / (s1 - s0) * m.length).clamp(0.0, m.length);
         out.extend(member_line(
             m,
             dist(from),
@@ -2806,19 +3183,23 @@ fn edge_strip(
         ));
         cursor = to;
     }
+    cursor >= b - tol
 }
 
+/// Pressão sobre polígonos da laje tributária. Devolve as cargas e o momento
+/// esperado em relação à origem (força de cada célula no eixo da viga, na
+/// posição s do centroide da parte da célula), ou `None` se parte da carga
+/// não tem barra.
 fn tributary_area(
     ctx: &Ctx<'_>,
     surface_id: Uuid,
     polys: &[Vec<V2>],
     pressure: f64,
     direction: V3,
-) -> Vec<(solver::Load, Target)> {
+) -> Option<(Vec<(solver::Load, Target)>, V3)> {
     let mut out = Vec::new();
-    let Some(geo) = ctx.cells.get(&surface_id) else {
-        return out;
-    };
+    let mut expected = [0.0; 3];
+    let geo = ctx.cells.get(&surface_id)?;
     for edge in &geo.edges {
         // Coordenadas da faixa: s ao longo da borda, h para dentro.
         let to_sh = |p: &V2| {
@@ -2834,8 +3215,16 @@ fn tributary_area(
             .filter(|p| p.len() >= 3)
             .map(|p| p.iter().map(to_sh).collect())
             .collect();
+        for piece in &pieces {
+            let (a, c) = area_centroid(piece);
+            if a.abs() <= 0.0 {
+                continue;
+            }
+            let force = scale(direction, pressure * a.abs());
+            expected = add(expected, cross(edge_axis_point(ctx, edge, c[0])?, force));
+        }
         for (a, b, ca, cb) in strips(&pieces) {
-            edge_strip(
+            if !edge_strip(
                 ctx,
                 edge,
                 a,
@@ -2843,11 +3232,12 @@ fn tributary_area(
                 scale(direction, pressure * ca),
                 scale(direction, pressure * cb),
                 &mut out,
-            );
+            ) {
+                return None;
+            }
         }
     }
-    let _ = &geo.outline;
-    out
+    Some((out, expected))
 }
 
 fn tributary_point(
@@ -2855,22 +3245,14 @@ fn tributary_point(
     surface_id: Uuid,
     p: V2,
     force: V3,
-) -> Vec<(solver::Load, Target)> {
-    let mut out = Vec::new();
-    let Some(geo) = ctx.cells.get(&surface_id) else {
-        return out;
-    };
-    for edge in &geo.edges {
-        if quad_contains_poly(&edge.cell, p) {
-            let s = (p[0] - edge.origin[0]) * edge.direction[0]
-                + (p[1] - edge.origin[1]) * edge.direction[1];
-            if let Some(load) = edge_point(ctx, edge, s.clamp(0.0, edge.length), force) {
-                out.push(load);
-            }
-            break;
-        }
-    }
-    out
+) -> Option<(Vec<(solver::Load, Target)>, V3)> {
+    let geo = ctx.cells.get(&surface_id)?;
+    let edge = geo.edges.iter().find(|e| quad_contains_poly(&e.cell, p))?;
+    let s =
+        (p[0] - edge.origin[0]) * edge.direction[0] + (p[1] - edge.origin[1]) * edge.direction[1];
+    let s = s.clamp(0.0, edge.length);
+    let expected = cross(edge_axis_point(ctx, edge, s)?, force);
+    Some((vec![edge_point(ctx, edge, s, force)?], expected))
 }
 
 fn quad_contains_poly(poly: &[V2], p: V2) -> bool {
@@ -2883,6 +3265,9 @@ fn quad_contains_poly(poly: &[V2], p: V2) -> bool {
     })
 }
 
+/// Linha linearmente variável sobre a laje tributária. O momento esperado é
+/// a integral exata (Simpson, produto de lineares) da carga levada ao eixo
+/// da viga, trecho a trecho entre as barras da borda.
 fn tributary_line(
     ctx: &Ctx<'_>,
     surface_id: Uuid,
@@ -2890,16 +3275,23 @@ fn tributary_line(
     b: V2,
     qa: V3,
     qb: V3,
-) -> Vec<(solver::Load, Target)> {
+) -> Option<(Vec<(solver::Load, Target)>, V3)> {
     let mut out = Vec::new();
-    let Some(geo) = ctx.cells.get(&surface_id) else {
-        return out;
-    };
+    let mut expected = [0.0; 3];
+    let geo = ctx.cells.get(&surface_id)?;
     let length = (b[0] - a[0]).hypot(b[1] - a[1]);
     let mut covered: Vec<(f64, f64)> = Vec::new();
+    let point = |u: f64| [a[0] + u * (b[0] - a[0]), a[1] + u * (b[1] - a[1])];
+    let q = |u: f64| add(scale(qa, 1.0 - u), scale(qb, u));
     for edge in &geo.edges {
         let Some((t0, t1)) = clip_segment_convex(a, b, &edge.cell) else {
             continue;
+        };
+        let s_of = |u: f64| {
+            let p = point(u);
+            ((p[0] - edge.origin[0]) * edge.direction[0]
+                + (p[1] - edge.origin[1]) * edge.direction[1])
+                .clamp(0.0, edge.length)
         };
         let mut parts = vec![(t0, t1)];
         for (c0, c1) in &covered {
@@ -2919,29 +3311,122 @@ fn tributary_line(
         }
         for (p0, p1) in parts {
             covered.push((p0, p1));
+            // Momento esperado: trechos entre as extremidades das barras.
+            let (sa, sb) = (s_of(p0), s_of(p1));
+            let mut cuts = vec![p0, p1];
+            if (sb - sa).abs() > 0.0 {
+                for (_, m0, m1) in &edge.members {
+                    for sm in [*m0, *m1] {
+                        let u = p0 + (sm - sa) / (sb - sa) * (p1 - p0);
+                        if u > p0 && u < p1 {
+                            cuts.push(u);
+                        }
+                    }
+                }
+            }
+            cuts.sort_by(f64::total_cmp);
+            for w in cuts.windows(2) {
+                let (ua, ub) = (w[0], w[1]);
+                if ub - ua <= 1e-15 {
+                    continue;
+                }
+                let um = 0.5 * (ua + ub);
+                let (m, _) = edge_member(ctx, edge, s_of(um))?;
+                let (s0, s1) = edge
+                    .members
+                    .iter()
+                    .find(|x| x.0 == m.id)
+                    .map(|x| (x.1, x.2))?;
+                // Posição no eixo da barra do trecho.
+                let at = |u: f64| m.point_at((s_of(u) - s0) / (s1 - s0) * m.length);
+                let l = length * (ub - ua);
+                let simpson = add(
+                    add(cross(at(ua), q(ua)), scale(cross(at(um), q(um)), 4.0)),
+                    cross(at(ub), q(ub)),
+                );
+                expected = add(expected, scale(simpson, l / 6.0));
+            }
             let n = MEMBER_SUBSEGMENTS;
             for k in 0..n {
                 let u0 = p0 + (p1 - p0) * k as f64 / n as f64;
                 let u1 = p0 + (p1 - p0) * (k + 1) as f64 / n as f64;
                 let l = length * (u1 - u0);
                 for (u, w) in [(u0 + (u1 - u0) / 3.0, u0), (u0 + 2.0 * (u1 - u0) / 3.0, u1)] {
-                    let q = add(scale(qa, 1.0 - w), scale(qb, w));
-                    let p = [a[0] + u * (b[0] - a[0]), a[1] + u * (b[1] - a[1])];
-                    let s = (p[0] - edge.origin[0]) * edge.direction[0]
-                        + (p[1] - edge.origin[1]) * edge.direction[1];
-                    if let Some(load) =
-                        edge_point(ctx, edge, s.clamp(0.0, edge.length), scale(q, l / 2.0))
-                    {
-                        out.push(load);
-                    }
+                    out.push(edge_point(ctx, edge, s_of(u), scale(q(w), l / 2.0))?);
                 }
             }
         }
     }
-    out
+    Some((out, expected))
 }
 
 // ---------------------------------------------------------------- peso próprio
+
+/// Barra de treliça: as forças vão aos nós (regra comum com a PRU-031: carga
+/// uniforme vira q·L/2 em cada nó); força concentrada repartida pela
+/// alavanca entre os nós. O alvo continua sendo a barra (componente).
+fn truss_nodal(m: &MemberGeo, distance: f64, force: V3) -> Vec<(solver::Load, Target)> {
+    let t = (distance / m.length).clamp(0.0, 1.0);
+    [(0usize, 1.0 - t), (1usize, t)]
+        .into_iter()
+        .filter(|(_, w)| *w > 0.0)
+        .map(|(k, w)| {
+            (
+                solver::Load::Nodal {
+                    node: m.node_ids[k].clone(),
+                    force_n: scale(force, w),
+                    moment_nm: [0.0; 3],
+                },
+                Target::Member(m.id.to_string()),
+            )
+        })
+        .collect()
+}
+
+/// Carga uniforme q (N/m, global) no trecho flexível: distribuída na barra
+/// de pórtico; q·L/2 em cada nó na treliça. Devolve as cargas e o momento
+/// declarado (em relação à origem) da regra usada.
+fn uniform_on_member(m: &MemberGeo, q: V3) -> (Vec<(solver::Load, Target)>, V3) {
+    let f = scale(q, m.length);
+    if m.truss {
+        let half = scale(f, 0.5);
+        (
+            truss_nodal(m, 0.0, half)
+                .into_iter()
+                .chain(truss_nodal(m, m.length, half))
+                .collect(),
+            add(cross(m.nodes[0], half), cross(m.nodes[1], half)),
+        )
+    } else {
+        (
+            vec![(
+                solver::Load::Distributed {
+                    member: m.id.to_string(),
+                    frame: solver::LoadFrame::Global,
+                    start_n_per_m: q,
+                    end_n_per_m: q,
+                },
+                Target::Member(m.id.to_string()),
+            )],
+            cross(scale(add(m.ends[0], m.ends[1]), 0.5), f),
+        )
+    }
+}
+
+/// Força concentrada no trecho flexível (pórtico) ou repartida aos nós
+/// (treliça), com o momento declarado da regra.
+fn point_on_member(m: &MemberGeo, distance: f64, force: V3) -> (Vec<(solver::Load, Target)>, V3) {
+    if m.truss {
+        let t = (distance / m.length).clamp(0.0, 1.0);
+        let at = add(scale(m.nodes[0], 1.0 - t), scale(m.nodes[1], t));
+        (truss_nodal(m, distance, force), cross(at, force))
+    } else {
+        (
+            vec![member_point(m, distance, force, [0.0; 3])],
+            cross(m.point_at(distance), force),
+        )
+    }
+}
 
 #[allow(clippy::too_many_lines)]
 fn self_weight(
@@ -2959,15 +3444,17 @@ fn self_weight(
         .copied()
         .chain(ctx.cells.keys().copied())
         .collect();
-    let mut represented_by_surface: BTreeMap<Uuid, Uuid> = BTreeMap::new();
-    for link in &project.model.links {
-        if shell_objects.contains(&link.physical_id)
-            && ctx.members.contains_key(&link.analytical_id)
-        {
-            represented_by_surface.insert(link.analytical_id, link.physical_id);
-        }
-    }
+    let represented_by_surface = crate::deductions::surface_represented_members(
+        project
+            .model
+            .links
+            .iter()
+            .map(|l| (l.physical_id, l.analytical_id)),
+        &shell_objects,
+        &ctx.members.keys().copied().collect(),
+    );
     // Superfícies (cascas e tributárias).
+    let mut tributary_beams: Vec<(Uuid, Uuid)> = Vec::new();
     let surface_ids: Vec<Uuid> = shell_objects.iter().copied().collect();
     for surface_id in surface_ids {
         let Some(object) = project.objects.iter().find(|o| o.id == surface_id) else {
@@ -3026,7 +3513,10 @@ fn self_weight(
             let centroid = local_to_world(&mesh.frame, [mm[0] / a, mm[1] / a]);
             rec.declared_force_n = scale(traction, a);
             rec.declared_moment_nm = cross(centroid, rec.declared_force_n);
-            shell_area(mesh, None, traction, &mut out);
+            if !shell_area(mesh, None, traction, &mut out) {
+                not_distributed(ctx, &rec.id, &[surface_id]);
+                continue;
+            }
         } else {
             // Tributária: peso pela quantidade da superfície (inclui nervuras).
             rec.transfer = "area_tributaria".into();
@@ -3040,17 +3530,16 @@ fn self_weight(
             if !tributary_normal(ctx, surface_id, g, &rec.id) {
                 continue;
             }
-            out = tributary_area(ctx, surface_id, &[outline], pressure, g);
-            // Viga de borda sob a laje: a laje conta o volume comum.
-            let edges: Vec<(usize, Vec<Uuid>)> = ctx
-                .tributary
-                .iter()
-                .filter(|t| t.surface_id == surface_id)
-                .flat_map(|t| t.edges.iter().map(|e| (e.edge, e.member_ids.clone())))
-                .collect();
-            for (_, member_ids) in edges {
-                for id in member_ids {
-                    beam_slab_overlap(ctx, id, surface_id, spec, case, g)?;
+            let result = tributary_area(ctx, surface_id, &[outline], pressure, g);
+            let Some(loads) = tributary_result(ctx, &mut rec, result, surface_id) else {
+                continue;
+            };
+            out = loads;
+            // Vigas de borda: a laje conta o volume comum (dedução depois do
+            // peso das barras, só para as que o receberam).
+            for t in ctx.tributary.iter().filter(|t| t.surface_id == surface_id) {
+                for e in &t.edges {
+                    tributary_beams.extend(e.member_ids.iter().map(|m| (*m, surface_id)));
                 }
             }
         }
@@ -3084,6 +3573,7 @@ fn self_weight(
         let mut declared_f = [0.0; 3];
         let mut declared_m = [0.0; 3];
         let mut rigid = 0.0;
+        let mut weighted = Vec::new();
         for id in member_ids {
             let m = &ctx.members[&id];
             if let Some(surface) = represented_by_surface.get(&id) {
@@ -3120,275 +3610,230 @@ fn self_weight(
                 id: material_id,
             });
             let q = scale(g, density * GRAVITY_M_S2 * area);
-            let f = scale(q, m.length);
-            declared_f = add(declared_f, f);
-            declared_m = add(declared_m, cross(scale(add(m.ends[0], m.ends[1]), 0.5), f));
-            rigid += density * GRAVITY_M_S2 * area * (norm(m.offsets[0]) + norm(m.offsets[1]));
-            out.push((
-                solver::Load::Distributed {
-                    member: id.to_string(),
-                    frame: solver::LoadFrame::Global,
-                    start_n_per_m: q,
-                    end_n_per_m: q,
-                },
-                Target::Member(id.to_string()),
-            ));
+            let (loads, moment) = uniform_on_member(m, q);
+            declared_f = add(declared_f, scale(q, m.length));
+            declared_m = add(declared_m, moment);
+            rigid += density
+                * GRAVITY_M_S2
+                * area
+                * (crate::deductions::rigid_zone_length(m.offsets[0], m.axis)
+                    + crate::deductions::rigid_zone_length(m.offsets[1], m.axis));
+            if m.truss {
+                rec.notes.push(format!(
+                    "Barra de treliça '{}': peso q·L/2 em cada nó.",
+                    m.label
+                ));
+            }
+            out.extend(loads);
+            weighted.push(id);
         }
         if rigid > 0.0 {
-            rec.notes.push(format!("Trechos rígidos (offsets) não contados pela barra: {rigid:.6e} N, pertencem à região de ligação."));
+            rec.notes.push(format!("Trechos rígidos (componente axial dos offsets) não contados pela barra: {rigid:.6e} N, pertencem à região de ligação."));
         }
         rec.declared_force_n = declared_f;
         rec.declared_moment_nm = declared_m;
+        ctx.self_weighted.extend(weighted);
         if !out.is_empty() {
             push_record(ctx, rec, out);
         }
     }
-    // Pilares declarados como apoio de casca: dedução da seção dentro da laje.
+    // Deduções pelas regras comuns, só para barras que receberam peso.
     let meshes: Vec<&SurfaceMesh> = ctx.meshes.values().copied().collect();
     for mesh in meshes {
-        column_slab_overlap(ctx, mesh, case, g)?;
-        // Barras horizontais dentro da espessura da casca: a laje conta o
-        // volume comum.
-        let Some(object) = project.objects.iter().find(|o| o.id == mesh.object_id) else {
+        column_slab_overlap(ctx, mesh, case, g);
+        let slab = crate::deductions::Slab {
+            frame: &mesh.frame,
+            thickness_m: mesh.thickness_m,
+            outline: &mesh.outline,
+            openings: &mesh.openings,
+        };
+        let ids: Vec<Uuid> = ctx.self_weighted.iter().copied().collect();
+        for id in ids {
+            beam_slab_overlap(ctx, id, mesh.object_id, &mesh.name, &slab, case, g);
+        }
+    }
+    for (id, surface_id) in tributary_beams {
+        if !ctx.self_weighted.contains(&id) {
+            continue;
+        }
+        let Some(object) = project.objects.iter().find(|o| o.id == surface_id) else {
             continue;
         };
         let Some(record) = surfaces::metadata(object).map_err(invalid_input)? else {
             continue;
         };
-        let counted: BTreeSet<Uuid> = ctx
-            .generated
+        let spec = &record.surface;
+        let outline: Vec<V2> = spec.outline.iter().map(|p| [p.x_m, p.y_m]).collect();
+        let openings: Vec<Vec<V2>> = spec
+            .openings
             .iter()
-            .flatten()
-            .filter_map(|(l, _)| match l {
-                solver::Load::Distributed { member, .. } => Uuid::parse_str(member).ok(),
-                _ => None,
-            })
+            .map(|o| o.outline.iter().map(|p| [p.x_m, p.y_m]).collect())
             .collect();
-        let ids: Vec<Uuid> = ctx
-            .members
-            .keys()
-            .copied()
-            .filter(|id| counted.contains(id))
-            .collect();
-        for id in ids {
-            beam_slab_overlap(ctx, id, mesh.object_id, &record.surface, case, g)?;
-        }
+        let slab = crate::deductions::Slab {
+            frame: &spec.frame,
+            thickness_m: spec.thickness_m,
+            outline: &outline,
+            openings: &openings,
+        };
+        beam_slab_overlap(ctx, id, surface_id, &spec.name, &slab, case, g);
     }
     Ok(())
 }
 
-fn column_slab_overlap(
+fn overlap_not_deducted(
     ctx: &mut Ctx<'_>,
-    mesh: &SurfaceMesh,
-    case: &str,
-    g: V3,
-) -> Result<(), AppError> {
-    let normal = mesh.frame.normal();
-    for (object_id, node_id) in mesh.supports.clone() {
-        let node = node_id.to_string();
-        let candidates: Vec<Uuid> = ctx
-            .members
-            .values()
-            .filter(|m| {
-                m.object_id == Some(object_id) && (m.node_ids[0] == node || m.node_ids[1] == node)
-            })
-            .map(|m| m.id)
-            .collect();
-        for id in candidates {
-            let m = &ctx.members[&id];
-            if (dot(m.axis, normal).abs() - 1.0).abs() > 1e-6 {
-                continue;
-            }
-            let Some((material_id, _, density)) = m.density.clone() else {
-                continue;
-            };
-            let Some(area) = m.area else { continue };
-            let end = usize::from(m.node_ids[1] == node);
-            let half = mesh.thickness_m / 2.0;
-            let rigid = norm(m.offsets[end]);
-            let overlap = (half - rigid).max(0.0).min(m.length);
-            if overlap <= 0.0 {
-                continue;
-            }
-            // Fração da seção dentro do material da laje.
-            let (centre, _) = world_to_local(
-                &mesh.frame,
-                ctx.nodes.get(&node).copied().unwrap_or([0.0; 3]),
-            );
-            let footprint: Option<Vec<V2>> = match &m.shape {
-                Some(SectionShape::Rectangle { width_m, height_m }) => {
-                    let y = [dot(m.local_y, mesh.frame.u), dot(m.local_y, mesh.frame.v)];
-                    let z = [dot(m.local_z, mesh.frame.u), dot(m.local_z, mesh.frame.v)];
-                    Some(
-                        [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
-                            .iter()
-                            .map(|(a, b)| {
-                                [
-                                    centre[0]
-                                        + a * width_m / 2.0 * y[0]
-                                        + b * height_m / 2.0 * z[0],
-                                    centre[1]
-                                        + a * width_m / 2.0 * y[1]
-                                        + b * height_m / 2.0 * z[1],
-                                ]
-                            })
-                            .collect(),
-                    )
-                }
-                Some(SectionShape::Circle { diameter_m }) => Some(
-                    (0..64)
-                        .map(|k| {
-                            let t = std::f64::consts::TAU * k as f64 / 64.0;
-                            [
-                                centre[0] + diameter_m / 2.0 * t.cos(),
-                                centre[1] + diameter_m / 2.0 * t.sin(),
-                            ]
-                        })
-                        .collect(),
-                ),
-                _ => None,
-            };
-            let Some(footprint) = footprint else {
-                let note = format!(
-                    "A seção do pilar '{}' não é retangular nem circular: a sobreposição com a laje '{}' não foi deduzida.",
-                    m.label, mesh.name
-                );
-                if let Some(r) = ctx.records.iter_mut().find(|r| {
-                    r.origin == "peso_proprio"
-                        && m.object_id.is_some_and(|o| r.source_ids.contains(&o))
-                }) {
-                    r.notes.push(note);
-                }
-                continue;
-            };
-            let fp = ccw(&footprint);
-            let fp_area = area_centroid(&fp).0.abs();
-            let mut inside = area_centroid(&clip_convex(&mesh.outline, &fp)).0.abs();
-            for o in &mesh.openings {
-                inside -= area_centroid(&clip_convex(o, &fp)).0.abs();
-            }
-            let fraction = (inside / fp_area).clamp(0.0, 1.0);
-            let volume = area * fraction * overlap;
-            let weight = density * GRAVITY_M_S2 * volume;
-            if weight <= 0.0 {
-                continue;
-            }
-            let distance = if end == 0 {
-                overlap / 2.0
-            } else {
-                m.length - overlap / 2.0
-            };
-            let force = scale(g, -weight);
-            let mut rec = new_record(
-                format!("deducao:{id}:{}", mesh.object_id),
-                case,
-                "deducao_sobreposicao",
-                format!("{} dentro de {}", m.label, mesh.name),
-                "barra",
-                Some(id),
-            );
-            rec.source_ids = vec![id, mesh.object_id, material_id];
-            rec.notes.push(format!("Volume comum {volume:.6e} m³ (fração da seção dentro do material {fraction:.4}, comprimento {overlap:.4} m) contado pela laje e deduzido do pilar."));
-            let point = m.point_at(distance);
-            rec.declared_force_n = force;
-            rec.declared_moment_nm = cross(point, force);
-            let load = member_point(m, distance, force, [0.0; 3]);
-            push_record(ctx, rec, vec![load]);
-        }
-    }
-    Ok(())
+    m_id: Uuid,
+    label: &str,
+    slab_id: Uuid,
+    slab: &str,
+    why: &str,
+) {
+    ctx.warnings.push(issue(
+        "overlap_not_deducted",
+        format!(
+            "O volume comum entre a barra '{label}' e a laje '{slab}' não foi deduzido ({why}); ele pode estar contado pelas duas."
+        ),
+        &[m_id, slab_id],
+    ));
 }
 
+/// Pilares ligados à casca pelos nós de apoio (de qualquer objeto, pela
+/// geometria do modelo analítico): dedução da seção dentro da laje.
+fn column_slab_overlap(ctx: &mut Ctx<'_>, mesh: &SurfaceMesh, case: &str, g: V3) {
+    let normal = mesh.frame.normal();
+    let slab = crate::deductions::Slab {
+        frame: &mesh.frame,
+        thickness_m: mesh.thickness_m,
+        outline: &mesh.outline,
+        openings: &mesh.openings,
+    };
+    let nodes: BTreeSet<String> = mesh.supports.iter().map(|(_, n)| n.to_string()).collect();
+    let candidates: Vec<(Uuid, String)> = ctx
+        .members
+        .values()
+        .filter(|m| ctx.self_weighted.contains(&m.id))
+        .flat_map(|m| {
+            m.node_ids
+                .iter()
+                .filter(|n| nodes.contains(*n))
+                .map(|n| (m.id, n.clone()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    for (id, node) in candidates {
+        let m = &ctx.members[&id];
+        // Viga no nível da laje: regra viga-laje, não a de pilar.
+        if dot(m.axis, normal).abs() <= crate::deductions::AXIS_COSINE_TOLERANCE {
+            continue;
+        }
+        let Some((material_id, _, density)) = m.density.clone() else {
+            continue;
+        };
+        let end = usize::from(m.node_ids[1] == node);
+        let position = ctx.nodes.get(&node).copied().unwrap_or(m.nodes[end]);
+        match crate::deductions::column_in_slab(&m.bar(), end, position, &slab) {
+            crate::deductions::Overlap::Volume {
+                volume_m3,
+                fraction,
+                length_m,
+                distance_m,
+            } => {
+                let force = scale(g, -density * GRAVITY_M_S2 * volume_m3);
+                let mut rec = new_record(
+                    format!("deducao:{id}:{}", mesh.object_id),
+                    case,
+                    "deducao_sobreposicao",
+                    format!("{} dentro de {}", m.label, mesh.name),
+                    "barra",
+                    Some(id),
+                );
+                rec.source_ids = vec![id, mesh.object_id, material_id];
+                rec.notes.push(format!("Volume comum {volume_m3:.6e} m³ (fração da seção dentro do material {fraction:.4}, comprimento {length_m:.4} m) contado pela laje e deduzido do pilar."));
+                let (loads, moment) = point_on_member(m, distance_m, force);
+                rec.declared_force_n = force;
+                rec.declared_moment_nm = moment;
+                push_record(ctx, rec, loads);
+            }
+            crate::deductions::Overlap::None => {}
+            crate::deductions::Overlap::Inclined => {
+                let label = m.label.clone();
+                overlap_not_deducted(
+                    ctx,
+                    id,
+                    &label,
+                    mesh.object_id,
+                    &mesh.name,
+                    "barra inclinada em relação à laje: a regra pilar-laje exige eixo normal à laje",
+                );
+            }
+            crate::deductions::Overlap::UnknownShape => {
+                let label = m.label.clone();
+                overlap_not_deducted(
+                    ctx,
+                    id,
+                    &label,
+                    mesh.object_id,
+                    &mesh.name,
+                    "seção sem contorno retangular ou circular conhecido",
+                );
+            }
+        }
+    }
+}
+
+/// Viga com eixo no plano da laje (casca ou tributária): dedução do volume
+/// comum, uniforme no trecho flexível.
 fn beam_slab_overlap(
     ctx: &mut Ctx<'_>,
     id: Uuid,
     surface_id: Uuid,
-    spec: &surfaces::SurfaceSpec,
+    surface_name: &str,
+    slab: &crate::deductions::Slab<'_>,
     case: &str,
     g: V3,
-) -> Result<(), AppError> {
+) {
     let Some(m) = ctx.members.get(&id) else {
-        return Ok(());
+        return;
     };
     let Some((material_id, _, density)) = m.density.clone() else {
-        return Ok(());
+        return;
     };
-    if !matches!(&m.shape, Some(SectionShape::Rectangle { .. })) {
-        // Sem contorno retangular conhecido a sobreposição não é deduzida;
-        // fica registrada como pendência na própria ação de peso próprio.
-        let note = format!(
-            "A seção da barra '{}' não é retangular: a sobreposição com a laje '{}' não foi deduzida.",
-            m.label, spec.name
-        );
-        if let Some(r) = ctx.records.iter_mut().find(|r| {
-            r.origin == "peso_proprio" && m.object_id.is_some_and(|o| r.source_ids.contains(&o))
-        }) {
-            r.notes.push(note);
+    match crate::deductions::beam_in_slab(&m.bar(), slab, g) {
+        crate::deductions::Overlap::Volume {
+            volume_m3,
+            fraction,
+            length_m,
+            ..
+        } => {
+            let q = scale(g, -density * GRAVITY_M_S2 * volume_m3 / m.length);
+            let mut rec = new_record(
+                format!("deducao:{id}:{surface_id}"),
+                case,
+                "deducao_sobreposicao",
+                format!("{} sob {}", m.label, surface_name),
+                "barra",
+                Some(id),
+            );
+            rec.source_ids = vec![id, surface_id, material_id];
+            rec.notes.push(format!("Volume comum {volume_m3:.6e} m³ (fração em planta da seção dentro do material {fraction:.4}, altura comum {length_m:.4} m) contado pela laje e deduzido da viga, uniforme no trecho flexível."));
+            let (loads, moment) = uniform_on_member(m, q);
+            rec.declared_force_n = scale(q, m.length);
+            rec.declared_moment_nm = moment;
+            push_record(ctx, rec, loads);
         }
-        return Ok(());
+        crate::deductions::Overlap::UnknownShape => {
+            let label = m.label.clone();
+            overlap_not_deducted(
+                ctx,
+                id,
+                &label,
+                surface_id,
+                surface_name,
+                "seção da viga sem contorno retangular conhecido",
+            );
+        }
+        crate::deductions::Overlap::None | crate::deductions::Overlap::Inclined => {}
     }
-    if dot(m.axis, spec.frame.normal()).abs() > 1.0e-6 {
-        return Ok(());
-    }
-    let (half_w, half_h) = section_half_extents(m, g);
-    // Faixa vertical comum (ao longo da normal da laje).
-    let (_, d0) = world_to_local(&spec.frame, m.ends[0]);
-    let t = spec.thickness_m;
-    let h_ov = ((d0 + half_h).min(t / 2.0) - (d0 - half_h).max(-t / 2.0)).max(0.0);
-    if h_ov <= 0.0 {
-        return Ok(());
-    }
-    let (a, _) = world_to_local(&spec.frame, m.ends[0]);
-    let (b, _) = world_to_local(&spec.frame, m.ends[1]);
-    let d = [b[0] - a[0], b[1] - a[1]];
-    let l = d[0].hypot(d[1]);
-    let p = [-d[1] / l * half_w, d[0] / l * half_w];
-    let rect = ccw(&[
-        [a[0] - p[0], a[1] - p[1]],
-        [b[0] - p[0], b[1] - p[1]],
-        [b[0] + p[0], b[1] + p[1]],
-        [a[0] + p[0], a[1] + p[1]],
-    ]);
-    let outline: Vec<V2> = spec
-        .outline
-        .iter()
-        .map(|q| [q.x_m, q.y_m])
-        .collect::<Vec<_>>();
-    let mut inside = area_centroid(&clip_convex(&outline, &rect)).0.abs();
-    for o in &spec.openings {
-        let ring: Vec<V2> = o.outline.iter().map(|q| [q.x_m, q.y_m]).collect();
-        inside -= area_centroid(&clip_convex(&ring, &rect)).0.abs();
-    }
-    let inside = inside.max(0.0);
-    let volume = inside * h_ov;
-    let weight = density * GRAVITY_M_S2 * volume;
-    if weight <= 0.0 {
-        return Ok(());
-    }
-    let q = scale(g, -weight / m.length);
-    let mut rec = new_record(
-        format!("deducao:{id}:{surface_id}"),
-        case,
-        "deducao_sobreposicao",
-        format!("{} sob {}", m.label, spec.name),
-        "barra",
-        Some(id),
-    );
-    rec.source_ids = vec![id, surface_id, material_id];
-    rec.notes.push(format!("Volume comum {volume:.6e} m³ (área em planta {inside:.6} m² × altura comum {h_ov:.4} m) contado pela laje e deduzido da viga, uniforme no trecho flexível."));
-    rec.declared_force_n = scale(q, m.length);
-    rec.declared_moment_nm = cross(scale(add(m.ends[0], m.ends[1]), 0.5), rec.declared_force_n);
-    let load = (
-        solver::Load::Distributed {
-            member: id.to_string(),
-            frame: solver::LoadFrame::Global,
-            start_n_per_m: q,
-            end_n_per_m: q,
-        },
-        Target::Member(id.to_string()),
-    );
-    push_record(ctx, rec, vec![load]);
-    Ok(())
 }
 
 // ---------------------------------------------------------------- diagnóstico
@@ -3435,5 +3880,40 @@ fn member_nodes_on_surfaces(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A1: carga perdida (nada distribuído) ou deslocada 1 mm é acusada pela
+    /// resultante declarada; distribuição exata e ação sem carga não.
+    #[test]
+    fn lost_or_moved_load_is_caught_by_the_declared_resultant() {
+        let f = [0.0, 0.0, -7000.0];
+        let p = [0.0005, 0.0001, 0.0];
+        let declared = (f, cross(p, f));
+        let (ef, _) = distribution_mismatch(declared, ([0.0; 3], [0.0; 3]), 0.0, 4.0).unwrap();
+        assert!(ef > DISTRIBUTION_TOLERANCE);
+        let moved = [0.0015, 0.0001, 0.0];
+        let (ef, em) = distribution_mismatch(declared, (f, cross(moved, f)), 7000.0, 4.0).unwrap();
+        assert!(ef <= DISTRIBUTION_TOLERANCE && em > DISTRIBUTION_TOLERANCE);
+        let (ef, em) = distribution_mismatch(declared, declared, 7000.0, 4.0).unwrap();
+        assert!(ef == 0.0 && em == 0.0);
+        assert!(
+            distribution_mismatch(([0.0; 3], [0.0; 3]), ([0.0; 3], [0.0; 3]), 0.0, 4.0).is_none()
+        );
+    }
+
+    #[test]
+    fn identifiers_follow_the_published_limits() {
+        assert!(valid_id(&"a".repeat(MAX_ID_CHARS), false));
+        assert!(!valid_id(&"a".repeat(MAX_ID_CHARS + 1), false));
+        let deduction = format!("deducao:{}:{}", Uuid::nil(), Uuid::nil());
+        assert_eq!(deduction.len(), 81);
+        assert!(valid_id(&deduction, true));
+        assert!(!valid_id(&deduction, false));
+        assert!(!valid_id(&"a".repeat(MAX_TRACE_ID_CHARS + 1), true));
     }
 }

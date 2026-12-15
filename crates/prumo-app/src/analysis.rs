@@ -271,10 +271,26 @@ fn validate_request_limits(options: &LinearAnalysisOptions, issues: &mut Vec<Tra
     }
 }
 
-/// Como [`translate`], consultando o cancelamento durante a geração de malha.
+/// Como [`translate`], consultando o cancelamento durante a geração de malha
+/// e a tradução das cargas.
 pub fn translate_with_cancel(
     project: &Project,
     options: &LinearAnalysisOptions,
+    cancel: &AtomicBool,
+) -> Result<Translation, AppError> {
+    translate_with_resolved_loads(project, options, Vec::new(), cancel)
+}
+
+/// Ponto de entrada para ações já resolvidas por quem chama (contrato da
+/// PRU-031): cada [`crate::loads::ResolvedLoad`] traz a resultante declarada
+/// e as cargas do motor; passa pela mesma conferência declarada contra
+/// distribuída ([`crate::loads::DISTRIBUTION_TOLERANCE`]), pelos casos por
+/// identificador e pelo livro, junto com as ações nodais do modelo e as do
+/// pedido.
+pub fn translate_with_resolved_loads(
+    project: &Project,
+    options: &LinearAnalysisOptions,
+    extra: Vec<crate::loads::ResolvedLoad>,
     cancel: &AtomicBool,
 ) -> Result<Translation, AppError> {
     let mut issues = Vec::new();
@@ -582,17 +598,45 @@ pub fn translate_with_cancel(
         });
     }
 
-    let mut loads = Vec::new();
+    // Ações nodais do modelo: entram como ações resolvidas, pelo mesmo
+    // caminho de conferência e do livro que as ações do pedido (PRU-025).
+    let positions: BTreeMap<String, [f64; 3]> =
+        nodes.iter().map(|n| (n.id.clone(), n.position_m)).collect();
+    let mut resolved = Vec::new();
     for action in &project.model.actions {
         sources.insert(key(SourceKind::Action, action.id));
         let (force_n, moment_nm) =
             force_and_couple_in_engineering(project, action).map_err(invalid_input)?;
-        loads.push(solver::Load::Nodal {
-            node: action.application_node_id.to_string(),
-            force_n,
-            moment_nm,
+        let node = action.application_node_id.to_string();
+        let p = positions.get(&node).copied().unwrap_or([0.0; 3]);
+        let mut record = crate::loads::new_record(
+            action.id.to_string(),
+            ACTIONS_CASE_ID,
+            "acao_nodal",
+            action.name.clone(),
+            "no",
+            Some(action.application_node_id),
+        );
+        record.source_ids = vec![action.id];
+        record.declared_force_n = force_n;
+        record.declared_moment_nm = [
+            p[1] * force_n[2] - p[2] * force_n[1] + moment_nm[0],
+            p[2] * force_n[0] - p[0] * force_n[2] + moment_nm[1],
+            p[0] * force_n[1] - p[1] * force_n[0] + moment_nm[2],
+        ];
+        resolved.push(crate::loads::ResolvedLoad {
+            record,
+            loads: vec![(
+                solver::Load::Nodal {
+                    node: node.clone(),
+                    force_n,
+                    moment_nm,
+                },
+                crate::loads::Target::Node(node),
+            )],
         });
     }
+    resolved.extend(extra);
     nodes.extend(surface_translation.nodes);
     coupling.rigid_links.extend(surface_translation.links);
     let settings = solver::SolverSettings {
@@ -609,7 +653,7 @@ pub fn translate_with_cancel(
         supports,
         load_cases: vec![solver::LoadCase {
             id: ACTIONS_CASE_ID.into(),
-            loads,
+            loads: Vec::new(),
         }],
         settings,
         shells: surface_translation.shells,
@@ -618,10 +662,12 @@ pub fn translate_with_cancel(
     let plan = crate::loads::translate_loads(
         project,
         &options.loads,
+        resolved,
         &mut input,
         &surface_translation.meshes,
         &mut sources,
         &mut issues,
+        cancel,
     )?;
     Ok(Translation {
         input,
@@ -837,7 +883,11 @@ pub(crate) fn summary(
     result: &solver::AnalysisResult,
     result_sha256: &str,
     input: &solver::AnalysisInput,
+    ledger: Option<&crate::ledger::LoadBalanceReport>,
 ) -> InspectionPayload {
+    let ledger_sha256 = ledger
+        .and_then(|l| serde_json::to_vec(l).ok())
+        .map(|bytes| hash_bytes(&bytes));
     let solved = result.status == solver::AnalysisStatus::Solved;
     InspectionPayload::LinearAnalysis {
         result_sha256: result_sha256.into(),
@@ -865,6 +915,12 @@ pub(crate) fn summary(
         }),
         condition_estimate: result.condition_estimate,
         shell_elements: input.shells.len(),
+        load_balance: ledger.zip(ledger_sha256).map(|(l, sha256)| {
+            Box::new(prumo_domain::dependencies::LoadBalanceStamp {
+                status: l.status.clone(),
+                sha256,
+            })
+        }),
     }
 }
 
@@ -941,8 +997,19 @@ impl ProjectService {
         let result = run_worker(&worker, &translation.input, cancel, self.solver_limits)?;
         let result_sha256 = hash_bytes(&serde_json::to_vec(&result)?);
         report.status = status_name(result.status);
+        // Livro antes do registro: o resumo persistido guarda o seu estado e
+        // o seu hash.
+        report.load_balance = translation
+            .loads
+            .as_ref()
+            .map(|plan| crate::ledger::build(&translation.input, plan, Some(&result)));
         if self.grant.allows(AccessScope::Model) && self.access == AccessMode::ReadWrite {
-            let payload = summary(&result, &result_sha256, &translation.input);
+            let payload = summary(
+                &result,
+                &result_sha256,
+                &translation.input,
+                report.load_balance.as_ref(),
+            );
             let request = serde_json::json!({
                 "operation": "analysis.linear",
                 "input_sha256": result.input_sha256,
@@ -969,10 +1036,6 @@ impl ProjectService {
                 "Sessão sem escopo de modelo: o resumo não foi registrado no grafo de dependências; a atualidade é conferida pelo snapshot.".into(),
             );
         }
-        report.load_balance = translation
-            .loads
-            .as_ref()
-            .map(|plan| crate::ledger::build(&translation.input, plan, Some(&result)));
         report.result_sha256 = Some(result_sha256);
         report.result = Some(result);
         self.store_last(&report);

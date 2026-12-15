@@ -832,6 +832,12 @@ struct Tributary {
 /// Laje 4 x 6 m, 0,10 m, não modelada como casca: as quatro bordas apoiam em
 /// vigas 0,3 x 0,3 m pelo eixo da borda, com os cantos apoiados.
 fn build_tributary(host: &ProjectService, opening: bool) -> Tributary {
+    build_tributary_with(host, opening, 0.0, H)
+}
+
+/// Como [`build_tributary`], com o primeiro nó da viga V1 deslocado `gap`
+/// metros ao longo da borda e as vigas na cota `beam_z`.
+fn build_tributary_with(host: &ProjectService, opening: bool, gap: f64, beam_z: f64) -> Tributary {
     host.create("Laje sobre vigas", prumo_domain::LengthUnit::Metre)
         .unwrap();
     let mat = material(host, "Concreto de ensaio", RHO_CONCRETE);
@@ -843,14 +849,14 @@ fn build_tributary(host: &ProjectService, opening: bool) -> Tributary {
         let a = pts[k];
         let b = pts[(k + 1) % 4];
         let start = if k == 0 {
-            coords([a[0], a[1], H])
+            coords([a[0] + gap, a[1], beam_z])
         } else {
             at_node(corners[k])
         };
         let end = if k == 3 {
             at_node(corners[0])
         } else {
-            coords([b[0], b[1], H])
+            coords([b[0], b[1], beam_z])
         };
         let (obj, m, s, e) = member(host, &format!("V{}", k + 1), "beam", start, end, mat, sec);
         if k == 0 {
@@ -1605,4 +1611,705 @@ fn client_rechecks_transferred_and_traced_cases_from_the_input() {
                 <= 1e-9 * f * 8.0
         );
     }
+}
+
+// ------------------------------------------------------------------ revisão independente
+
+fn codes(report: &LinearAnalysisReport) -> Vec<String> {
+    report
+        .translation_issues
+        .iter()
+        .map(|i| i.code.clone())
+        .collect()
+}
+
+fn near(a: [f64; 3], b: [f64; 3], tol: f64) -> bool {
+    norm([a[0] - b[0], a[1] - b[1], a[2] - b[2]]) <= tol
+}
+
+/// A1: borda tributária com o primeiro nó da viga 0,9 mm depois do canto e
+/// carga pontual a 0,5 mm do canto. Antes a faixa sem barra e a carga eram
+/// perdidas e o livro fechava; agora a laje é recusada antes do cálculo.
+#[test]
+fn tributary_edge_gap_is_refused_instead_of_losing_load() {
+    let directory = tempfile::tempdir().unwrap();
+    let host = service(&directory);
+    let t = build_tributary_with(&host, false, 0.0009, H);
+    let loads = LoadModelOptions {
+        self_weight: Some(SelfWeightOptions::default()),
+        point_loads: vec![PointLoad {
+            id: "maquina".into(),
+            case_id: "equipamentos".into(),
+            origin: "equipamento".into(),
+            target: PointTarget::Surface {
+                surface_id: t.slab,
+                point: lp(0.0005, 0.0001),
+            },
+            force_n: [0.0, 0.0, -7000.0],
+        }],
+        tributary_surfaces: vec![t.slab],
+        ..LoadModelOptions::default()
+    };
+    let report = run(
+        &host,
+        LinearAnalysisOptions {
+            loads,
+            ..LinearAnalysisOptions::default()
+        },
+    );
+    assert_eq!(report.status, "refused_by_translation");
+    assert!(
+        codes(&report).contains(&"tributary_edge_not_covered".to_string()),
+        "{:?}",
+        codes(&report)
+    );
+    assert!(report.load_balance.is_none());
+}
+
+/// Baixo: viga de borda 1 m abaixo da laje tributária é recusada.
+#[test]
+fn tributary_beam_off_the_slab_plane_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let host = service(&directory);
+    let t = build_tributary_with(&host, false, 0.0, H - 1.0);
+    let report = run(
+        &host,
+        LinearAnalysisOptions {
+            loads: LoadModelOptions {
+                tributary_surfaces: vec![t.slab],
+                ..LoadModelOptions::default()
+            },
+            ..LinearAnalysisOptions::default()
+        },
+    );
+    assert_eq!(report.status, "refused_by_translation");
+    assert!(
+        codes(&report).contains(&"tributary_member_off_slab_plane".to_string()),
+        "{:?}",
+        codes(&report)
+    );
+}
+
+/// A2: repetições recusadas (laje tributária duas vezes; a mesma parede em
+/// duas cargas, inclusive com alvos diferentes).
+#[test]
+fn repeated_tributary_surface_or_wall_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let host = service(&directory);
+    let t = build_tributary(&host, false);
+    let report = run(
+        &host,
+        LinearAnalysisOptions {
+            loads: LoadModelOptions {
+                self_weight: Some(SelfWeightOptions::default()),
+                tributary_surfaces: vec![t.slab, t.slab],
+                ..LoadModelOptions::default()
+            },
+            ..LinearAnalysisOptions::default()
+        },
+    );
+    assert_eq!(report.status, "refused_by_translation");
+    assert!(codes(&report).contains(&"duplicate_tributary_surface".to_string()));
+
+    let directory = tempfile::tempdir().unwrap();
+    let host = service(&directory);
+    let floor = build_floor(&host, true);
+    let mut loads = floor_loads(&floor);
+    let mut again = loads.wall_loads[0].clone();
+    again.id = "parede_de_novo".into();
+    again.target = WallTarget::Member {
+        member_id: floor.columns[0].1,
+    };
+    loads.wall_loads.push(again);
+    let report = run(
+        &host,
+        LinearAnalysisOptions {
+            surfaces: mesh(0.5),
+            loads,
+            ..LinearAnalysisOptions::default()
+        },
+    );
+    assert_eq!(report.status, "refused_by_translation");
+    assert!(
+        codes(&report).contains(&"duplicate_wall_load".to_string()),
+        "{:?}",
+        codes(&report)
+    );
+}
+
+/// Laje 4 × 4 m sobre quatro pilares de canto (apoios declarados).
+fn corner_slab(host: &ProjectService, name: &str) -> (Uuid, Uuid, Uuid, Vec<Uuid>) {
+    host.create(name, prumo_domain::LengthUnit::Metre).unwrap();
+    let mat = material(host, "Concreto de ensaio", RHO_CONCRETE);
+    let sec = section(host, SIDE, SIDE);
+    let pts = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]];
+    let mut columns = Vec::new();
+    for (k, c) in pts.iter().enumerate() {
+        let (obj, _, base, _) = member(
+            host,
+            &format!("P{k}"),
+            "column",
+            coords([c[0], c[1], 0.0]),
+            coords([c[0], c[1], H]),
+            mat,
+            sec,
+        );
+        support(host, base, fixed());
+        columns.push(obj);
+    }
+    let surface = json!({"name":"Laje","role":"analytical_source","material_id":mat,
+        "frame":{"origin_m":[0.0,0.0,H],"u":[1.0,0.0,0.0],"v":[0.0,1.0,0.0]},"kind":{"kind":"solid_slab"},
+        "outline":pts.iter().map(|c| json!({"x_m":c[0],"y_m":c[1]})).collect::<Vec<_>>(),
+        "openings":[],"thickness_m":T,"regions":[],
+        "supports":columns.iter().zip(&pts).map(|(id, c)| json!({"object_id":id,"point":{"x_m":c[0],"y_m":c[1]}})).collect::<Vec<_>>(),
+        "edge_conditions":[]});
+    let project = edit(
+        host,
+        json!({"edit":"edit_surfaces","command":{"action":"create","surface":surface}}),
+    );
+    let slab = project
+        .objects
+        .iter()
+        .find(|o| o.name == "Laje")
+        .unwrap()
+        .id;
+    (slab, mat, sec, columns)
+}
+
+/// A3: pressão vertical numa parede analítica vertical (no plano da casca)
+/// é recusada; pressão oblíqua na laje é transferida com aviso.
+#[test]
+fn area_load_in_the_shell_plane_is_refused_and_oblique_is_warned() {
+    let directory = tempfile::tempdir().unwrap();
+    let host = service(&directory);
+    let (_, mat, _, _) = corner_slab(&host, "Parede analítica");
+    let wall = json!({"name":"Parede","role":"analytical_source","material_id":mat,
+        "frame":{"origin_m":[0.0,0.0,0.0],"u":[1.0,0.0,0.0],"v":[0.0,0.0,1.0]},"kind":{"kind":"panel"},
+        "outline":[{"x_m":0.5,"y_m":0.5},{"x_m":3.5,"y_m":0.5},{"x_m":3.5,"y_m":2.5},{"x_m":0.5,"y_m":2.5}],
+        "openings":[],"thickness_m":0.15,"regions":[],"supports":[],"edge_conditions":[]});
+    let project = edit(
+        &host,
+        json!({"edit":"edit_surfaces","command":{"action":"create","surface":wall}}),
+    );
+    let wall = project
+        .objects
+        .iter()
+        .find(|o| o.name == "Parede")
+        .unwrap()
+        .id;
+    let area = |id: &str, surface: Uuid, direction: [f64; 3]| AreaLoad {
+        id: id.into(),
+        case_id: "sobrecarga".into(),
+        origin: "uso".into(),
+        surface_id: surface,
+        pressure_pa: 2000.0,
+        direction,
+        region: None,
+    };
+    let report = run(
+        &host,
+        LinearAnalysisOptions {
+            surfaces: mesh(1.0),
+            loads: LoadModelOptions {
+                area_loads: vec![area("na_parede", wall, [0.0, 0.0, -1.0])],
+                ..LoadModelOptions::default()
+            },
+            ..LinearAnalysisOptions::default()
+        },
+    );
+    assert_eq!(report.status, "refused_by_translation");
+    let refusal = report
+        .translation_issues
+        .iter()
+        .find(|i| i.code == "area_load_in_plane")
+        .expect("pressão no plano recusada");
+    assert_eq!(refusal.entity_ids, vec![wall]);
+
+    // Outro projeto, sem a parede: pressão a 45° da normal da laje.
+    let s = 0.5_f64.sqrt();
+    let directory = tempfile::tempdir().unwrap();
+    let host = service(&directory);
+    let (slab, _, _, _) = corner_slab(&host, "Pressão oblíqua");
+    let report = run(
+        &host,
+        LinearAnalysisOptions {
+            surfaces: mesh(1.0),
+            loads: LoadModelOptions {
+                area_loads: vec![area("obliqua", slab, [s, 0.0, -s])],
+                ..LoadModelOptions::default()
+            },
+            ..LinearAnalysisOptions::default()
+        },
+    );
+    assert_eq!(report.status, "solved", "{:?}", codes(&report));
+    assert!(
+        report
+            .translation_warnings
+            .iter()
+            .any(|w| w.code == "area_load_oblique")
+    );
+    let ledger = report.load_balance.as_ref().unwrap();
+    assert_eq!(ledger.status, "closed", "{}", diagnose(ledger));
+    let applied = case_of(ledger, "sobrecarga").applied_force_n;
+    assert!(near(
+        applied,
+        [2000.0 * 16.0 * s, 0.0, -2000.0 * 16.0 * s],
+        1e-6 * 32000.0
+    ));
+}
+
+/// M1: peso próprio de treliça vai aos nós (q·L/2 em cada um); antes o motor
+/// recusava a análise inteira (truss_transverse_load).
+#[test]
+fn truss_self_weight_goes_to_the_nodes_and_matches_statics() {
+    let directory = tempfile::tempdir().unwrap();
+    let host = service(&directory);
+    host.create("Treliça", prumo_domain::LengthUnit::Metre)
+        .unwrap();
+    let mat = material(&host, "Aço de ensaio", 7850.0);
+    let sec = section(&host, 0.05, 0.05);
+    let (_, ab, a, b) = member(
+        &host,
+        "AB",
+        "truss_bar",
+        coords([0.0, 0.0, 0.0]),
+        coords([4.0, 0.0, 0.0]),
+        mat,
+        sec,
+    );
+    let (_, _, _, c) = member(
+        &host,
+        "AC",
+        "truss_bar",
+        at_node(a),
+        coords([2.0, 0.0, 3.0]),
+        mat,
+        sec,
+    );
+    member(&host, "CB", "truss_bar", at_node(c), at_node(b), mat, sec);
+    support(
+        &host,
+        a,
+        conditions([true, true, true, false, false, false], None),
+    );
+    support(
+        &host,
+        b,
+        conditions([false, true, true, false, false, false], None),
+    );
+    support(
+        &host,
+        c,
+        conditions([false, true, false, false, false, false], None),
+    );
+    let report = run(
+        &host,
+        LinearAnalysisOptions {
+            loads: LoadModelOptions {
+                self_weight: Some(SelfWeightOptions::default()),
+                trace: vec![],
+                ..LoadModelOptions::default()
+            },
+            ..LinearAnalysisOptions::default()
+        },
+    );
+    assert_eq!(report.status, "solved", "{:?}", codes(&report));
+    let ledger = report.load_balance.as_ref().unwrap();
+    assert_eq!(ledger.status, "closed", "{}", diagnose(ledger));
+    // Estática à mão: W = ρ·g·A·L; R_B = Σ W·x_meio / 4.
+    let q = 7850.0 * G * 0.05 * 0.05;
+    let (w1, w2, w3) = (q * 4.0, q * 13.0_f64.sqrt(), q * 13.0_f64.sqrt());
+    let rb = (w1 * 2.0 + w2 * 1.0 + w3 * 3.0) / 4.0;
+    let ra = w1 + w2 + w3 - rb;
+    assert!(close(reaction_z(&report, "peso_proprio", b), rb, TOL));
+    assert!(close(reaction_z(&report, "peso_proprio", a), ra, TOL));
+    let record = ledger
+        .records
+        .iter()
+        .find(|r| r.origin == "peso_proprio")
+        .unwrap();
+    assert!(record.notes.iter().any(|n| n.contains("q·L/2")));
+    let _ = ab;
+}
+
+/// M2: pilar de cima (outro objeto, não declarado como apoio) ligado pelo
+/// nó de apoio também deduz a parte dentro da laje; escora inclinada no nó
+/// de apoio não é deduzida e gera aviso com código e entidade.
+#[test]
+fn column_above_the_slab_is_deducted_and_inclined_strut_is_warned() {
+    let directory = tempfile::tempdir().unwrap();
+    let host = service(&directory);
+    let (slab, mat, sec, _) = corner_slab(&host, "Pilar contínuo");
+    let project = host.read().unwrap();
+    let p0_top = find_node(&project, [0.0, 0.0, H]);
+    let p2_top = find_node(&project, [4.0, 4.0, H]);
+    member(
+        &host,
+        "P0 superior",
+        "column",
+        at_node(p0_top),
+        coords([0.0, 0.0, 2.0 * H]),
+        mat,
+        sec,
+    );
+    let (_, strut, _, base) = member(
+        &host,
+        "Escora",
+        "column",
+        at_node(p2_top),
+        coords([3.0, 3.0, 0.0]),
+        mat,
+        sec,
+    );
+    support(&host, base, fixed());
+    let report = run(
+        &host,
+        LinearAnalysisOptions {
+            surfaces: mesh(1.0),
+            loads: LoadModelOptions {
+                self_weight: Some(SelfWeightOptions::default()),
+                ..LoadModelOptions::default()
+            },
+            ..LinearAnalysisOptions::default()
+        },
+    );
+    assert_eq!(report.status, "solved", "{:?}", codes(&report));
+    let warning = report
+        .translation_warnings
+        .iter()
+        .find(|w| w.code == "overlap_not_deducted")
+        .expect("escora inclinada avisada");
+    assert!(warning.entity_ids.contains(&strut) && warning.entity_ids.contains(&slab));
+    let ledger = report.load_balance.as_ref().unwrap();
+    assert_eq!(ledger.status, "closed", "{}", diagnose(ledger));
+    let total = -case_of(ledger, "peso_proprio").applied_force_n[2];
+    let a = SIDE * SIDE;
+    let expected = RHO_CONCRETE
+        * G
+        * (T * 16.0 + 5.0 * a * H + a * 11.0_f64.sqrt() - 5.0 * 0.25 * a * T / 2.0);
+    assert!(close(total, expected, TOL), "{total} contra {expected}");
+}
+
+/// M3: caso autoequilibrado (pares opostos) fecha pela soma dos módulos;
+/// caso sem carga tem estado `no_load`, nunca `closed`.
+#[test]
+fn self_equilibrated_case_closes_and_empty_case_is_not_closed() {
+    let directory = tempfile::tempdir().unwrap();
+    let host = service(&directory);
+    host.create("Autoequilibrado", prumo_domain::LengthUnit::Metre)
+        .unwrap();
+    let mat = material(&host, "Concreto de ensaio", RHO_CONCRETE);
+    let sec = section(&host, SIDE, SIDE);
+    let (_, beam, a, b) = member(
+        &host,
+        "V",
+        "beam",
+        coords([0.0, 0.0, 0.0]),
+        coords([4.0, 0.0, 0.0]),
+        mat,
+        sec,
+    );
+    support(
+        &host,
+        a,
+        conditions([true, true, true, true, false, false], None),
+    );
+    support(
+        &host,
+        b,
+        conditions([false, true, true, false, false, false], None),
+    );
+    let pair = |id: &str, d: f64, fx: f64| PointLoad {
+        id: id.into(),
+        case_id: "par".into(),
+        origin: "par".into(),
+        target: PointTarget::Member {
+            member_id: beam,
+            distance_m: d,
+            eccentricity_m: [0.0; 3],
+        },
+        force_n: [fx, 0.0, 0.0],
+    };
+    let report = run(
+        &host,
+        LinearAnalysisOptions {
+            loads: LoadModelOptions {
+                point_loads: vec![pair("tracao", 3.0, 5000.0), pair("oposta", 1.0, -5000.0)],
+                ..LoadModelOptions::default()
+            },
+            ..LinearAnalysisOptions::default()
+        },
+    );
+    assert_eq!(report.status, "solved", "{:?}", codes(&report));
+    let ledger = report.load_balance.as_ref().unwrap();
+    let par = case_of(ledger, "par");
+    assert_eq!(par.status, "closed", "{}", diagnose(ledger));
+    assert!(par.scale_force_n >= 10_000.0);
+    assert!(norm(par.reactions_force_n) <= 1e-6 * 10_000.0);
+    let acoes = case_of(ledger, "acoes");
+    assert_eq!(acoes.status, "no_load");
+    assert!(!acoes.passed);
+    assert_eq!(ledger.status, "closed");
+
+    let report = run(&host, LinearAnalysisOptions::default());
+    assert_eq!(report.status, "solved");
+    assert_eq!(report.load_balance.as_ref().unwrap().status, "no_load");
+}
+
+/// M4: ação nodal e mola num nó compartilhado entre o pilar do térreo e a
+/// laje do piso 1. O nó pertence ao pavimento mais baixo dos componentes que
+/// o tocam: a ação e a reação da mola ficam no térreo e o piso 1 transmite
+/// abaixo só a ação da cobertura.
+#[test]
+fn action_and_spring_on_a_node_shared_between_storeys_belong_to_the_lower_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let host = service(&directory);
+    build_floor(&host, true);
+    let project = host.read().unwrap();
+    let junction = find_node(&project, [6.0, 0.0, H]);
+    edit(
+        &host,
+        json!({"edit":"add_nodal_action","action":{"name":"Ação no nó de ligação","application_node_id":junction,
+        "force":{"values":[0.0,0.0,-10.0],"unit":"kilonewton"},"couple":{"values":[0,0,0],"unit":"newton_metre"},"frame":{"kind":"engineering"}}}),
+    );
+    support(&host, junction, conditions([false; 6], Some(5.0e4)));
+    let report = run(
+        &host,
+        LinearAnalysisOptions {
+            surfaces: mesh(0.5),
+            ..LinearAnalysisOptions::default()
+        },
+    );
+    assert_eq!(report.status, "solved", "{:?}", codes(&report));
+    let ledger = report.load_balance.as_ref().unwrap();
+    assert_eq!(ledger.status, "closed", "{}", diagnose(ledger));
+    let spring = reaction_z(&report, "acoes", junction);
+    assert!(spring.abs() > 1.0, "a mola participa: {spring}");
+    let acoes = case_of(ledger, "acoes");
+    let storey = |name: &str| acoes.storeys.iter().find(|s| s.name == name).unwrap();
+    let (ground, first) = (storey("Térreo"), storey("Piso 1"));
+    let roof = [2000.0, 0.0, -40_000.0];
+    let node_action = [0.0, 0.0, -10_000.0];
+    let tol = 1e-6 * acoes.scale_force_n;
+    assert!(near(first.own_applied_force_n, roof, tol), "{first:?}");
+    assert!(
+        near(ground.own_applied_force_n, node_action, tol),
+        "{ground:?}"
+    );
+    assert!(near(first.reactions_force_n, [0.0; 3], tol), "{first:?}");
+    assert!(near(first.constraints_force_n, [0.0; 3], tol));
+    assert!(
+        near(first.transmitted_below_force_n, roof, tol),
+        "{first:?}"
+    );
+    let all = [roof[0], 0.0, roof[2] + node_action[2]];
+    assert!(
+        near(ground.reactions_force_n, [-all[0], 0.0, -all[2]], tol),
+        "{ground:?}"
+    );
+}
+
+/// M8: trabalho de recorte estimado antes de executar e recusado acima do
+/// limite; cancelamento consultado durante a tradução das cargas.
+#[test]
+fn load_work_above_the_limit_is_refused_and_translation_can_be_cancelled() {
+    let directory = tempfile::tempdir().unwrap();
+    let host = service(&directory);
+    let (slab, _, _, _) = corner_slab(&host, "Trabalho");
+    let region: Vec<LocalPoint> = (0..prumo_app::loads::MAX_REGION_VERTICES)
+        .map(|k| {
+            let t = std::f64::consts::TAU * k as f64 / prumo_app::loads::MAX_REGION_VERTICES as f64;
+            lp(2.0 + t.cos(), 2.0 + t.sin())
+        })
+        .collect();
+    let area_loads: Vec<AreaLoad> = (0..16)
+        .map(|k| AreaLoad {
+            id: format!("regiao_{k}"),
+            case_id: "sobrecarga".into(),
+            origin: "uso".into(),
+            surface_id: slab,
+            pressure_pa: 1000.0,
+            direction: [0.0, 0.0, -1.0],
+            region: Some(region.clone()),
+        })
+        .collect();
+    let report = run(
+        &host,
+        LinearAnalysisOptions {
+            surfaces: mesh(0.05),
+            loads: LoadModelOptions {
+                area_loads,
+                ..LoadModelOptions::default()
+            },
+            ..LinearAnalysisOptions::default()
+        },
+    );
+    assert_eq!(report.status, "refused_by_translation");
+    assert!(
+        codes(&report).contains(&"load_work_exceeded".to_string()),
+        "{:?}",
+        codes(&report)
+    );
+
+    // Cancelamento: modelo só de barras (a malha não consulta antes).
+    let directory = tempfile::tempdir().unwrap();
+    let host = service(&directory);
+    host.create("Cancelamento", prumo_domain::LengthUnit::Metre)
+        .unwrap();
+    let mat = material(&host, "Concreto de ensaio", RHO_CONCRETE);
+    let sec = section(&host, SIDE, SIDE);
+    let (_, _, a, _) = member(
+        &host,
+        "V",
+        "beam",
+        coords([0.0, 0.0, 0.0]),
+        coords([4.0, 0.0, 0.0]),
+        mat,
+        sec,
+    );
+    support(&host, a, fixed());
+    let project = host.read().unwrap();
+    let options = LinearAnalysisOptions {
+        loads: LoadModelOptions {
+            self_weight: Some(SelfWeightOptions::default()),
+            ..LoadModelOptions::default()
+        },
+        ..LinearAnalysisOptions::default()
+    };
+    let error =
+        prumo_app::analysis::translate_with_cancel(&project, &options, &AtomicBool::new(true))
+            .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("cancelada durante a tradução das cargas"),
+        "{error}"
+    );
+}
+
+/// Baixo: rastreio de uma dedução (identificador de 81 caracteres) e estado
+/// e hash do livro no resumo persistido no grafo de dependências.
+#[test]
+fn deduction_can_be_traced_and_the_ledger_state_is_persisted() {
+    let directory = tempfile::tempdir().unwrap();
+    let host = service(&directory);
+    let t = build_tributary(&host, false);
+    let deduction = format!("deducao:{}:{}", t.beams[0].1, t.slab);
+    assert_eq!(deduction.len(), 81);
+    let report = run(
+        &host,
+        LinearAnalysisOptions {
+            loads: LoadModelOptions {
+                self_weight: Some(SelfWeightOptions::default()),
+                tributary_surfaces: vec![t.slab],
+                trace: vec![deduction.clone()],
+                ..LoadModelOptions::default()
+            },
+            ..LinearAnalysisOptions::default()
+        },
+    );
+    assert_eq!(report.status, "solved", "{:?}", codes(&report));
+    let ledger = report.load_balance.as_ref().unwrap();
+    assert_eq!(ledger.status, "closed", "{}", diagnose(ledger));
+    assert!(
+        ledger
+            .traces
+            .iter()
+            .any(|tr| tr.load_id == deduction && tr.closed)
+    );
+    let project = host.read().unwrap();
+    let trace = project
+        .dependencies
+        .results
+        .iter()
+        .find(|r| Some(r.id) == report.record_id)
+        .unwrap();
+    let prumo_domain::dependencies::InspectionPayload::LinearAnalysis { load_balance, .. } =
+        &trace.payload
+    else {
+        panic!("payload inesperado");
+    };
+    let stamp = load_balance.as_ref().expect("estado do livro persistido");
+    assert_eq!(stamp.status, "closed");
+    let hash = prumo_domain::canonical::hash_bytes(&serde_json::to_vec(ledger).unwrap());
+    assert_eq!(stamp.sha256, hash);
+}
+
+/// A1 pelo ponto de entrada das ações resolvidas (contrato da PRU-031): a
+/// resultante declarada que não bate com as cargas é recusada com código e
+/// entidade; a que bate entra no caso pelo identificador e o livro usa a
+/// declarada como aplicada.
+#[test]
+fn resolved_loads_are_checked_against_their_declared_resultant() {
+    let directory = tempfile::tempdir().unwrap();
+    let host = service(&directory);
+    host.create("Ações resolvidas", prumo_domain::LengthUnit::Metre)
+        .unwrap();
+    let mat = material(&host, "Concreto de ensaio", RHO_CONCRETE);
+    let sec = section(&host, SIDE, SIDE);
+    let (_, beam, a, b) = member(
+        &host,
+        "V",
+        "beam",
+        coords([0.0, 0.0, 0.0]),
+        coords([4.0, 0.0, 0.0]),
+        mat,
+        sec,
+    );
+    support(&host, a, fixed());
+    let project = host.read().unwrap();
+    let resolved = |declared_fz: f64| {
+        let mut record = prumo_app::loads::new_record(
+            "persistida".into(),
+            "caso_31",
+            "acao_persistida",
+            "Ação persistida".into(),
+            "barra",
+            Some(beam),
+        );
+        record.source_ids = vec![beam];
+        record.declared_force_n = [0.0, 0.0, declared_fz];
+        // Ponto em x = 4 m (nó final).
+        record.declared_moment_nm = [0.0, -4.0 * declared_fz, 0.0];
+        prumo_app::loads::ResolvedLoad {
+            record,
+            loads: vec![(
+                prumo_solver::Load::Nodal {
+                    node: b.to_string(),
+                    force_n: [0.0, 0.0, -7000.0],
+                    moment_nm: [0.0; 3],
+                },
+                prumo_app::loads::Target::Member(beam.to_string()),
+            )],
+        }
+    };
+    let options = LinearAnalysisOptions::default();
+    let wrong = prumo_app::analysis::translate_with_resolved_loads(
+        &project,
+        &options,
+        vec![resolved(-7700.0)],
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let issue = wrong
+        .issues
+        .iter()
+        .find(|i| i.code == "load_distribution_mismatch")
+        .expect("diferença declarada contra distribuída recusada");
+    assert!(issue.entity_ids.contains(&beam));
+    let right = prumo_app::analysis::translate_with_resolved_loads(
+        &project,
+        &options,
+        vec![resolved(-7000.0)],
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(right.issues.is_empty(), "{:?}", right.issues);
+    let case = right
+        .input
+        .load_cases
+        .iter()
+        .find(|c| c.id == "caso_31")
+        .expect("caso criado pelo identificador");
+    assert_eq!(case.loads.len(), 1);
 }

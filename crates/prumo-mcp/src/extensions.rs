@@ -382,7 +382,7 @@ impl Operation {
 /// Esquema das ações transferidas (PRU-025). Coordenadas locais da
 /// superfície em metros; forças em N, pressões em Pa, eixos de engenharia.
 fn loads_schema() -> Value {
-    let id = json!({"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_.-]+$"});
+    let id = json!({"type":"string","minLength":1,"maxLength":prumo_app::loads::MAX_ID_CHARS,"pattern":"^[A-Za-z0-9_.-]+$"});
     let label = json!({"type":"string","minLength":1,"maxLength":64});
     let uuid = json!({"type":"string","format":"uuid"});
     let vec3 = json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3});
@@ -427,9 +427,9 @@ fn loads_schema() -> Value {
                     {"type":"object","additionalProperties":false,"properties":{"member":{"type":"object","additionalProperties":false,
                         "properties":{"member_id":uuid},"required":["member_id"]}},"required":["member"]}]}},
             "required":["id","case_id","wall_id","target"]}},
-        "tributary_surfaces":{"type":"array","maxItems":1000,"items":uuid,
+        "tributary_surfaces":{"type":"array","maxItems":prumo_app::loads::MAX_TRIBUTARY_SURFACES,"uniqueItems":true,"items":uuid,
             "description":"Lajes distribuídas por área tributária (bissetrizes), em vez de casca: convexas, sem aberturas, com todas as bordas apoiadas em vigas declaradas."},
-        "trace":{"type":"array","maxItems":prumo_app::loads::MAX_TRACES,"items":{"type":"string","minLength":1,"maxLength":128},
+        "trace":{"type":"array","maxItems":prumo_app::loads::MAX_TRACES,"items":{"type":"string","minLength":1,"maxLength":prumo_app::loads::MAX_TRACE_ID_CHARS,"pattern":"^[A-Za-z0-9_.:-]+$"},
             "description":"Ações (identificador do pedido, UUID da ação nodal ou 'peso_proprio:<objeto>') calculadas isoladamente e rastreadas até os apoios."}
     }})
 }

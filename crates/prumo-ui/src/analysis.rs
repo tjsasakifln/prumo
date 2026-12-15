@@ -49,10 +49,16 @@ pub struct AnalysisPanel {
     pub study_current: bool,
     /// Peso próprio automático pela densidade do material.
     pub self_weight: bool,
-    /// Sobrecarga uniforme (kPa) em todas as superfícies analíticas; vazio = nenhuma.
+    /// Sobrecarga uniforme (kPa) nas lajes analíticas horizontais (normal
+    /// paralela à gravidade); vazio = nenhuma.
     pub live_load: String,
     /// Ações a rastrear até os apoios, separadas por vírgula.
     pub trace: String,
+    /// Lajes distribuídas por área tributária (nomes separados por vírgula).
+    pub tributary: String,
+    /// Ações adicionais no contrato `loads` do serviço (JSON): cargas de
+    /// linha, pontuais, de parede e de área por região.
+    pub extra_loads: String,
 }
 
 fn number(value: &Value) -> Option<f64> {
@@ -100,14 +106,30 @@ impl AnalysisPanel {
                 "Peso próprio automático (densidade do material do projeto, g = 9,80665 m/s²)",
             );
             ui.horizontal(|ui| {
-                let label = ui.label("Sobrecarga nas superfícies analíticas (kPa, vazio = nenhuma)");
+                let label = ui.label("Sobrecarga nas lajes horizontais (kPa, vazio = nenhuma)");
                 ui.text_edit_singleline(&mut self.live_load).labelled_by(label.id);
+            });
+            ui.horizontal(|ui| {
+                let label = ui.label("Lajes por área tributária (nomes separados por vírgula)");
+                ui.text_edit_singleline(&mut self.tributary).labelled_by(label.id);
+            });
+            ui.vertical(|ui| {
+                let label = ui.label("Ações adicionais (JSON do contrato loads: line_loads, point_loads, wall_loads, area_loads com region)");
+                ui.add(egui::TextEdit::multiline(&mut self.extra_loads).desired_rows(4))
+                    .labelled_by(label.id);
             });
             ui.horizontal(|ui| {
                 let label = ui.label("Rastrear ações (identificadores separados por vírgula)");
                 ui.text_edit_singleline(&mut self.trace).labelled_by(label.id);
             });
-            let loads = loads_request(project, self.self_weight, &self.live_load, &self.trace);
+            let loads = loads_request(
+                project,
+                self.self_weight,
+                &self.live_load,
+                &self.trace,
+                &self.tributary,
+                &self.extra_loads,
+            );
             if let Err(message) = &loads {
                 ui.colored_label(Color32::LIGHT_RED, message);
             }
@@ -349,16 +371,54 @@ impl AnalysisPanel {
 }
 
 /// Monta o pedido de ações transferidas a partir dos controles do painel.
+/// O JSON adicional usa o mesmo contrato do serviço (validado lá); as listas
+/// são somadas às dos controles.
 pub fn loads_request(
     project: &Project,
     self_weight: bool,
     live_load_kpa: &str,
     trace: &str,
+    tributary: &str,
+    extra_json: &str,
 ) -> Result<Value, String> {
     let mut loads = serde_json::Map::new();
-    if self_weight {
-        loads.insert("self_weight".into(), serde_json::json!({}));
+    if !extra_json.trim().is_empty() {
+        match serde_json::from_str::<Value>(extra_json) {
+            Ok(Value::Object(map)) => loads = map,
+            _ => return Err("Ações adicionais: informe um objeto JSON do contrato loads.".into()),
+        }
     }
+    let mut push = |key: &str, values: Vec<Value>| -> Result<(), String> {
+        if values.is_empty() {
+            return Ok(());
+        }
+        match loads
+            .entry(key.to_owned())
+            .or_insert_with(|| Value::Array(Vec::new()))
+        {
+            Value::Array(list) => {
+                list.extend(values);
+                Ok(())
+            }
+            _ => Err(format!("Ações adicionais: '{key}' deve ser uma lista.")),
+        }
+    };
+    let mut names = Vec::new();
+    for name in tributary
+        .split(',')
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
+        let object = project
+            .objects
+            .iter()
+            .find(|o| {
+                o.name == name && prumo_domain::surfaces::metadata(o).ok().flatten().is_some()
+            })
+            .ok_or_else(|| format!("Laje tributária '{name}' não encontrada."))?;
+        names.push(Value::String(object.id.to_string()));
+    }
+    push("tributary_surfaces", names)?;
     let text = live_load_kpa.trim().replace(',', ".");
     if !text.is_empty() {
         let kpa = text
@@ -371,8 +431,11 @@ pub fn loads_request(
             let Ok(Some(record)) = prumo_domain::surfaces::metadata(object) else {
                 continue;
             };
+            // Só lajes horizontais: pressão vertical numa parede ficaria no
+            // plano da casca (o serviço recusa).
             if record.surface.role != prumo_domain::model::PhysicalRole::AnalyticalSource
                 || record.region.is_none()
+                || record.surface.frame.normal()[2].abs() < 1.0 - 1.0e-9
             {
                 continue;
             }
@@ -386,9 +449,9 @@ pub fn loads_request(
             }));
         }
         if area.is_empty() {
-            return Err("Não há superfície analítica para receber a sobrecarga.".into());
+            return Err("Não há laje analítica horizontal para receber a sobrecarga.".into());
         }
-        loads.insert("area_loads".into(), Value::Array(area));
+        push("area_loads", area)?;
     }
     let traced: Vec<Value> = trace
         .split(',')
@@ -396,8 +459,12 @@ pub fn loads_request(
         .filter(|t| !t.is_empty())
         .map(|t| Value::String(t.to_owned()))
         .collect();
-    if !traced.is_empty() {
-        loads.insert("trace".into(), Value::Array(traced));
+    push("trace", traced)?;
+    if self_weight {
+        if loads.contains_key("self_weight") {
+            return Err("Peso próprio informado no controle e no JSON adicional.".into());
+        }
+        loads.insert("self_weight".into(), serde_json::json!({}));
     }
     Ok(Value::Object(loads))
 }
@@ -423,8 +490,9 @@ fn show_ledger(ui: &mut egui::Ui, project: &Project, ledger: &Value, current: bo
         ui.colored_label(
             if status == "closed" { Color32::LIGHT_GREEN } else { Color32::LIGHT_RED },
             match status {
-                "closed" => "Balanço fechado em todos os casos e pavimentos dentro da tolerância.",
+                "closed" => "Balanço fechado em todos os casos com carga, pavimentos e componentes dentro da tolerância.",
                 "not_closed" => "Balanço NÃO fechado: veja os casos marcados.",
+                "no_load" => "Nenhum caso com carga: nada a fechar.",
                 _ => "Sem resultado resolvido: nada foi fechado nem aprovado.",
             },
         );
@@ -445,7 +513,11 @@ fn show_ledger(ui: &mut egui::Ui, project: &Project, ledger: &Value, current: bo
                 number(&case["applied_force_n"][2]).unwrap_or(f64::NAN),
                 number(&case["reactions_force_n"][2]).unwrap_or(f64::NAN),
                 number(&case["relative_error"]).unwrap_or(f64::NAN),
-                if case["passed"] == true { "fechado" } else { "não fechado" }
+                match case["status"].as_str() {
+                    Some("closed") => "fechado",
+                    Some("no_load") => "sem carga",
+                    _ => "não fechado",
+                }
             ));
             ui.collapsing(format!("Detalhes do caso {id}"), |ui| {
                 for origin in case["by_origin"].as_array().into_iter().flatten() {

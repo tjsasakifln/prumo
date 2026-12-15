@@ -1278,7 +1278,8 @@ impl ProjectService {
                 .last()
                 .and_then(|l| l.result_sha256.clone())
                 .unwrap_or_default();
-            let mut payload = crate::analysis::summary(finest, &result_sha256, &translation.input);
+            let mut payload =
+                crate::analysis::summary(finest, &result_sha256, &translation.input, None);
             // O registro carrega o estado do estudo (convergido ou não), não o
             // `solved` do nível mais fino.
             if let InspectionPayload::LinearAnalysis { status, .. } = &mut payload {

@@ -154,8 +154,13 @@ pub struct ConstraintCarry {
 #[serde(deny_unknown_fields)]
 pub struct CaseBalance {
     pub case: String,
-    /// `acoes`, `caso` ou `rastreio`.
+    /// `caso` ou `rastreio`.
     pub kind: String,
+    /// `closed`, `not_closed` ou `no_load` (caso sem carga: nada a fechar,
+    /// nunca apresentado como fechado).
+    pub status: String,
+    /// Soma das resultantes declaradas das ações do caso (com o deslocamento
+    /// de momento declarado da regra tributária).
     pub applied_force_n: V3,
     pub applied_moment_nm: V3,
     pub reactions_force_n: V3,
@@ -163,8 +168,12 @@ pub struct CaseBalance {
     pub residual_force_n: V3,
     pub residual_moment_nm: V3,
     pub relative_error: f64,
-    /// Diferença entre a soma das ações distribuídas e as cargas vistas pelo
-    /// motor nos elementos e nós (relativa).
+    /// Escalas do fechamento: soma dos módulos das cargas distribuídas e das
+    /// reações (N) e dos seus momentos em relação à referência (N·m).
+    pub scale_force_n: f64,
+    pub scale_moment_nm: f64,
+    /// Diferença entre a resultante declarada das ações e as cargas vistas
+    /// pelo motor nos elementos e nós (relativa às escalas).
     pub distribution_error: f64,
     pub node_balance_error: f64,
     pub constraint_balance_error: f64,
@@ -192,7 +201,9 @@ pub struct TraceReport {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoadBalanceReport {
-    /// `closed`, `not_closed` ou `not_available` (sem resultado resolvido).
+    /// `closed` (todos os casos com carga fechados), `not_closed`,
+    /// `no_load` (nenhum caso com carga) ou `not_available` (sem resultado
+    /// resolvido).
     pub status: String,
     pub tolerance: f64,
     pub reference_m: V3,
@@ -261,33 +272,60 @@ pub(crate) fn build(
     };
     let reference = flows.first().map_or([0.0; 3], |f| f.reference_m);
     report.reference_m = reference;
-    let trace_cases: BTreeMap<&str, &str> = plan
-        .traces
-        .iter()
-        .map(|(id, case)| (case.as_str(), id.as_str()))
-        .collect();
+    let trace_cases: BTreeMap<&str, &crate::loads::TraceCase> =
+        plan.traces.iter().map(|t| (t.case.as_str(), t)).collect();
     let mut all_passed = true;
+    let mut loaded = 0;
     for flow in &flows {
         let items: Vec<&Item> = plan
             .items
             .iter()
             .filter(|i| i.case_id == flow.case)
             .collect();
-        let kind = if trace_cases.contains_key(flow.case.as_str()) {
-            "rastreio"
-        } else if flow.case == crate::analysis::ACTIONS_CASE_ID {
-            "acoes"
-        } else {
-            "caso"
+        // Registros do caso, por identificador de caso (genérico).
+        let (kind, records): (&str, Vec<usize>) = match trace_cases.get(flow.case.as_str()) {
+            Some(t) => ("rastreio", t.records.clone()),
+            None => (
+                "caso",
+                plan.records
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.case_id == flow.case)
+                    .map(|(k, _)| k)
+                    .collect(),
+            ),
         };
-        let balance = case_balance(input, plan, flow, &items, kind, reference);
-        all_passed &= balance.passed;
-        if let Some(load_id) = trace_cases.get(flow.case.as_str()) {
-            report.traces.push(trace(plan, &balance, load_id));
+        let balance = case_balance(input, plan, flow, &items, &records, kind, reference);
+        if balance.status != "no_load" {
+            loaded += 1;
+            all_passed &= balance.passed;
+        }
+        if let Some(t) = trace_cases.get(flow.case.as_str()) {
+            report.traces.push(trace(plan, &balance, &t.load_id));
         }
         report.cases.push(balance);
     }
-    report.status = if all_passed { "closed" } else { "not_closed" }.into();
+    let empty: Vec<&str> = report
+        .cases
+        .iter()
+        .filter(|c| c.status == "no_load")
+        .map(|c| c.case.as_str())
+        .collect();
+    if !empty.is_empty() {
+        let note = format!(
+            "Casos sem carga (estado no_load, nada a fechar): {}.",
+            empty.join(", ")
+        );
+        report.notes.push(note);
+    }
+    report.status = if !all_passed {
+        "not_closed"
+    } else if loaded == 0 {
+        "no_load"
+    } else {
+        "closed"
+    }
+    .into();
     report
 }
 
@@ -326,6 +364,7 @@ fn case_balance(
     plan: &LoadPlan,
     flow: &CaseFlow,
     items: &[&Item],
+    records: &[usize],
     kind: &str,
     reference: V3,
 ) -> CaseBalance {
@@ -334,17 +373,28 @@ fn case_balance(
         .iter()
         .map(|n| (n.id.as_str(), n.position_m))
         .collect();
-    // Aplicado (pelas ações distribuídas) e por origem.
+    // Aplicado: resultante declarada de cada ação (não as cargas geradas),
+    // com o deslocamento de momento declarado da regra tributária.
     let mut applied_f = [0.0; 3];
     let mut applied_m = [0.0; 3];
     let mut by_origin: BTreeMap<String, (V3, V3)> = BTreeMap::new();
+    for k in records {
+        let r = &plan.records[*k];
+        let m = add(r.declared_moment_nm, r.moment_shift_nm);
+        applied_f = add(applied_f, r.declared_force_n);
+        applied_m = add(applied_m, m);
+        let e = by_origin
+            .entry(r.origin.clone())
+            .or_insert(([0.0; 3], [0.0; 3]));
+        e.0 = add(e.0, r.declared_force_n);
+        e.1 = add(e.1, m);
+    }
+    // Escalas: soma dos módulos das cargas distribuídas e das reações.
+    let mut abs_f = 0.0;
+    let mut abs_m = 0.0;
     for item in items {
-        applied_f = add(applied_f, item.force);
-        applied_m = add(applied_m, item.moment);
-        let origin = plan.records[item.record].origin.clone();
-        let e = by_origin.entry(origin).or_insert(([0.0; 3], [0.0; 3]));
-        e.0 = add(e.0, item.force);
-        e.1 = add(e.1, item.moment);
+        abs_f += norm(item.force);
+        abs_m += norm(item.moment);
     }
     // Aplicado visto pelo motor (elementos e nós).
     let mut seen_f = [0.0; 3];
@@ -368,27 +418,35 @@ fn case_balance(
             ),
         );
         react_f = add(react_f, n.reaction_force_n);
-        react_m = add(
-            react_m,
-            moment_of(
-                n.position_m,
-                reference,
-                n.reaction_force_n,
-                n.reaction_moment_nm,
-            ),
+        let rm = moment_of(
+            n.position_m,
+            reference,
+            n.reaction_force_n,
+            n.reaction_moment_nm,
         );
+        react_m = add(react_m, rm);
+        abs_f += norm(n.reaction_force_n);
+        abs_m += norm(rm);
         if n.constrained {
             constraint_by_node.insert(&n.node, (n.constraint_force_n, n.constraint_moment_nm));
         }
     }
-    let scale_f = norm(applied_f).max(norm(react_f)).max(1.0e-9);
     let span = input
         .nodes
         .iter()
         .map(|n| norm(sub(n.position_m, reference)))
         .fold(0.0_f64, f64::max)
         .max(1.0e-3);
-    let scale_m = norm(applied_m).max(norm(react_m)).max(scale_f * span);
+    let no_load = abs_f == 0.0
+        && abs_m == 0.0
+        && records.iter().all(|k| {
+            let r = &plan.records[*k];
+            norm(r.declared_force_n) == 0.0 && norm(r.declared_moment_nm) == 0.0
+        });
+    // Sem carga as escalas valem 1 só para os números não serem NaN; o
+    // estado `no_load` impede que o caso apareça como fechado.
+    let scale_f = if abs_f > 0.0 { abs_f } else { 1.0 };
+    let scale_m = abs_m.max(scale_f * span);
     let residual_f = add(applied_f, react_f);
     let residual_m = add(applied_m, react_m);
     let relative_error = (norm(residual_f) / scale_f).max(norm(residual_m) / scale_m);
@@ -749,14 +807,23 @@ fn case_balance(
     let components_ok = components
         .iter()
         .all(|c: &ComponentFlow| c.closure_error <= LEDGER_TOLERANCE);
-    let passed = flow.passed
+    let passed = !no_load
+        && flow.passed
         && relative_error <= LEDGER_TOLERANCE
         && distribution_error <= LEDGER_TOLERANCE
         && storey_ok
         && components_ok;
+    let status = if no_load {
+        "no_load"
+    } else if passed {
+        "closed"
+    } else {
+        "not_closed"
+    };
     CaseBalance {
         case: flow.case.clone(),
         kind: kind.into(),
+        status: status.into(),
         applied_force_n: applied_f,
         applied_moment_nm: applied_m,
         reactions_force_n: react_f,
@@ -764,6 +831,8 @@ fn case_balance(
         residual_force_n: residual_f,
         residual_moment_nm: residual_m,
         relative_error,
+        scale_force_n: scale_f,
+        scale_moment_nm: scale_m,
         distribution_error,
         node_balance_error: flow.max_node_error,
         constraint_balance_error: flow.max_group_error,
