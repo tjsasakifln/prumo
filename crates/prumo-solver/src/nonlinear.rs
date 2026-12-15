@@ -2649,8 +2649,11 @@ fn case_state(nl: &NonlinearModel, model: &Model, case_id: &str, eval: &Evaluati
 /// forces of every stage, and the global equilibrium of each stage.
 #[allow(clippy::too_many_lines)]
 pub fn recheck(input: &AnalysisInput, result: &AnalysisResult) -> Result<(), String> {
+    let refused = matches!(result.status, AnalysisStatus::Refused | AnalysisStatus::LimitExceeded);
     let (Some(nl), Some(report)) = (&input.nonlinear, &result.nonlinear) else {
-        return if input.nonlinear.is_none() && result.nonlinear.is_none() {
+        return if (input.nonlinear.is_none() && result.nonlinear.is_none())
+            || (input.nonlinear.is_some() && refused && result.cases.is_empty())
+        {
             Ok(())
         } else {
             Err("presença do relatório não linear".into())
