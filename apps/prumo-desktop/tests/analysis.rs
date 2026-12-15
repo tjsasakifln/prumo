@@ -500,8 +500,7 @@ fn second_order_panel(desktop: &mut Desktop, sway_without_origin: bool, expected
         std::thread::sleep(Duration::from_millis(10));
         harness.step();
     }
-    harness.query_by_label(expected).is_some()
-        && harness.query_by_label("Segunda ordem").is_some()
+    harness.query_by_label(expected).is_some() && harness.query_by_label("Segunda ordem").is_some()
 }
 
 #[test]

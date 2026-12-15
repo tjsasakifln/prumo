@@ -141,9 +141,7 @@ fn second_order_schema() -> serde_json::Value {
         "source":{"type":"string","minLength":1,"maxLength":500},
         "justification":{"type":"string","minLength":1,"maxLength":2000}}});
     let direction = json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3});
-    let tagged = |name: &str, body: serde_json::Value| {
-        json!({"type":"object","additionalProperties":false,"required":[name],"properties":{name: body}})
-    };
+    let tagged = |name: &str, body: serde_json::Value| json!({"type":"object","additionalProperties":false,"required":[name],"properties":{name: body}});
     json!({"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,"properties":{
         "formulation":{"type":"string","enum":["first_order","p_delta","corotational"]},
         "segments_per_member":{"type":"integer","minimum":1,"maximum":MAX_SEGMENTS_PER_MEMBER},
@@ -250,9 +248,9 @@ pub(super) enum Operation {
     Catalogue,
     Section(Uuid),
     Material(Uuid, BTreeMap<PhysicalQuantity, PhysicalValue>),
-    AnalysisRun(u64, LinearAnalysisOptions),
+    AnalysisRun(u64, Box<LinearAnalysisOptions>),
     AnalysisLast,
-    MeshStudy(u64, LinearAnalysisOptions),
+    MeshStudy(u64, Box<LinearAnalysisOptions>),
     MeshStudyLast,
 }
 impl Operation {
@@ -318,11 +316,11 @@ impl Operation {
             }
             "prumo.analysis.run" => decode::<AnalysisArgs>(args).map(|a| {
                 let (revision, options) = a.options();
-                Self::AnalysisRun(revision, options)
+                Self::AnalysisRun(revision, Box::new(options))
             }),
             "prumo.analysis.mesh_study" => decode::<AnalysisArgs>(args).map(|a| {
                 let (revision, options) = a.options();
-                Self::MeshStudy(revision, options)
+                Self::MeshStudy(revision, Box::new(options))
             }),
             "prumo.analysis.mesh_study_last" => decode::<Empty>(args).map(|_| Self::MeshStudyLast),
             "prumo.analysis.last" => decode::<Empty>(args).map(|_| Self::AnalysisLast),
@@ -401,11 +399,11 @@ impl Operation {
                 serde_json::to_value(service.catalogue_material(id, &conditions)?)?
             }
             Self::AnalysisRun(revision, options) => {
-                serde_json::to_value(service.run_linear_analysis(revision, options, cancel)?)?
+                serde_json::to_value(service.run_linear_analysis(revision, *options, cancel)?)?
             }
             Self::AnalysisLast => serde_json::to_value(service.last_linear_analysis()?)?,
             Self::MeshStudy(revision, options) => {
-                serde_json::to_value(service.run_mesh_study(revision, options, cancel)?)?
+                serde_json::to_value(service.run_mesh_study(revision, *options, cancel)?)?
             }
             Self::MeshStudyLast => {
                 let last = service.last_mesh_study()?;

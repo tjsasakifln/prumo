@@ -30,13 +30,7 @@ pub struct EigenOutcome {
 
 fn factor_spd(matrix: &SymmetricTriplets, pivot_tolerance: f64) -> Option<SkylineFactor> {
     let order = sparse::reverse_cuthill_mckee(matrix);
-    match sparse::factor(
-        matrix,
-        order,
-        pivot_tolerance,
-        1,
-        &AtomicBool::new(false),
-    ) {
+    match sparse::factor(matrix, order, pivot_tolerance, 1, &AtomicBool::new(false)) {
         FactorOutcome::Factored(f) => Some(f),
         _ => None,
     }
@@ -181,7 +175,9 @@ pub fn buckling(
         if x_new.ncols() < p {
             let missing = p - x_new.ncols();
             let mut extended = DMatrix::<f64>::zeros(n, p);
-            extended.view_mut((0, 0), (n, x_new.ncols())).copy_from(&x_new);
+            extended
+                .view_mut((0, 0), (n, x_new.ncols()))
+                .copy_from(&x_new);
             for c in 0..missing {
                 for i in 0..n {
                     extended[(i, x_new.ncols() + c)] = lcg(&mut seed);

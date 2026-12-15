@@ -32,7 +32,11 @@ pub fn exp_so3(v: &Vector3<f64>) -> Matrix3<f64> {
 pub fn log_so3(r: &Matrix3<f64>) -> Vector3<f64> {
     let cos = ((r.trace() - 1.0) / 2.0).clamp(-1.0, 1.0);
     let angle = cos.acos();
-    let w = Vector3::new(r[(2, 1)] - r[(1, 2)], r[(0, 2)] - r[(2, 0)], r[(1, 0)] - r[(0, 1)]);
+    let w = Vector3::new(
+        r[(2, 1)] - r[(1, 2)],
+        r[(0, 2)] - r[(2, 0)],
+        r[(1, 0)] - r[(0, 1)],
+    );
     if angle < 1.0e-8 {
         return w * 0.5;
     }

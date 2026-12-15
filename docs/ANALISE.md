@@ -1,4 +1,4 @@
-# Análise estática linear (PRU-021 a PRU-024)
+# Análise estática linear e de segunda ordem (PRU-021 a PRU-026)
 
 Este documento descreve o contrato do motor `prumo-solver`, a convenção de sinais e os limites do que está implementado. A análise está **em qualificação**: não dimensiona, não verifica normas, não libera emissão e todo resultado traz `engineering_release: false`.
 
@@ -83,10 +83,22 @@ O motor recusa ainda barras só tração, só compressão e cabos (`nonlinear_me
 - Cascas e barras só se ligam por declaração: nó compartilhado pelo apoio de superfície (PRU-023), vínculo rígido, equação ou a ligação pela seção (`surfaces.support_connection = "section"`), que acrescenta à malha o contorno da seção recortado pela superfície e vincula rigidamente ao nó da barra todos os nós da malha dentro da seção. Coincidência de posição não liga nada: sem vínculo, a laje solta é um mecanismo.
 - O cliente do processo isolado recalcula o equilíbrio (incluindo cascas e forças internas dos vínculos) e reconfere que os deslocamentos devolvidos satisfazem cada relação de vínculo (`recheck_kinematics`, tolerância relativa 1e-9).
 
+## Segunda ordem, instabilidade e imperfeições (PRU-026)
+
+- Opção `second_order` da análise (serviço, MCP e painel). Formulações: `first_order` (resolve só o conjunto ativo), `p_delta` (K + Kg(N), com N iterado até os critérios; P-δ pela subdivisão declarada das barras) e `corotational` (barra corrotacional 3D, grandes deslocamentos e giros com rotação local de subelemento até 0,2 rad).
+- Matriz geométrica consistente (Hermite cúbica, N constante por subelemento, termo de Wagner N·Ip/(A·L)); termo de corda N/L em barras axiais. Flexo-torção (flambagem lateral) fora do domínio: aviso `lateral_torsional_buckling_not_covered`.
+- Flambagem linear elástica K·φ = λ·(−Kg)·φ sobre o estado de primeira ordem, por iteração de subespaço com conferência de Sturm; modos, multiplicidade e `usable_as_resistance: false`. λ₁ ≤ 1 com P-Δ dá `unstable` (`load_above_elastic_critical`).
+- Imperfeições com origem e justificativa obrigatórias: desaprumo global (geometria reconstruída), arqueamento de barra, forma modal (escala pela maior translação) e cargas nocionais. O Prumo não fornece valor normativo.
+- Convergência: razão de forças, variação de deslocamento (giros multiplicados pelo maior comprimento de subelemento) e razão de energia, com limites de iterações e de passos verificados antes de alocar. No corrotacional, incrementos divididos até 10 vezes, todas as tentativas registradas (`increment_cut`); tangente não positiva no estado convergido é perda de estabilidade.
+- Conjunto ativo de tirantes, escoras, cabos protendidos (`member_states`, hipótese da análise com justificativa) e apoios unilaterais. Barra frouxa e apoio descolado saem da rigidez; sem rigidez suficiente o resultado é `singular_mechanism`. Nenhuma mola é acrescentada.
+- Estados `not_converged` e `unstable` não trazem deslocamentos, reações nem esforços e não aprovam nada no grafo de dependências.
+- O cliente do processo isolado recalcula equilíbrio na configuração analisada, momento P-Δ, amplificação, fator de carga, regras do conjunto ativo e as declarações da flambagem; campos adulterados são recusados.
+- Recusas: `nonlinear_coupling_not_supported` (vínculos e diafragmas da PRU-024), `nonlinear_shells_not_supported`, `imperfection_without_origin`, `truss_transverse_load`, liberações, offsets, deformações impostas e recalques no corrotacional. Durante o caminho, rotação local acima de 0,2 rad interrompe o caso com `local_rotation_outside_domain`.
+
 ## Limites conhecidos
 
 - Um único caso de carga ("acoes"): a soma das ações nodais. Combinações, cargas de vão vindas do modelo e ações térmicas do modelo ainda não são traduzidas, embora o motor as aceite pelo contrato.
-- Sem não linearidade geométrica ou material, sem dinâmica, sem empenamento.
+- Sem não linearidade material, sem dinâmica, sem empenamento. Segunda ordem geométrica só para barras, sem vínculos multiponto nem cascas, sem flexo-torção e sem controle por comprimento de arco (PRU-026).
 - Cascas: a ligação pilar-laje por um único nó continua o padrão e é singular (rotação sob momento concentrado). A ligação pela seção (PRU-024) é opcional e explícita; os cantos da região rígida continuam pontos singulares, e momentos junto à face do pilar não são valores de dimensionamento.
 - Diafragma rígido só no plano XY global; o centro de massa informado não acompanha transformações do modelo; padrões e cópias não copiam diafragmas e equações. O domínio ainda não tem ações de superfície (a tradução só gera ações nodais); regiões de espessura, lajes nervuradas e bordas apoiadas em vigas são recusadas com código. A recuperação SPR no contorno não foi implementada; o momento de borda engastada converge devagar (ver evidências).
 - O resultado completo não é persistido no projeto; apenas o resumo com hash.

@@ -10,12 +10,17 @@
 //! the case results are cleared and only the path record remains. No
 //! stiffness is ever added to obtain a solution: a slack tie or a released
 //! contact is removed from the system, and a resulting mechanism is reported.
+// Nodal loops index several parallel arrays (displacements, frames, DOF
+// maps and local vectors) by the same node or DOF number; iterators over
+// one of them would hide that correspondence.
+#![allow(clippy::needless_range_loop)]
+
 use crate::analysis::{
     self, DOF_LABELS, Discrete, axes_matrix, diagnostic, empty_result, error_member, error_node,
 };
 use crate::contract::*;
 use crate::corotational::{CoBar, EndState, exp_so3, log_so3};
-use crate::element::{AssembledBar, BarSegment, Element, SpanLoad, local_stiffness, loads_before};
+use crate::element::{AssembledBar, BarSegment, Element, SpanLoad, loads_before, local_stiffness};
 use crate::geometric::{CondensedTangent, geometric_local, segment_fixed_end_forces};
 use crate::nonlinear_contract::*;
 use crate::sparse::{self, FactorOutcome, SymmetricTriplets};
@@ -30,11 +35,9 @@ pub const METHOD_COROTATIONAL: &str = "Grandes deslocamentos e rotações com pe
 pub const CRITERIA: &str = "Convergência quando, ao mesmo tempo: ‖R‖∞/‖F‖∞ ≤ force_tolerance (na formulação corotacional, ‖R‖∞ abaixo do piso de arredondamento 64·ε·EA·|x|máx/L₀ também é aceito, porque a corda vem da diferença de posições absolutas); ‖Δu‖∞/‖u‖∞ ≤ displacement_tolerance (rotações multiplicadas pelo maior comprimento de subelemento, para que translações e rotações tenham a mesma unidade); |Δuᵀ R| / |Δu₁ᵀ R₀| ≤ energy_tolerance. Estabilidade: a matriz tangente deve ser definida positiva (LDLᵀ sem pivotamento); perda dessa propriedade com a rigidez elástica definida positiva é instabilidade, e com ela singular é mecanismo.";
 
 pub fn min_segments(input: &AnalysisInput) -> u32 {
-    input
-        .settings
-        .nonlinear
-        .as_ref()
-        .map_or(1, |n| n.segments_per_member.clamp(1, MAX_SEGMENTS_PER_MEMBER))
+    input.settings.nonlinear.as_ref().map_or(1, |n| {
+        n.segments_per_member.clamp(1, MAX_SEGMENTS_PER_MEMBER)
+    })
 }
 
 fn domain(formulation: GeometricFormulation) -> Vec<String> {
@@ -79,9 +82,13 @@ pub fn validate_nonlinear(input: &AnalysisInput, s: &NonlinearSettings) -> Vec<D
         || !(1..=MAX_LOAD_STEPS).contains(&s.load_steps)
         || !(1..=MAX_ITERATIONS).contains(&s.max_iterations)
         || !(1..=MAX_ACTIVE_SET_ITERATIONS).contains(&s.max_active_set_iterations)
-        || [s.force_tolerance, s.displacement_tolerance, s.energy_tolerance]
-            .iter()
-            .any(|t| !(t.is_finite() && *t > 0.0 && *t < 1.0))
+        || [
+            s.force_tolerance,
+            s.displacement_tolerance,
+            s.energy_tolerance,
+        ]
+        .iter()
+        .any(|t| !(t.is_finite() && *t > 0.0 && *t < 1.0))
     {
         out.push(err("invalid_nonlinear_settings", format!("Análise não linear: subelementos 1 a {MAX_SEGMENTS_PER_MEMBER}, incrementos 1 a {MAX_LOAD_STEPS}, iterações 1 a {MAX_ITERATIONS}, trocas de conjunto ativo 1 a {MAX_ACTIVE_SET_ITERATIONS}; tolerâncias positivas, finitas e menores que 1.")));
     }
@@ -105,7 +112,8 @@ pub fn validate_nonlinear(input: &AnalysisInput, s: &NonlinearSettings) -> Vec<D
     }
     let nodes: BTreeSet<&str> = input.nodes.iter().map(|n| n.id.as_str()).collect();
     let corot = s.formulation == GeometricFormulation::Corotational;
-    let members: BTreeMap<&str, &Member> = input.members.iter().map(|m| (m.id.as_str(), m)).collect();
+    let members: BTreeMap<&str, &Member> =
+        input.members.iter().map(|m| (m.id.as_str(), m)).collect();
     for member in &input.members {
         let id = member.id.as_str();
         let axial = analysis::axial_only(member.behavior);
@@ -124,16 +132,20 @@ pub fn validate_nonlinear(input: &AnalysisInput, s: &NonlinearSettings) -> Vec<D
         if let MemberBehavior::Cable { pretension_n } = member.behavior
             && !(pretension_n.is_finite() && pretension_n >= 0.0)
         {
-            out.push(error_member("invalid_pretension", id, format!("Cabo '{id}': pré-tensão finita e não negativa (N).")));
+            out.push(error_member(
+                "invalid_pretension",
+                id,
+                format!("Cabo '{id}': pré-tensão finita e não negativa (N)."),
+            ));
         }
-        if corot && !axial {
-            if member
+        if corot
+            && !axial
+            && member
                 .releases
                 .iter()
                 .any(|end| end.iter().any(|c| *c != EndCondition::Continuous))
-            {
-                out.push(error_member("corotational_release_not_supported", id, format!("Barra '{id}': liberações e molas de extremidade não são suportadas pela formulação corotacional. Use P-Δ ou modele a articulação explicitamente.")));
-            }
+        {
+            out.push(error_member("corotational_release_not_supported", id, format!("Barra '{id}': liberações e molas de extremidade não são suportadas pela formulação corotacional. Use P-Δ ou modele a articulação explicitamente.")));
         }
         if corot && member.offsets_m.iter().flatten().any(|v| *v != 0.0) {
             out.push(error_member("corotational_offset_not_supported", id, format!("Barra '{id}': excentricidade rígida não suportada pela formulação corotacional.")));
@@ -142,13 +154,20 @@ pub fn validate_nonlinear(input: &AnalysisInput, s: &NonlinearSettings) -> Vec<D
     for case in &input.load_cases {
         for load in &case.loads {
             match load {
-                Load::Distributed { member, frame, start_n_per_m, end_n_per_m } => {
+                Load::Distributed {
+                    member,
+                    frame,
+                    start_n_per_m,
+                    end_n_per_m,
+                } => {
                     if let Some(m) = members.get(member.as_str())
                         && m.behavior != MemberBehavior::Truss
                         && analysis::axial_only(m.behavior)
                     {
                         let transverse = *frame == LoadFrame::Global
-                            || [start_n_per_m, end_n_per_m].iter().any(|w| w[1] != 0.0 || w[2] != 0.0);
+                            || [start_n_per_m, end_n_per_m]
+                                .iter()
+                                .any(|w| w[1] != 0.0 || w[2] != 0.0);
                         if transverse {
                             out.push(error_member("truss_transverse_load", member, format!("Caso '{}': barra '{member}' só axial não recebe carga transversal no vão.", case.id)));
                         }
@@ -181,12 +200,23 @@ pub fn validate_nonlinear(input: &AnalysisInput, s: &NonlinearSettings) -> Vec<D
         }
     }
     if s.imperfections.len() > MAX_IMPERFECTIONS {
-        out.push(err("too_many_imperfections", format!("No máximo {MAX_IMPERFECTIONS} imperfeições.")));
+        out.push(err(
+            "too_many_imperfections",
+            format!("No máximo {MAX_IMPERFECTIONS} imperfeições."),
+        ));
     }
     for imperfection in &s.imperfections {
         match imperfection {
-            Imperfection::GlobalSway { direction, ratio, origin }
-            | Imperfection::NotionalLoads { direction, ratio, origin } => {
+            Imperfection::GlobalSway {
+                direction,
+                ratio,
+                origin,
+            }
+            | Imperfection::NotionalLoads {
+                direction,
+                ratio,
+                origin,
+            } => {
                 if !unit_horizontal(direction) || !(ratio.is_finite() && ratio.abs() <= 0.1) {
                     out.push(err("invalid_imperfection", "Desaprumo ou carga nocional: direção unitária horizontal (componente Z nula) e razão finita com |razão| ≤ 0,1.".into()));
                 }
@@ -194,9 +224,18 @@ pub fn validate_nonlinear(input: &AnalysisInput, s: &NonlinearSettings) -> Vec<D
                     out.push(err("imperfection_without_origin", "Toda imperfeição exige fonte e justificativa registradas; o motor não presume valor normativo.".into()));
                 }
             }
-            Imperfection::MemberBow { member, amplitude_m, origin, .. } => {
+            Imperfection::MemberBow {
+                member,
+                amplitude_m,
+                origin,
+                ..
+            } => {
                 match members.get(member.as_str()) {
-                    None => out.push(error_member("unknown_member", member, format!("Imperfeição em barra inexistente '{member}'."))),
+                    None => out.push(error_member(
+                        "unknown_member",
+                        member,
+                        format!("Imperfeição em barra inexistente '{member}'."),
+                    )),
                     Some(m) => {
                         if analysis::segment_count(m, min_segments(input)) < 2 {
                             out.push(error_member("bow_without_internal_nodes", member, format!("Arqueamento inicial da barra '{member}' exige barra de pórtico com ao menos 2 subelementos.")));
@@ -204,19 +243,30 @@ pub fn validate_nonlinear(input: &AnalysisInput, s: &NonlinearSettings) -> Vec<D
                     }
                 }
                 if !(amplitude_m.is_finite() && amplitude_m.abs() <= 1.0) {
-                    out.push(error_member("invalid_imperfection", member, "Amplitude de arqueamento finita, até 1 m em módulo.".into()));
+                    out.push(error_member(
+                        "invalid_imperfection",
+                        member,
+                        "Amplitude de arqueamento finita, até 1 m em módulo.".into(),
+                    ));
                 }
                 if !origin_ok(origin) {
                     out.push(err("imperfection_without_origin", "Toda imperfeição exige fonte e justificativa registradas; o motor não presume valor normativo.".into()));
                 }
             }
-            Imperfection::Modal { mode, amplitude_m, origin } => {
+            Imperfection::Modal {
+                mode,
+                amplitude_m,
+                origin,
+            } => {
                 let available = s.buckling.as_ref().map_or(0, |b| b.modes);
                 if *mode == 0 || *mode > available {
                     out.push(err("modal_imperfection_without_mode", format!("Imperfeição modal do modo {mode}: solicite a análise de flambagem com ao menos esse número de modos.")));
                 }
                 if !(amplitude_m.is_finite() && amplitude_m.abs() <= 1.0) {
-                    out.push(err("invalid_imperfection", "Amplitude modal finita, até 1 m em módulo.".into()));
+                    out.push(err(
+                        "invalid_imperfection",
+                        "Amplitude modal finita, até 1 m em módulo.".into(),
+                    ));
                 }
                 if !origin_ok(origin) {
                     out.push(err("imperfection_without_origin", "Toda imperfeição exige fonte e justificativa registradas; o motor não presume valor normativo.".into()));
@@ -227,7 +277,10 @@ pub fn validate_nonlinear(input: &AnalysisInput, s: &NonlinearSettings) -> Vec<D
     if let Some(monitor) = &s.monitor
         && (!nodes.contains(monitor.node.as_str()) || monitor.dof >= 6)
     {
-        out.push(err("invalid_monitor", "Grau monitorado: nó existente e grau de 0 a 5.".into()));
+        out.push(err(
+            "invalid_monitor",
+            "Grau monitorado: nó existente e grau de 0 a 5.".into(),
+        ));
     }
     out
 }
@@ -327,7 +380,13 @@ struct State {
 /// Largest absolute value; NaN if any entry is not finite (`f64::max` would
 /// silently drop a NaN and let a broken state pass a tolerance).
 fn norm_inf(v: &[f64]) -> f64 {
-    v.iter().fold(0.0_f64, |m, x| if x.is_finite() && m.is_finite() { m.max(x.abs()) } else { f64::NAN })
+    v.iter().fold(0.0_f64, |m, x| {
+        if x.is_finite() && m.is_finite() {
+            m.max(x.abs())
+        } else {
+            f64::NAN
+        }
+    })
 }
 
 /// Relative change of a displacement vector (6 degrees per node), with the
@@ -348,7 +407,11 @@ fn displacement_change(delta: &[f64], total: &[f64], length: f64) -> f64 {
 }
 
 fn characteristic_length(geometry: &Geometry) -> f64 {
-    geometry.bars.iter().fold(0.0_f64, |m, b| m.max(b.bar.length)).max(f64::MIN_POSITIVE)
+    geometry
+        .bars
+        .iter()
+        .fold(0.0_f64, |m, b| m.max(b.bar.length))
+        .max(f64::MIN_POSITIVE)
 }
 
 fn ratio(a: f64, b: f64) -> f64 {
@@ -487,7 +550,12 @@ impl Ctx<'_> {
     fn nodal_loads(&self, case: usize) -> Vec<[f64; 6]> {
         let mut out = vec![[0.0; 6]; self.model.positions.len()];
         for load in &self.input.load_cases[case].loads {
-            if let Load::Nodal { node, force_n, moment_nm } = load {
+            if let Load::Nodal {
+                node,
+                force_n,
+                moment_nm,
+            } = load
+            {
                 let i = self.node_index[node.as_str()];
                 for k in 0..3 {
                     out[i][k] += force_n[k];
@@ -501,7 +569,10 @@ impl Ctx<'_> {
     fn notional(&self, applied: &[[f64; 6]]) -> Vec<Vector3<f64>> {
         let mut out = vec![Vector3::zeros(); applied.len()];
         for imperfection in &self.s.imperfections {
-            if let Imperfection::NotionalLoads { direction, ratio, .. } = imperfection {
+            if let Imperfection::NotionalLoads {
+                direction, ratio, ..
+            } = imperfection
+            {
                 let d = Vector3::from(*direction);
                 for (i, a) in applied.iter().enumerate() {
                     out[i] += d * (ratio * (-a[2]).max(0.0));
@@ -528,7 +599,7 @@ impl Ctx<'_> {
         [f.x, f.y, f.z, m.x, m.y, m.z]
     }
 
-    fn from_frame(&self, node: usize, v: &[f64; 6]) -> [f64; 6] {
+    fn to_global(&self, node: usize, v: &[f64; 6]) -> [f64; 6] {
         let f = self.frames[node].transpose() * Vector3::new(v[0], v[1], v[2]);
         let m = self.frames[node].transpose() * Vector3::new(v[3], v[4], v[5]);
         [f.x, f.y, f.z, m.x, m.y, m.z]
@@ -562,11 +633,21 @@ impl Ctx<'_> {
         let entries = sparse::profile_entries(&sparse::profile(k, &inverse));
         let memory = (entries as u64) * 8 + (k.nonzeros() as u64) * 64 + (k.size() as u64) * 8 * 64;
         (memory > self.input.settings.max_memory_bytes).then(|| {
-            diagnostic(Severity::Error, "memory_limit_exceeded", format!("Memória estimada da fatoração ({memory} bytes) acima do limite de {} bytes.", self.input.settings.max_memory_bytes))
+            diagnostic(
+                Severity::Error,
+                "memory_limit_exceeded",
+                format!(
+                    "Memória estimada da fatoração ({memory} bytes) acima do limite de {} bytes.",
+                    self.input.settings.max_memory_bytes
+                ),
+            )
         })
     }
 
     /// Factors the free tangent; on failure classifies mechanism or instability.
+    /// The large error variant carries the full outcome of the case and is
+    /// returned once per failed factorization, so boxing brings no gain.
+    #[allow(clippy::result_large_err)]
     fn factor(
         &self,
         kff: &SymmetricTriplets,
@@ -575,7 +656,15 @@ impl Ctx<'_> {
         describe: &dyn Fn(usize) -> (String, String),
     ) -> Result<sparse::SkylineFactor, Solve> {
         if kff.size() > self.input.settings.max_dofs {
-            return Err(Solve::LimitExceeded(diagnostic(Severity::Error, "dof_limit_exceeded", format!("O modelo tem {} equações livres, acima do limite de {}.", kff.size(), self.input.settings.max_dofs))));
+            return Err(Solve::LimitExceeded(diagnostic(
+                Severity::Error,
+                "dof_limit_exceeded",
+                format!(
+                    "O modelo tem {} equações livres, acima do limite de {}.",
+                    kff.size(),
+                    self.input.settings.max_dofs
+                ),
+            )));
         }
         if let Some(d) = self.check_memory(kff) {
             return Err(Solve::LimitExceeded(d));
@@ -620,12 +709,19 @@ impl Ctx<'_> {
                     mode,
                     constraint: None,
                 });
-                Err(if unstable { Solve::Unstable(diag) } else { Solve::Mechanism(diag) })
+                Err(if unstable {
+                    Solve::Unstable(diag)
+                } else {
+                    Solve::Mechanism(diag)
+                })
             }
         }
     }
 
-    fn describer<'b>(&'b self, numbering: &'b Numbering) -> impl Fn(usize) -> (String, String) + 'b {
+    fn describer<'b>(
+        &'b self,
+        numbering: &'b Numbering,
+    ) -> impl Fn(usize) -> (String, String) + 'b {
         let mut owner = vec![(0usize, 0usize); numbering.free + numbering.prescribed];
         for (i, slots) in numbering.slots.iter().enumerate() {
             for (d, slot) in slots.iter().enumerate() {
@@ -732,7 +828,7 @@ impl Ctx<'_> {
                 }
             }
             if any {
-                let g = self.from_frame(i, &spring);
+                let g = self.to_global(i, &spring);
                 for dof in 0..6 {
                     f[i][dof] += g[dof];
                 }
@@ -793,11 +889,18 @@ impl Ctx<'_> {
                         Slot::Free(_) => {}
                     }
                 }
-                u[i] = self.from_frame(i, &local);
+                u[i] = self.to_global(i, &local);
             }
         };
         restrain(&mut u);
-        let Some(first) = self.small_elements(geometry, set, &vec![0.0; geometry.bars.len()], false, case, lambda) else {
+        let Some(first) = self.small_elements(
+            geometry,
+            set,
+            &vec![0.0; geometry.bars.len()],
+            false,
+            case,
+            lambda,
+        ) else {
             return Solve::Mechanism(None);
         };
         let (_, mut axial, _, _) = self.small_forces(geometry, &first, &u);
@@ -808,7 +911,9 @@ impl Ctx<'_> {
             if self.cancel.load(Ordering::Acquire) {
                 return Solve::Cancelled;
             }
-            let Some(elements) = self.small_elements(geometry, set, &axial, geometric, case, lambda) else {
+            let Some(elements) =
+                self.small_elements(geometry, set, &axial, geometric, case, lambda)
+            else {
                 return Solve::Mechanism(None);
             };
             // Assembly of the free tangent.
@@ -848,7 +953,7 @@ impl Ctx<'_> {
                         local[dof] = 0.0;
                     }
                 }
-                base[i] = self.from_frame(i, &local);
+                base[i] = self.to_global(i, &local);
             }
             let (f0, _, _, _) = self.small_forces(geometry, &elements, &base);
             let nodal_scaled: Vec<[f64; 6]> = nodal.iter().map(|v| v.map(|x| x * lambda)).collect();
@@ -869,7 +974,8 @@ impl Ctx<'_> {
                 }
             }
             let elastic = || {
-                let Some(plain) = self.small_elements(geometry, set, &axial, false, case, lambda) else {
+                let Some(plain) = self.small_elements(geometry, set, &axial, false, case, lambda)
+                else {
                     return false;
                 };
                 let mut k0 = SymmetricTriplets::new(numbering.free);
@@ -918,17 +1024,20 @@ impl Ctx<'_> {
                         local[dof] = solution[g];
                     }
                 }
-                next[i] = self.from_frame(i, &local);
+                next[i] = self.to_global(i, &local);
             }
             if next.iter().flatten().any(|v| !v.is_finite()) {
                 return Solve::NotConverged(metrics);
             }
             // Residual at the new state with the updated axial forces.
-            let Some(probe) = self.small_elements(geometry, set, &axial, false, case, lambda) else {
+            let Some(probe) = self.small_elements(geometry, set, &axial, false, case, lambda)
+            else {
                 return Solve::Mechanism(None);
             };
             let (_, new_axial, _, _) = self.small_forces(geometry, &probe, &next);
-            let Some(updated) = self.small_elements(geometry, set, &new_axial, geometric, case, lambda) else {
+            let Some(updated) =
+                self.small_elements(geometry, set, &new_axial, geometric, case, lambda)
+            else {
                 return Solve::Mechanism(None);
             };
             let (f_int, _, local_forces, chord) = self.small_forces(geometry, &updated, &next);
@@ -953,7 +1062,9 @@ impl Ctx<'_> {
                         Slot::Free(g) => {
                             residual[g] = f[dof] - ext[dof];
                             equivalent[g] = eq[dof];
-                            if let SupportCondition::Spring { stiffness_si } = self.conditions[i][dof] {
+                            if let SupportCondition::Spring { stiffness_si } =
+                                self.conditions[i][dof]
+                            {
                                 reaction_frame[i][dof] = -stiffness_si * local_u[dof];
                             }
                         }
@@ -1001,14 +1112,27 @@ impl Ctx<'_> {
                     }
                 }
             }
-            let work = delta_free.iter().zip(&previous).map(|(a, b)| a * b).sum::<f64>().abs();
+            let work = delta_free
+                .iter()
+                .zip(&previous)
+                .map(|(a, b)| a * b)
+                .sum::<f64>()
+                .abs();
             let reference = *energy_reference.get_or_insert(work);
-            let energy = if reference > 0.0 { work / reference } else { 0.0 };
+            let energy = if reference > 0.0 {
+                work / reference
+            } else {
+                0.0
+            };
             metrics = Metrics {
                 iterations: iteration,
                 force,
                 displacement,
-                energy: if iteration == 1 && reference > 0.0 { 1.0 } else { energy },
+                energy: if iteration == 1 && reference > 0.0 {
+                    1.0
+                } else {
+                    energy
+                },
             };
             u = next;
             axial = new_axial;
@@ -1080,7 +1204,9 @@ impl Ctx<'_> {
         let applied: Vec<[f64; 6]> = full.iter().map(|v| v.map(|x| x * lambda)).collect();
         let notional = self.notional(&applied);
         let mut positions: Vec<Vector3<f64>> = (0..n)
-            .map(|i| geometry.positions[i] + Vector3::new(start_u[i][0], start_u[i][1], start_u[i][2]))
+            .map(|i| {
+                geometry.positions[i] + Vector3::new(start_u[i][0], start_u[i][1], start_u[i][2])
+            })
             .collect();
         let mut rotations = start_r.to_vec();
         // Released (inactive) degrees and restrained degrees keep zero increments.
@@ -1117,8 +1243,14 @@ impl Ctx<'_> {
                     continue;
                 }
                 let [ia, ib] = geometry.bars[e].bar.nodes;
-                let a = EndState { position: positions[ia], rotation: rotations[ia] };
-                let b = EndState { position: positions[ib], rotation: rotations[ib] };
+                let a = EndState {
+                    position: positions[ia],
+                    rotation: rotations[ia],
+                };
+                let b = EndState {
+                    position: positions[ib],
+                    rotation: rotations[ib],
+                };
                 let pretension = lambda * self.pretension(e);
                 let forces = bar.forces(&a, &b, pretension);
                 max_local = max_local.max(forces.max_local_rotation);
@@ -1169,7 +1301,7 @@ impl Ctx<'_> {
                         }
                     }
                 }
-                let g = self.from_frame(i, &spring);
+                let g = self.to_global(i, &spring);
                 for dof in 0..6 {
                     f_int[i][dof] += g[dof];
                 }
@@ -1188,7 +1320,9 @@ impl Ctx<'_> {
                     match numbering.slots[i][dof] {
                         Slot::Free(g) => {
                             residual[g] = f[dof] - e[dof];
-                            if let SupportCondition::Spring { stiffness_si } = self.conditions[i][dof] {
+                            if let SupportCondition::Spring { stiffness_si } =
+                                self.conditions[i][dof]
+                            {
                                 reaction_frame[i][dof] = -stiffness_si * local_u[dof];
                             }
                         }
@@ -1210,7 +1344,14 @@ impl Ctx<'_> {
             }
             let elastic = || {
                 // Elastic stiffness of the active set on the initial geometry.
-                let Some(plain) = self.small_elements(geometry, set, &vec![0.0; geometry.bars.len()], false, case, lambda) else {
+                let Some(plain) = self.small_elements(
+                    geometry,
+                    set,
+                    &vec![0.0; geometry.bars.len()],
+                    false,
+                    case,
+                    lambda,
+                ) else {
                     return false;
                 };
                 let mut k0 = SymmetricTriplets::new(numbering.free);
@@ -1253,7 +1394,9 @@ impl Ctx<'_> {
             let extent = positions.iter().fold(0.0_f64, |m, p| m.max(p.amax()));
             let floor = 64.0
                 * f64::EPSILON
-                * bars.iter().fold(0.0_f64, |m, b| m.max(b.props.e * b.props.area * extent.max(b.l0) / b.l0));
+                * bars.iter().fold(0.0_f64, |m, b| {
+                    m.max(b.props.e * b.props.area * extent.max(b.l0) / b.l0)
+                });
             let force_met = norm_inf(&residual) <= (self.s.force_tolerance * scale).max(floor);
             let converged_now = force_met
                 && (last_delta.is_none()
@@ -1261,19 +1404,23 @@ impl Ctx<'_> {
                         && metrics.energy <= self.s.energy_tolerance));
             if converged_now && force.is_finite() {
                 if max_local > MAX_LOCAL_ROTATION_RAD {
-                    return Solve::NotConverged(Metrics { iterations: u32::MAX, ..metrics });
+                    return Solve::NotConverged(Metrics {
+                        iterations: u32::MAX,
+                        ..metrics
+                    });
                 }
                 // Stability is judged at the equilibrium state only: the
                 // tangent there must be positive definite.
                 if evaluation > 0
-                    && let Err(outcome) = self.factor(&kff, &elastic, true, &describe)
+                    && let Err(outcome) = self.factor(&kff, elastic, true, &describe)
                 {
                     return outcome;
                 }
                 let mut chord = vec![Vector3::zeros(); bars.len()];
                 for (e, bar) in geometry.bars.iter().enumerate() {
                     let [ia, ib] = bar.bar.nodes;
-                    chord[e] = (positions[ib] - geometry.positions[ib]) - (positions[ia] - geometry.positions[ia]);
+                    chord[e] = (positions[ib] - geometry.positions[ib])
+                        - (positions[ia] - geometry.positions[ia]);
                 }
                 return Solve::Converged(Box::new(State {
                     numbering: numbering.clone(),
@@ -1299,7 +1446,7 @@ impl Ctx<'_> {
             // meaning anything physical; the iteration then continues with
             // the tangent of the start state (modified Newton), and stability
             // is checked again at the converged state.
-            let mut fresh = match self.factor(&kff, &elastic, true, &describe) {
+            let mut fresh = match self.factor(&kff, elastic, true, &describe) {
                 Ok(f) => Some(f),
                 Err(outcome @ (Solve::Cancelled | Solve::LimitExceeded(_))) => return outcome,
                 Err(outcome) => {
@@ -1317,9 +1464,18 @@ impl Ctx<'_> {
             };
             let rhs: Vec<f64> = residual.iter().map(|r| -r).collect();
             let solution = factor.solve(&rhs);
-            let work = solution.iter().zip(&residual).map(|(a, b)| a * b).sum::<f64>().abs();
+            let work = solution
+                .iter()
+                .zip(&residual)
+                .map(|(a, b)| a * b)
+                .sum::<f64>()
+                .abs();
             let reference = *energy_reference.get_or_insert(work);
-            metrics.energy = if reference > 0.0 { work / reference } else { 0.0 };
+            metrics.energy = if reference > 0.0 {
+                work / reference
+            } else {
+                0.0
+            };
             metrics.iterations = evaluation + 1;
             let mut delta = vec![0.0; 6 * n];
             for i in 0..n {
@@ -1329,7 +1485,7 @@ impl Ctx<'_> {
                         local[dof] = solution[g];
                     }
                 }
-                let g = self.from_frame(i, &local);
+                let g = self.to_global(i, &local);
                 delta[6 * i..6 * i + 6].copy_from_slice(&g);
                 positions[i] += Vector3::new(g[0], g[1], g[2]);
                 rotations[i] = exp_so3(&Vector3::new(g[3], g[4], g[5])) * rotations[i];
@@ -1370,7 +1526,14 @@ impl Ctx<'_> {
     }
 
     /// Updates the active set from a converged state; returns the number of changes.
-    fn update_set(&self, geometry: &Geometry, state: &State, set: &mut ActiveSet, lambda: f64, corot: bool) -> u32 {
+    fn update_set(
+        &self,
+        geometry: &Geometry,
+        state: &State,
+        set: &mut ActiveSet,
+        lambda: f64,
+        corot: bool,
+    ) -> u32 {
         let mut changes = 0;
         let force_scale = state
             .applied
@@ -1386,9 +1549,14 @@ impl Ctx<'_> {
                 MemberBehavior::Cable { pretension_n } => (true, false, pretension_n * lambda),
                 _ => continue,
             };
-            let elements: Vec<usize> = (0..self.member_of.len()).filter(|e| self.member_of[*e] == m).collect();
+            let elements: Vec<usize> = (0..self.member_of.len())
+                .filter(|e| self.member_of[*e] == m)
+                .collect();
             let n = if set.members[m] {
-                elements.iter().map(|e| state.axial[*e]).fold(f64::INFINITY, f64::min)
+                elements
+                    .iter()
+                    .map(|e| state.axial[*e])
+                    .fold(f64::INFINITY, f64::min)
             } else {
                 // Trial force of the slack bar from the end displacements.
                 elements
@@ -1397,8 +1565,10 @@ impl Ctx<'_> {
                         let bar = &geometry.bars[*e].bar;
                         let [ia, ib] = bar.nodes;
                         let elongation = if corot {
-                            let pa = geometry.positions[ia] + Vector3::new(state.u[ia][0], state.u[ia][1], state.u[ia][2]);
-                            let pb = geometry.positions[ib] + Vector3::new(state.u[ib][0], state.u[ib][1], state.u[ib][2]);
+                            let pa = geometry.positions[ia]
+                                + Vector3::new(state.u[ia][0], state.u[ia][1], state.u[ia][2]);
+                            let pb = geometry.positions[ib]
+                                + Vector3::new(state.u[ib][0], state.u[ib][1], state.u[ib][2]);
                             (pb - pa).norm() - bar.length
                         } else {
                             let x: Vector3<f64> = bar.rotation.row(0).transpose();
@@ -1431,7 +1601,9 @@ impl Ctx<'_> {
             .fold(0.0_f64, |m, v| m.max(v.abs()));
         for (i, condition) in self.conditions.iter().enumerate() {
             for (dof, c) in condition.iter().enumerate() {
-                let SupportCondition::Unilateral { prevents_positive } = c else { continue };
+                let SupportCondition::Unilateral { prevents_positive } = c else {
+                    continue;
+                };
                 let sense = if *prevents_positive { 1.0 } else { -1.0 };
                 let local_u = self.to_frame(i, &state.u[i]);
                 let engaged = set.engaged[i][dof];
@@ -1451,6 +1623,7 @@ impl Ctx<'_> {
         changes
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn solve_at(
         &self,
         formulation: &Formulation3,
@@ -1462,14 +1635,29 @@ impl Ctx<'_> {
         start: &State,
     ) -> Solve {
         match formulation {
-            Formulation3::Small(geometric) => self.solve_small(geometry, set, case, lambda, *geometric, &start.u),
-            Formulation3::Corotational => self.solve_corotational(geometry, bars, set, case, lambda, &start.u, &start.rotations),
+            Formulation3::Small(geometric) => {
+                self.solve_small(geometry, set, case, lambda, *geometric, &start.u)
+            }
+            Formulation3::Corotational => self.solve_corotational(
+                geometry,
+                bars,
+                set,
+                case,
+                lambda,
+                &start.u,
+                &start.rotations,
+            ),
         }
     }
 
     fn zero_state(&self, n: usize) -> State {
         State {
-            numbering: Numbering { slots: Vec::new(), free: 0, prescribed: 0, active: Vec::new() },
+            numbering: Numbering {
+                slots: Vec::new(),
+                free: 0,
+                prescribed: 0,
+                active: Vec::new(),
+            },
             u: vec![[0.0; 6]; n],
             rotations: vec![Matrix3::identity(); n],
             axial: Vec::new(),
@@ -1493,7 +1681,12 @@ impl Ctx<'_> {
         steps: u32,
         record: bool,
         diagnostics: &mut Vec<Diagnostic>,
-    ) -> (NonlinearState, f64, Vec<StepRecord>, Option<(State, ActiveSet)>) {
+    ) -> (
+        NonlinearState,
+        f64,
+        Vec<StepRecord>,
+        Option<(State, ActiveSet)>,
+    ) {
         let n = geometry.positions.len();
         let bars = match formulation {
             Formulation3::Corotational => self.co_bars(geometry),
@@ -1598,7 +1791,12 @@ impl Ctx<'_> {
         if cuts > 0 {
             diagnostics.push(diagnostic(Severity::Warning, "increment_cut", format!("Caso '{case_id}': {cuts} incrementos foram divididos ao meio por falta de convergência; o caminho registrado mostra todas as tentativas.")));
         }
-        (NonlinearState::Converged, reached, records, Some((last, set)))
+        (
+            NonlinearState::Converged,
+            reached,
+            records,
+            Some((last, set)),
+        )
     }
 
     /// Linearized buckling about the first-order state of the case.
@@ -1650,7 +1848,9 @@ impl Ctx<'_> {
         }
         for (i, condition) in self.conditions.iter().enumerate() {
             for (dof, c) in condition.iter().enumerate() {
-                if let (SupportCondition::Spring { stiffness_si }, Slot::Free(g)) = (c, numbering.slots[i][dof]) {
+                if let (SupportCondition::Spring { stiffness_si }, Slot::Free(g)) =
+                    (c, numbering.slots[i][dof])
+                {
                     k.add_upper(g, g, *stiffness_si);
                 }
             }
@@ -1685,12 +1885,16 @@ impl Ctx<'_> {
                             local[dof] = vector[g];
                         }
                     }
-                    let g = self.from_frame(i, &local);
+                    let g = self.to_global(i, &local);
                     translations[i] = Vector3::new(g[0], g[1], g[2]);
                 }
                 let max_t = translations.iter().fold(0.0_f64, |m, v| m.max(v.norm()));
                 let max_all = vector.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
-                let scale = if max_t > 1.0e-12 * max_all { max_t } else { max_all.max(f64::MIN_POSITIVE) };
+                let scale = if max_t > 1.0e-12 * max_all {
+                    max_t
+                } else {
+                    max_all.max(f64::MIN_POSITIVE)
+                };
                 shapes.push(translations.iter().map(|t| t / scale).collect());
                 let mut components: Vec<(usize, f64)> = vector
                     .iter()
@@ -1737,7 +1941,11 @@ impl Ctx<'_> {
             .fold(f64::INFINITY, f64::min);
         for imperfection in &self.s.imperfections {
             match imperfection {
-                Imperfection::GlobalSway { direction, ratio, origin } => {
+                Imperfection::GlobalSway {
+                    direction,
+                    ratio,
+                    origin,
+                } => {
                     let d = Vector3::from(*direction);
                     let mut largest: f64 = 0.0;
                     for p in positions.iter_mut() {
@@ -1753,8 +1961,14 @@ impl Ctx<'_> {
                         largest_effect: largest,
                     });
                 }
-                Imperfection::MemberBow { member, axis, amplitude_m, origin } => {
-                    let Some(mm) = self.model.members.iter().find(|m| m.member.id == *member) else {
+                Imperfection::MemberBow {
+                    member,
+                    axis,
+                    amplitude_m,
+                    origin,
+                } => {
+                    let Some(mm) = self.model.members.iter().find(|m| m.member.id == *member)
+                    else {
                         continue;
                     };
                     let direction: Vector3<f64> = match axis {
@@ -1803,22 +2017,38 @@ impl Ctx<'_> {
             nodes: Vec::new(),
             segments: Vec::new(),
         };
-        let fail = |report: NonlinearCaseReport, status| CaseRun { report, result: None, status };
+        let fail = |report: NonlinearCaseReport, status| CaseRun {
+            report,
+            result: None,
+            status,
+        };
         let mut positions = self.model.positions.clone();
         report.imperfections = self.sway_and_bows(&mut positions);
         let Some(bars) = rebuild(self.model, &positions) else {
-            diagnostics.push(diagnostic(Severity::Error, "imperfection_degenerate", format!("Caso '{case_id}': a geometria imperfeita degenera uma barra.")));
+            diagnostics.push(diagnostic(
+                Severity::Error,
+                "imperfection_degenerate",
+                format!("Caso '{case_id}': a geometria imperfeita degenera uma barra."),
+            ));
             report.state = NonlinearState::OutsideDomain;
             return fail(report, AnalysisStatus::Refused);
         };
         let mut geometry = Geometry { positions, bars };
         let formulation = self.s.formulation;
         // First-order reference (amplification and buckling).
-        let needs_reference = formulation != GeometricFormulation::FirstOrder || self.s.buckling.is_some();
+        let needs_reference =
+            formulation != GeometricFormulation::FirstOrder || self.s.buckling.is_some();
         let mut first_order_max = None;
         if needs_reference {
             let mut scratch = Vec::new();
-            let (state, _, _, solution) = self.path(&Formulation3::Small(false), &geometry, case, 1, false, &mut scratch);
+            let (state, _, _, solution) = self.path(
+                &Formulation3::Small(false),
+                &geometry,
+                case,
+                1,
+                false,
+                &mut scratch,
+            );
             if let (NonlinearState::Converged, Some((reference, set))) = (state, solution) {
                 first_order_max = Some(
                     reference.u[..self.model.user_nodes]
@@ -1851,8 +2081,14 @@ impl Ctx<'_> {
                         return fail(report, AnalysisStatus::Unstable);
                     }
                     if !buckling.lateral_torsional_covered {
-                        let bending = self.input.members.iter().any(|m| m.behavior == MemberBehavior::Frame)
-                            && reference.local_forces.iter().any(|f| f[4].abs() + f[5].abs() + f[10].abs() + f[11].abs() > 0.0);
+                        let bending =
+                            self.input
+                                .members
+                                .iter()
+                                .any(|m| m.behavior == MemberBehavior::Frame)
+                                && reference.local_forces.iter().any(|f| {
+                                    f[4].abs() + f[5].abs() + f[10].abs() + f[11].abs() > 0.0
+                                });
                         if bending {
                             diagnostics.push(diagnostic(Severity::Warning, "lateral_torsional_buckling_not_covered", format!("Caso '{case_id}': há barras fletidas no estado de referência; a flambagem lateral com torção não é coberta pela formulação e os fatores críticos podem estar contra a segurança para esse modo.")));
                         }
@@ -1860,7 +2096,12 @@ impl Ctx<'_> {
                     // Modal imperfections from the perfect structure.
                     let mut modal = false;
                     for imperfection in &self.s.imperfections {
-                        if let Imperfection::Modal { mode, amplitude_m, origin } = imperfection {
+                        if let Imperfection::Modal {
+                            mode,
+                            amplitude_m,
+                            origin,
+                        } = imperfection
+                        {
                             let Some(shape) = shapes.get(*mode as usize - 1) else {
                                 diagnostics.push(diagnostic(Severity::Error, "modal_imperfection_unavailable", format!("Caso '{case_id}': o modo {mode} não foi encontrado; a imperfeição modal não pode ser aplicada.")));
                                 report.buckling = Some(buckling);
@@ -1891,7 +2132,11 @@ impl Ctx<'_> {
                 }
             } else if self.s.buckling.is_some() {
                 report.buckling = Some(BucklingReport {
-                    state: if state == NonlinearState::Mechanism { BucklingState::Mechanism } else { BucklingState::NotConverged },
+                    state: if state == NonlinearState::Mechanism {
+                        BucklingState::Mechanism
+                    } else {
+                        BucklingState::NotConverged
+                    },
                     method: stability::METHOD.into(),
                     iterations: 0,
                     modes: Vec::new(),
@@ -1908,7 +2153,8 @@ impl Ctx<'_> {
             GeometricFormulation::PDelta => Formulation3::Small(true),
             GeometricFormulation::Corotational => Formulation3::Corotational,
         };
-        let (state, reached, steps, solution) = self.path(&kind, &geometry, case, self.s.load_steps, true, diagnostics);
+        let (state, reached, steps, solution) =
+            self.path(&kind, &geometry, case, self.s.load_steps, true, diagnostics);
         report.state = state;
         report.load_factor_reached = reached;
         report.steps = steps;
@@ -1922,7 +2168,8 @@ impl Ctx<'_> {
             };
             return fail(report, status);
         };
-        let (case_result, nodes, segments, second) = self.outputs(&geometry, &state, &set, case, formulation);
+        let (case_result, nodes, segments, second) =
+            self.outputs(&geometry, &state, &set, case, formulation);
         report.max_translation_m = Some(
             state.u[..self.model.user_nodes]
                 .iter()
@@ -1942,7 +2189,14 @@ impl Ctx<'_> {
             .members
             .iter()
             .enumerate()
-            .filter(|(_, m)| matches!(m.behavior, MemberBehavior::TensionOnly | MemberBehavior::CompressionOnly | MemberBehavior::Cable { .. }))
+            .filter(|(_, m)| {
+                matches!(
+                    m.behavior,
+                    MemberBehavior::TensionOnly
+                        | MemberBehavior::CompressionOnly
+                        | MemberBehavior::Cable { .. }
+                )
+            })
             .map(|(index, m)| MemberActivity {
                 member: m.id.clone(),
                 behavior: match m.behavior {
@@ -1972,7 +2226,11 @@ impl Ctx<'_> {
                         dof: DOF_LABELS[dof].into(),
                         engaged,
                         displacement: if engaged { 0.0 } else { local_u[dof] },
-                        reaction: if engaged { state.reaction_frame[i][dof] } else { 0.0 },
+                        reaction: if engaged {
+                            state.reaction_frame[i][dof]
+                        } else {
+                            0.0
+                        },
                     });
                 }
             }
@@ -2002,15 +2260,28 @@ impl Ctx<'_> {
         set: &ActiveSet,
         case: usize,
         formulation: GeometricFormulation,
-    ) -> (CaseResult, Vec<DiscreteNodeState>, Vec<SegmentState>, [f64; 3]) {
+    ) -> (
+        CaseResult,
+        Vec<DiscreteNodeState>,
+        Vec<SegmentState>,
+        [f64; 3],
+    ) {
         let n = geometry.positions.len();
         let corot = formulation == GeometricFormulation::Corotational;
         let numbering = &state.numbering;
         let displacements = (0..self.model.user_nodes)
             .map(|i| NodeDisplacement {
                 node: self.model.labels[i].clone(),
-                translation_m: numbering.active[i][0].then_some([state.u[i][0], state.u[i][1], state.u[i][2]]),
-                rotation_rad: numbering.active[i][1].then_some([state.u[i][3], state.u[i][4], state.u[i][5]]),
+                translation_m: numbering.active[i][0].then_some([
+                    state.u[i][0],
+                    state.u[i][1],
+                    state.u[i][2],
+                ]),
+                rotation_rad: numbering.active[i][1].then_some([
+                    state.u[i][3],
+                    state.u[i][4],
+                    state.u[i][5],
+                ]),
             })
             .collect();
         let mut reactions = Vec::new();
@@ -2021,7 +2292,7 @@ impl Ctx<'_> {
                         && matches!(self.conditions[i][dof], SupportCondition::Spring { .. }))
             });
             if has {
-                let g = self.from_frame(i, &state.reaction_frame[i]);
+                let g = self.to_global(i, &state.reaction_frame[i]);
                 reactions.push(NodeReaction {
                     node: self.model.labels[i].clone(),
                     force_n: [g[0], g[1], g[2]],
@@ -2036,15 +2307,28 @@ impl Ctx<'_> {
                 initial_position_m: geometry.positions[i].into(),
                 translation_m: [state.u[i][0], state.u[i][1], state.u[i][2]],
                 rotation_rad: [state.u[i][3], state.u[i][4], state.u[i][5]],
-                applied_force_n: [state.applied[i][0], state.applied[i][1], state.applied[i][2]],
-                applied_moment_nm: [state.applied[i][3], state.applied[i][4], state.applied[i][5]],
+                applied_force_n: [
+                    state.applied[i][0],
+                    state.applied[i][1],
+                    state.applied[i][2],
+                ],
+                applied_moment_nm: [
+                    state.applied[i][3],
+                    state.applied[i][4],
+                    state.applied[i][5],
+                ],
                 notional_force_n: state.notional[i].into(),
             });
         }
         let mut segments = Vec::new();
         let mut members = Vec::new();
         for mm in &self.model.members {
-            let member_index = self.input.members.iter().position(|m| std::ptr::eq(m, mm.member)).unwrap_or(0);
+            let member_index = self
+                .input
+                .members
+                .iter()
+                .position(|m| std::ptr::eq(m, mm.member))
+                .unwrap_or(0);
             let active = set.members[member_index];
             for (k, e) in mm.segments.iter().enumerate() {
                 let bar = &geometry.bars[*e].bar;
@@ -2053,11 +2337,21 @@ impl Ctx<'_> {
                     index: k as u32,
                     axial_force_n: if active { state.axial[*e] } else { 0.0 },
                     axis: bar.rotation.row(0).transpose().into(),
-                    chord_translation_m: if active { state.chord[*e].into() } else { [0.0; 3] },
+                    chord_translation_m: if active {
+                        state.chord[*e].into()
+                    } else {
+                        [0.0; 3]
+                    },
                 });
             }
             let axial = analysis::axial_only(mm.member.behavior);
-            let forces = |e: usize| -> [f64; 12] { if active { state.local_forces[e] } else { [0.0; 12] } };
+            let forces = |e: usize| -> [f64; 12] {
+                if active {
+                    state.local_forces[e]
+                } else {
+                    [0.0; 12]
+                }
+            };
             let first = forces(mm.segments[0]);
             let last = forces(*mm.segments.last().unwrap_or(&mm.segments[0]));
             let mut ends = [[0.0; 6]; 2];
@@ -2067,7 +2361,10 @@ impl Ctx<'_> {
             // statics of its own segment from the segment start forces.
             let count = mm.segments.len();
             let mut xs: Vec<f64> = (0..self.input.settings.stations_per_member)
-                .map(|k| mm.length * f64::from(k) / f64::from(self.input.settings.stations_per_member - 1))
+                .map(|k| {
+                    mm.length * f64::from(k)
+                        / f64::from(self.input.settings.stations_per_member - 1)
+                })
                 .collect();
             for k in 1..count {
                 xs.push(mm.length * k as f64 / count as f64);
@@ -2085,7 +2382,11 @@ impl Ctx<'_> {
                     let fs = Vector3::new(f[0], f[1], f[2]);
                     let ms = Vector3::new(f[3], f[4], f[5]);
                     let local_x = (x - x0) * bar.length / (mm.length / count as f64);
-                    let (lf, lm) = if active { loads_before(&bar.loads[case], bar.length, local_x) } else { (Vector3::zeros(), Vector3::zeros()) };
+                    let (lf, lm) = if active {
+                        loads_before(&bar.loads[case], bar.length, local_x)
+                    } else {
+                        (Vector3::zeros(), Vector3::zeros())
+                    };
                     let force = -(fs + lf);
                     let moment = -(ms + (Vector3::x() * -local_x).cross(&fs) + lm);
                     StationForces {
@@ -2118,14 +2419,20 @@ impl Ctx<'_> {
             &reactions,
             second_order,
             corot,
-            self.input.settings.equilibrium_tolerance.max(self.s.force_tolerance),
+            self.input
+                .settings
+                .equilibrium_tolerance
+                .max(self.s.force_tolerance),
         );
         let external_work_j = 0.5
             * nodes
                 .iter()
                 .map(|s| {
                     (0..3)
-                        .map(|k| (s.applied_force_n[k] + s.notional_force_n[k]) * s.translation_m[k] + s.applied_moment_nm[k] * s.rotation_rad[k])
+                        .map(|k| {
+                            (s.applied_force_n[k] + s.notional_force_n[k]) * s.translation_m[k]
+                                + s.applied_moment_nm[k] * s.rotation_rad[k]
+                        })
                         .sum::<f64>()
                 })
                 .sum::<f64>();
@@ -2157,7 +2464,8 @@ impl Ctx<'_> {
 pub fn second_order_moment(segments: &[SegmentState]) -> [f64; 3] {
     let mut total = Vector3::zeros();
     for s in segments {
-        total += Vector3::from(s.axis).cross(&Vector3::from(s.chord_translation_m)) * s.axial_force_n;
+        total +=
+            Vector3::from(s.axis).cross(&Vector3::from(s.chord_translation_m)) * s.axial_force_n;
     }
     total.into()
 }
@@ -2175,14 +2483,25 @@ pub fn check_equilibrium(
     tolerance: f64,
 ) -> Equilibrium {
     let (low, high) = input.nodes.iter().fold(
-        (Vector3::repeat(f64::INFINITY), Vector3::repeat(f64::NEG_INFINITY)),
+        (
+            Vector3::repeat(f64::INFINITY),
+            Vector3::repeat(f64::NEG_INFINITY),
+        ),
         |(lo, hi), n| {
             let p = Vector3::from(n.position_m);
             (lo.inf(&p), hi.sup(&p))
         },
     );
-    let reference = if input.nodes.is_empty() { Vector3::zeros() } else { (low + high) / 2.0 };
-    let extent = if input.nodes.is_empty() { 1.0 } else { ((high - low) / 2.0).norm().max(1.0) };
+    let reference = if input.nodes.is_empty() {
+        Vector3::zeros()
+    } else {
+        (low + high) / 2.0
+    };
+    let extent = if input.nodes.is_empty() {
+        1.0
+    } else {
+        ((high - low) / 2.0).norm().max(1.0)
+    };
     let position: BTreeMap<&str, Vector3<f64>> = nodes
         .iter()
         .map(|s| {
@@ -2206,7 +2525,10 @@ pub fn check_equilibrium(
     let (mut rf, mut rm) = (Vector3::zeros(), Vector3::zeros());
     for r in reactions {
         let f = Vector3::from(r.force_n);
-        let p = position.get(r.node.as_str()).copied().unwrap_or_else(Vector3::zeros);
+        let p = position
+            .get(r.node.as_str())
+            .copied()
+            .unwrap_or_else(Vector3::zeros);
         let m = p.cross(&f) + Vector3::from(r.moment_nm);
         rf += f;
         rm += m;
@@ -2267,7 +2589,9 @@ pub fn run(input: &AnalysisInput, cancel: &AtomicBool) -> AnalysisResult {
     };
     let mut diagnostics: Vec<Diagnostic> = analysis::validate(input)
         .into_iter()
-        .filter(|d| d.code != "nonlinear_member_requires_pru_026" && d.code != "unilateral_requires_pru_026")
+        .filter(|d| {
+            d.code != "nonlinear_member_requires_pru_026" && d.code != "unilateral_requires_pru_026"
+        })
         .collect();
     diagnostics.extend(validate_nonlinear(input, &settings));
     let finish = |mut result: AnalysisResult, mut diagnostics: Vec<Diagnostic>, report, status| {
@@ -2287,7 +2611,12 @@ pub fn run(input: &AnalysisInput, cancel: &AtomicBool) -> AnalysisResult {
     let Some(model) = analysis::discretize(input, &mut diagnostics) else {
         return finish(result, diagnostics, report, AnalysisStatus::Refused);
     };
-    let node_index: BTreeMap<&str, usize> = input.nodes.iter().enumerate().map(|(i, n)| (n.id.as_str(), i)).collect();
+    let node_index: BTreeMap<&str, usize> = input
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.id.as_str(), i))
+        .collect();
     let count = model.positions.len();
     let mut frames = vec![Matrix3::identity(); count];
     let mut conditions = vec![[SupportCondition::Free; 6]; count];
@@ -2324,9 +2653,20 @@ pub fn run(input: &AnalysisInput, cancel: &AtomicBool) -> AnalysisResult {
     let numbering = ctx.numbering(&model.elements, &ctx.initial_set());
     result.dofs.free = numbering.free;
     result.dofs.prescribed = numbering.prescribed;
-    result.dofs.inactive_eliminated = numbering.active.iter().map(|a| 3 * (usize::from(!a[0]) + usize::from(!a[1]))).sum();
+    result.dofs.inactive_eliminated = numbering
+        .active
+        .iter()
+        .map(|a| 3 * (usize::from(!a[0]) + usize::from(!a[1])))
+        .sum();
     if numbering.free > input.settings.max_dofs {
-        diagnostics.push(diagnostic(Severity::Error, "dof_limit_exceeded", format!("O modelo tem {} equações livres, acima do limite de {}.", numbering.free, input.settings.max_dofs)));
+        diagnostics.push(diagnostic(
+            Severity::Error,
+            "dof_limit_exceeded",
+            format!(
+                "O modelo tem {} equações livres, acima do limite de {}.",
+                numbering.free, input.settings.max_dofs
+            ),
+        ));
         return finish(result, diagnostics, report, AnalysisStatus::LimitExceeded);
     }
     let mut status = AnalysisStatus::Solved;
@@ -2376,39 +2716,70 @@ pub fn recheck(input: &AnalysisInput, result: &AnalysisResult) -> Result<(), Str
     }
     // Only a complete, converged answer can be accepted by the client.
     if result.status != AnalysisStatus::Solved || result.cases.len() != input.load_cases.len() {
-        return Err("resultado não linear incompleto, instável ou não convergido: nada a aceitar".into());
+        return Err(
+            "resultado não linear incompleto, instável ou não convergido: nada a aceitar".into(),
+        );
     }
     let mut diagnostics = Vec::new();
     let Some(model) = analysis::discretize(input, &mut diagnostics) else {
         return Err("a entrada não pôde ser discretizada no cliente".into());
     };
-    let tolerance = input.settings.equilibrium_tolerance.max(settings.force_tolerance);
+    let tolerance = input
+        .settings
+        .equilibrium_tolerance
+        .max(settings.force_tolerance);
     let deformed = settings.formulation == GeometricFormulation::Corotational;
     // Bound of the geometric imperfections.
-    let (zmin, zmax) = input.nodes.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), n| (a.min(n.position_m[2]), b.max(n.position_m[2])));
+    let (zmin, zmax) = input
+        .nodes
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), n| {
+            (a.min(n.position_m[2]), b.max(n.position_m[2]))
+        });
     let bound = settings.imperfections.iter().fold(1.0e-9, |acc, imp| {
         acc + match imp {
             Imperfection::GlobalSway { ratio, .. } => ratio.abs() * (zmax - zmin).max(0.0),
-            Imperfection::MemberBow { amplitude_m, .. } | Imperfection::Modal { amplitude_m, .. } => amplitude_m.abs(),
+            Imperfection::MemberBow { amplitude_m, .. }
+            | Imperfection::Modal { amplitude_m, .. } => amplitude_m.abs(),
             Imperfection::NotionalLoads { .. } => 0.0,
         }
     });
-    for ((case, declared), nl) in input.load_cases.iter().zip(&result.cases).zip(&report.cases) {
-        if nl.case != case.id || nl.state != NonlinearState::Converged || nl.nodes.len() != model.positions.len() {
-            return Err(format!("caso '{}': estado ou nós discretos incoerentes", case.id));
+    for ((case, declared), nl) in input
+        .load_cases
+        .iter()
+        .zip(&result.cases)
+        .zip(&report.cases)
+    {
+        if nl.case != case.id
+            || nl.state != NonlinearState::Converged
+            || nl.nodes.len() != model.positions.len()
+        {
+            return Err(format!(
+                "caso '{}': estado ou nós discretos incoerentes",
+                case.id
+            ));
         }
         for (k, state) in nl.nodes.iter().enumerate() {
             let p = Vector3::from(state.initial_position_m);
             if state.node != model.labels[k] || (p - model.positions[k]).amax() > bound {
-                return Err(format!("caso '{}': geometria analisada difere da entrada além das imperfeições declaradas", case.id));
+                return Err(format!(
+                    "caso '{}': geometria analisada difere da entrada além das imperfeições declaradas",
+                    case.id
+                ));
             }
             let mut expected = Vector3::zeros();
             for imp in &settings.imperfections {
-                if let Imperfection::NotionalLoads { direction, ratio, .. } = imp {
-                    expected += Vector3::from(*direction) * (ratio * (-state.applied_force_n[2]).max(0.0));
+                if let Imperfection::NotionalLoads {
+                    direction, ratio, ..
+                } = imp
+                {
+                    expected +=
+                        Vector3::from(*direction) * (ratio * (-state.applied_force_n[2]).max(0.0));
                 }
             }
-            if (expected - Vector3::from(state.notional_force_n)).amax() > 1.0e-9 * (1.0 + Vector3::from(state.applied_force_n).amax()) {
+            if (expected - Vector3::from(state.notional_force_n)).amax()
+                > 1.0e-9 * (1.0 + Vector3::from(state.applied_force_n).amax())
+            {
                 return Err(format!("caso '{}': cargas nocionais incoerentes", case.id));
             }
         }
@@ -2423,20 +2794,43 @@ pub fn recheck(input: &AnalysisInput, result: &AnalysisResult) -> Result<(), Str
             }
         }
         // Applied actions tied to the input loads (force resultant).
-        let input_total = analysis::equilibrium(input, &model, case, &[], [1.0, 1.0], tolerance).applied_force_n;
-        let reported: Vector3<f64> = nl.nodes.iter().map(|s| Vector3::from(s.applied_force_n)).sum();
-        let scale = nl.nodes.iter().map(|s| Vector3::from(s.applied_force_n).amax()).fold(1.0_f64, f64::max);
-        if (reported - Vector3::from(input_total)).amax() > 1.0e-9 * scale * (1.0 + nl.nodes.len() as f64).sqrt() {
-            return Err(format!("caso '{}': ações aplicadas declaradas diferem das ações da entrada", case.id));
+        let input_total =
+            analysis::equilibrium(input, &model, case, &[], [1.0, 1.0], tolerance).applied_force_n;
+        let reported: Vector3<f64> = nl
+            .nodes
+            .iter()
+            .map(|s| Vector3::from(s.applied_force_n))
+            .sum();
+        let scale = nl
+            .nodes
+            .iter()
+            .map(|s| Vector3::from(s.applied_force_n).amax())
+            .fold(1.0_f64, f64::max);
+        if (reported - Vector3::from(input_total)).amax()
+            > 1.0e-9 * scale * (1.0 + nl.nodes.len() as f64).sqrt()
+        {
+            return Err(format!(
+                "caso '{}': ações aplicadas declaradas diferem das ações da entrada",
+                case.id
+            ));
         }
         // Chord translations agree with the node translations where the
         // flexible ends are the nodes (no offsets, continuous translations).
         if !deformed {
-            let index: BTreeMap<&str, usize> = nl.nodes.iter().enumerate().map(|(i, s)| (s.node.as_str(), i)).collect();
+            let index: BTreeMap<&str, usize> = nl
+                .nodes
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (s.node.as_str(), i))
+                .collect();
             let mut k = 0;
             for mm in &model.members {
                 let simple = mm.member.offsets_m.iter().flatten().all(|v| *v == 0.0)
-                    && mm.member.releases.iter().all(|end| end[..3].iter().all(|c| *c == EndCondition::Continuous));
+                    && mm
+                        .member
+                        .releases
+                        .iter()
+                        .all(|end| end[..3].iter().all(|c| *c == EndCondition::Continuous));
                 for e in &mm.segments {
                     let Some(seg) = nl.segments.get(k) else {
                         return Err(format!("caso '{}': subelementos ausentes", case.id));
@@ -2446,12 +2840,18 @@ pub fn recheck(input: &AnalysisInput, result: &AnalysisResult) -> Result<(), Str
                         return Err(format!("caso '{}': subelementos fora de ordem", case.id));
                     }
                     let [ia, ib] = model.elements[*e].bar.nodes;
-                    let (a, b) = (&nl.nodes[index[model.labels[ia].as_str()]], &nl.nodes[index[model.labels[ib].as_str()]]);
+                    let (a, b) = (
+                        &nl.nodes[index[model.labels[ia].as_str()]],
+                        &nl.nodes[index[model.labels[ib].as_str()]],
+                    );
                     let du = Vector3::from(b.translation_m) - Vector3::from(a.translation_m);
                     let chord = Vector3::from(seg.chord_translation_m);
                     let active = seg.axial_force_n != 0.0 || chord.amax() != 0.0;
                     if simple && active && (du - chord).amax() > 1.0e-9 * (1.0 + du.amax()) {
-                        return Err(format!("caso '{}': translação de corda incoerente com os nós", case.id));
+                        return Err(format!(
+                            "caso '{}': translação de corda incoerente com os nós",
+                            case.id
+                        ));
                     }
                 }
             }
@@ -2464,9 +2864,19 @@ pub fn recheck(input: &AnalysisInput, result: &AnalysisResult) -> Result<(), Str
         } else {
             [0.0; 3]
         };
-        let check = check_equilibrium(input, &nl.nodes, &declared.reactions, second, deformed, tolerance);
+        let check = check_equilibrium(
+            input,
+            &nl.nodes,
+            &declared.reactions,
+            second,
+            deformed,
+            tolerance,
+        );
         if !check.passed {
-            return Err(format!("caso '{}': desequilíbrio recalculado de força {:.3e} e de momento {:.3e}", case.id, check.relative_force_error, check.relative_moment_error));
+            return Err(format!(
+                "caso '{}': desequilíbrio recalculado de força {:.3e} e de momento {:.3e}",
+                case.id, check.relative_force_error, check.relative_moment_error
+            ));
         }
         recheck_declared(input, case, nl, second, tolerance)?;
     }
@@ -2485,9 +2895,17 @@ fn recheck_declared(
     second: [f64; 3],
     tolerance: f64,
 ) -> Result<(), String> {
-    let fail = |what: &str| Err(format!("caso '{}': {what} não confere com o estado discreto", case.id));
+    let fail = |what: &str| {
+        Err(format!(
+            "caso '{}': {what} não confere com o estado discreto",
+            case.id
+        ))
+    };
     let close = |a: f64, b: f64| (a - b).abs() <= 1.0e-9 * a.abs().max(b.abs()).max(1.0e-300);
-    if !(0..3).all(|k| (nl.second_order_moment_nm[k] - second[k]).abs() <= 1.0e-9 * (1.0 + Vector3::from(second).amax())) {
+    if !(0..3).all(|k| {
+        (nl.second_order_moment_nm[k] - second[k]).abs()
+            <= 1.0e-9 * (1.0 + Vector3::from(second).amax())
+    }) {
         return fail("momento de segunda ordem declarado");
     }
     let user: BTreeSet<&str> = input.nodes.iter().map(|n| n.id.as_str()).collect();
@@ -2509,7 +2927,12 @@ fn recheck_declared(
         (Some(a), Some(b)) if close(a, b) => {}
         _ => return fail("fator de amplificação declarado"),
     }
-    if (nl.load_factor_reached - 1.0).abs() > 1.0e-12 || !nl.steps.last().is_some_and(|s| s.converged && (s.load_factor - 1.0).abs() <= 1.0e-12) {
+    if (nl.load_factor_reached - 1.0).abs() > 1.0e-12
+        || !nl
+            .steps
+            .last()
+            .is_some_and(|s| s.converged && (s.load_factor - 1.0).abs() <= 1.0e-12)
+    {
         return fail("fator de carga final");
     }
     // Active set: every state-dependent member once, with its rule kept.
@@ -2521,16 +2944,26 @@ fn recheck_declared(
     if state_members.len() != nl.members.len() {
         return fail("lista de barras de comportamento dependente do estado");
     }
-    let force_scale = nl.segments.iter().fold(1.0_f64, |m, s| m.max(s.axial_force_n.abs()));
+    let force_scale = nl
+        .segments
+        .iter()
+        .fold(1.0_f64, |m, s| m.max(s.axial_force_n.abs()));
     let slack = tolerance.max(1.0e-9) * force_scale;
     for (member, activity) in state_members.iter().zip(&nl.members) {
-        let segments: Vec<f64> = nl.segments.iter().filter(|s| s.member == member.id).map(|s| s.axial_force_n).collect();
+        let segments: Vec<f64> = nl
+            .segments
+            .iter()
+            .filter(|s| s.member == member.id)
+            .map(|s| s.axial_force_n)
+            .collect();
         let rule_kept = match member.behavior {
             MemberBehavior::CompressionOnly => activity.axial_force_n <= slack,
             _ => activity.axial_force_n >= -slack,
         };
         let consistent = if activity.active {
-            segments.iter().all(|n| close(*n, activity.axial_force_n) || (n - activity.axial_force_n).abs() <= slack)
+            segments.iter().all(|n| {
+                close(*n, activity.axial_force_n) || (n - activity.axial_force_n).abs() <= slack
+            })
         } else {
             activity.axial_force_n == 0.0 && segments.iter().all(|n| *n == 0.0)
         };
@@ -2544,15 +2977,25 @@ fn recheck_declared(
     for support in &input.supports {
         for (dof, condition) in support.conditions.iter().enumerate() {
             if let SupportCondition::Unilateral { prevents_positive } = condition {
-                expected.insert((support.node.as_str(), DOF_LABELS[dof]), if *prevents_positive { 1.0 } else { -1.0 });
+                expected.insert(
+                    (support.node.as_str(), DOF_LABELS[dof]),
+                    if *prevents_positive { 1.0 } else { -1.0 },
+                );
             }
         }
     }
-    let listed: BTreeSet<(&str, &str)> = nl.supports.iter().map(|s| (s.node.as_str(), s.dof.as_str())).collect();
+    let listed: BTreeSet<(&str, &str)> = nl
+        .supports
+        .iter()
+        .map(|s| (s.node.as_str(), s.dof.as_str()))
+        .collect();
     if expected.len() != nl.supports.len() || listed.len() != nl.supports.len() {
         return fail("lista de apoios unilaterais");
     }
-    let reaction_scale = 1.0 + nl.supports.iter().fold(0.0_f64, |m, s| m.max(s.reaction.abs()));
+    let reaction_scale = 1.0
+        + nl.supports
+            .iter()
+            .fold(0.0_f64, |m, s| m.max(s.reaction.abs()));
     for state in &nl.supports {
         let Some(sense) = expected.get(&(state.node.as_str(), state.dof.as_str())) else {
             return fail("lista de apoios unilaterais");
@@ -2563,12 +3006,16 @@ fn recheck_declared(
             state.reaction == 0.0 && state.displacement * sense <= 1.0e-12
         };
         if !ok {
-            return fail(&format!("estado do apoio unilateral '{}' {}", state.node, state.dof));
+            return fail(&format!(
+                "estado do apoio unilateral '{}' {}",
+                state.node, state.dof
+            ));
         }
     }
     if let Some(b) = &nl.buckling {
         let factors: Vec<f64> = b.modes.iter().map(|m| m.load_factor).collect();
-        let ascending = factors.windows(2).all(|w| w[0] <= w[1]) && factors.iter().all(|f| *f > 0.0);
+        let ascending =
+            factors.windows(2).all(|w| w[0] <= w[1]) && factors.iter().all(|f| *f > 0.0);
         let multiplicities = stability::multiplicities(&factors);
         let ok = !b.usable_as_resistance
             && !b.lateral_torsional_covered

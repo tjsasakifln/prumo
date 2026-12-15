@@ -375,7 +375,10 @@ impl AnalysisPanel {
 
 impl AnalysisPanel {
     /// Controles de segunda ordem; `Err` quando um texto é inválido.
-    fn second_order_controls(&mut self, ui: &mut egui::Ui) -> Result<Option<SecondOrderRequest>, ()> {
+    fn second_order_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+    ) -> Result<Option<SecondOrderRequest>, ()> {
         ui.label(RichText::new("Segunda ordem e estabilidade").strong());
         ui.horizontal_wrapped(|ui| {
             for (value, label) in SECOND_ORDER_CHOICES {
@@ -385,28 +388,36 @@ impl AnalysisPanel {
         if self.second_order.is_empty() {
             return Ok(None);
         }
-        ui.checkbox(&mut self.buckling, "Flambagem elástica (diagnóstico, nunca resistência)");
+        ui.checkbox(
+            &mut self.buckling,
+            "Flambagem elástica (diagnóstico, nunca resistência)",
+        );
         ui.horizontal(|ui| {
             let label = ui.label("Subelementos por barra (vazio = 4)");
-            ui.text_edit_singleline(&mut self.segments).labelled_by(label.id);
+            ui.text_edit_singleline(&mut self.segments)
+                .labelled_by(label.id);
         });
         ui.horizontal(|ui| {
             let label = ui.label("Incrementos de carga (vazio = 1)");
-            ui.text_edit_singleline(&mut self.load_steps).labelled_by(label.id);
+            ui.text_edit_singleline(&mut self.load_steps)
+                .labelled_by(label.id);
         });
         ui.horizontal(|ui| {
             let label = ui.label("Desaprumo global (rad, vazio = nenhum)");
-            ui.text_edit_singleline(&mut self.sway_ratio).labelled_by(label.id);
+            ui.text_edit_singleline(&mut self.sway_ratio)
+                .labelled_by(label.id);
             ui.radio_value(&mut self.sway_along_y, false, "+X");
             ui.radio_value(&mut self.sway_along_y, true, "+Y");
         });
         ui.horizontal(|ui| {
             let label = ui.label("Origem do desaprumo");
-            ui.text_edit_singleline(&mut self.sway_source).labelled_by(label.id);
+            ui.text_edit_singleline(&mut self.sway_source)
+                .labelled_by(label.id);
         });
         ui.horizontal(|ui| {
             let label = ui.label("Justificativa do desaprumo");
-            ui.text_edit_singleline(&mut self.sway_justification).labelled_by(label.id);
+            ui.text_edit_singleline(&mut self.sway_justification)
+                .labelled_by(label.id);
         });
         let segments = parse_count(&self.segments, 4, 200);
         let steps = parse_count(&self.load_steps, 1, 1000);
@@ -415,12 +426,18 @@ impl AnalysisPanel {
             Ok(None)
         } else {
             match ratio_text.parse::<f64>() {
-                Ok(ratio) if ratio.is_finite() && ratio != 0.0
-                    && !self.sway_source.trim().is_empty()
-                    && !self.sway_justification.trim().is_empty() =>
+                Ok(ratio)
+                    if ratio.is_finite()
+                        && ratio != 0.0
+                        && !self.sway_source.trim().is_empty()
+                        && !self.sway_justification.trim().is_empty() =>
                 {
                     Ok(Some(SwayRequest {
-                        direction: if self.sway_along_y { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] },
+                        direction: if self.sway_along_y {
+                            [0.0, 1.0, 0.0]
+                        } else {
+                            [1.0, 0.0, 0.0]
+                        },
                         ratio,
                         source: self.sway_source.trim().to_owned(),
                         justification: self.sway_justification.trim().to_owned(),
@@ -456,7 +473,10 @@ fn show_second_order(ui: &mut egui::Ui, project: &Project, result: &Value) {
         return;
     }
     ui.label(RichText::new("Segunda ordem").strong());
-    ui.label(format!("Formulação: {}", report["formulation"].as_str().unwrap_or("")));
+    ui.label(format!(
+        "Formulação: {}",
+        report["formulation"].as_str().unwrap_or("")
+    ));
     ui.collapsing("Domínio e critérios declarados", |ui| {
         for line in report["domain"].as_array().into_iter().flatten() {
             ui.small(line.as_str().unwrap_or(""));
@@ -466,7 +486,11 @@ fn show_second_order(ui: &mut egui::Ui, project: &Project, result: &Value) {
     for case in report["cases"].as_array().into_iter().flatten() {
         let state = case["state"].as_str().unwrap_or("");
         ui.colored_label(
-            if state == "converged" { Color32::LIGHT_GREEN } else { Color32::LIGHT_RED },
+            if state == "converged" {
+                Color32::LIGHT_GREEN
+            } else {
+                Color32::LIGHT_RED
+            },
             format!(
                 "Caso {}: {} | fator de carga alcançado {:.4} | {} incrementos registrados",
                 case["case"].as_str().unwrap_or(""),
@@ -484,7 +508,9 @@ fn show_second_order(ui: &mut egui::Ui, project: &Project, result: &Value) {
             ),
         );
         if let Some(amplification) = number(&case["amplification"]) {
-            ui.label(format!("Amplificação da maior translação: {amplification:.4}"));
+            ui.label(format!(
+                "Amplificação da maior translação: {amplification:.4}"
+            ));
         }
         if let Some(buckling) = case["buckling"].as_object() {
             ui.label(format!(
@@ -492,7 +518,12 @@ fn show_second_order(ui: &mut egui::Ui, project: &Project, result: &Value) {
                 buckling.get("state").and_then(Value::as_str).unwrap_or(""),
                 if buckling.get("sturm_check_passed") == Some(&Value::Bool(true)) { "aprovada" } else { "não aprovada" }
             ));
-            for mode in buckling.get("modes").and_then(Value::as_array).into_iter().flatten() {
+            for mode in buckling
+                .get("modes")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
                 ui.label(format!(
                     "  modo {}: fator crítico λ = {:.4} (multiplicidade {})",
                     mode["index"],
@@ -512,7 +543,11 @@ fn show_second_order(ui: &mut egui::Ui, project: &Project, result: &Value) {
             ui.label(format!(
                 "Barra {name} ({}): {}, N = {:.4e} N",
                 member["behavior"].as_str().unwrap_or(""),
-                if member["active"] == true { "ativa" } else { "frouxa, sem rigidez" },
+                if member["active"] == true {
+                    "ativa"
+                } else {
+                    "frouxa, sem rigidez"
+                },
                 number(&member["axial_force_n"]).unwrap_or(f64::NAN)
             ));
         }
@@ -521,7 +556,11 @@ fn show_second_order(ui: &mut egui::Ui, project: &Project, result: &Value) {
                 "Apoio unilateral {} {}: {}",
                 node_name(project, support["node"].as_str().unwrap_or("")),
                 support["dof"].as_str().unwrap_or(""),
-                if support["engaged"] == true { "em contato" } else { "descolado" }
+                if support["engaged"] == true {
+                    "em contato"
+                } else {
+                    "descolado"
+                }
             ));
         }
         for imperfection in case["imperfections"].as_array().into_iter().flatten() {

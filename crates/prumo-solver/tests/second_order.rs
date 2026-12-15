@@ -53,7 +53,12 @@ fn run(model: &AnalysisInput) -> AnalysisResult {
 #[track_caller]
 fn solved_nl(model: &AnalysisInput) -> AnalysisResult {
     let result = run(model);
-    assert_eq!(result.status, AnalysisStatus::Solved, "{:#?}", result.diagnostics);
+    assert_eq!(
+        result.status,
+        AnalysisStatus::Solved,
+        "{:#?}",
+        result.diagnostics
+    );
     // The client's independent recomputation accepts the answer.
     nonlinear::recheck(model, &result).unwrap();
     result
@@ -109,18 +114,39 @@ fn euler_columns_converge_with_subdivision_for_four_end_conditions() {
     // Fixed-pinned: tan(kL) = kL, first root 4.493409457909064 (solved here).
     let kl_fp = bisect(4.0, 4.7, |x| x.tan() - x);
     let cases = [
-        ("biapoiada", [F, F, F, O, O, F], Some([F, F, O, O, O, O]), PI * PI),
+        (
+            "biapoiada",
+            [F, F, F, O, O, F],
+            Some([F, F, O, O, O, O]),
+            PI * PI,
+        ),
         ("engastada-livre", [F; 6], None, PI * PI / 4.0),
-        ("engastada-apoiada", [F; 6], Some([F, F, O, O, O, O]), kl_fp * kl_fp),
-        ("biengastada", [F; 6], Some([F, F, O, F, F, F]), 4.0 * PI * PI),
+        (
+            "engastada-apoiada",
+            [F; 6],
+            Some([F, F, O, O, O, O]),
+            kl_fp * kl_fp,
+        ),
+        (
+            "biengastada",
+            [F; 6],
+            Some([F, F, O, F, F, F]),
+            4.0 * PI * PI,
+        ),
     ];
     for (name, base, top, coefficient) in cases {
         let exact = coefficient * E * I / (L * L);
         let mut errors = Vec::new();
         for segments in [1, 2, 4, 8, 16] {
             let mut s = settings(GeometricFormulation::FirstOrder, segments);
-            s.buckling = Some(BucklingSettings { modes: 4, ..BucklingSettings::default() });
-            let model = with(column(base, top, vec![nodal("B", [0.0, 0.0, -p], [0.0; 3])]), s);
+            s.buckling = Some(BucklingSettings {
+                modes: 4,
+                ..BucklingSettings::default()
+            });
+            let model = with(
+                column(base, top, vec![nodal("B", [0.0, 0.0, -p], [0.0; 3])]),
+                s,
+            );
             let result = if segments == 1 && name == "biengastada" {
                 // One element with both ends clamped has no free bending dof.
                 let r = run(&model);
@@ -144,8 +170,14 @@ fn euler_columns_converge_with_subdivision_for_four_end_conditions() {
         // stiffer than the exact one) and fourth-order convergence (ratio of
         // successive errors above 10 once in the asymptotic range).
         assert!(last.abs() <= 2.0e-4, "{name}: {last:e}");
-        assert!(errors[2..].iter().all(|e| *e >= 0.0), "{name}: aproximação cúbica deve ficar acima");
-        assert!(errors[3] / last > 10.0 && errors[2] / errors[3] > 10.0, "{name}");
+        assert!(
+            errors[2..].iter().all(|e| *e >= 0.0),
+            "{name}: aproximação cúbica deve ficar acima"
+        );
+        assert!(
+            errors[3] / last > 10.0 && errors[2] / errors[3] > 10.0,
+            "{name}"
+        );
     }
 }
 
@@ -156,12 +188,24 @@ fn torsional_buckling_uses_the_wagner_term_and_reports_multiplicity() {
     let exact = G * j * area / (2.0 * inertia);
     let mut model = input(
         vec![node("A", [0.0; 3]), node("B", [0.0, 0.0, L])],
-        vec![frame("c", "A", "B", [0.0, 1.0, 0.0], props(area, inertia, inertia, j))],
-        vec![support("A", [F, F, F, O, O, F]), support("B", [F, F, O, O, O, F])],
+        vec![frame(
+            "c",
+            "A",
+            "B",
+            [0.0, 1.0, 0.0],
+            props(area, inertia, inertia, j),
+        )],
+        vec![
+            support("A", [F, F, F, O, O, F]),
+            support("B", [F, F, O, O, O, F]),
+        ],
         vec![case("P", vec![nodal("B", [0.0, 0.0, -1000.0], [0.0; 3])])],
     );
     let mut s = settings(GeometricFormulation::FirstOrder, 4);
-    s.buckling = Some(BucklingSettings { modes: 3, ..BucklingSettings::default() });
+    s.buckling = Some(BucklingSettings {
+        modes: 3,
+        ..BucklingSettings::default()
+    });
     model = with(model, s);
     let result = solved_nl(&model);
     let buckling = report(&result).buckling.as_ref().unwrap();
@@ -228,7 +272,10 @@ fn sway_portal_frame_buckling_matches_slope_deflection_equation() {
     let guided = [O, F, O, F, O, F];
     let p = 1000.0;
     let mut s = settings(GeometricFormulation::FirstOrder, 8);
-    s.buckling = Some(BucklingSettings { modes: 2, ..BucklingSettings::default() });
+    s.buckling = Some(BucklingSettings {
+        modes: 2,
+        ..BucklingSettings::default()
+    });
     let model = with(
         input(
             vec![
@@ -242,8 +289,19 @@ fn sway_portal_frame_buckling_matches_slope_deflection_equation() {
                 frame("BC", "B", "C", [0.0, 1.0, 0.0], props(AREA, I, I, J)),
                 frame("DC", "D", "C", [0.0, 1.0, 0.0], props(AREA, I, I, J)),
             ],
-            vec![support("A", pinned), support("B", pinned), support("C", guided), support("D", guided)],
-            vec![case("P", vec![nodal("C", [0.0, 0.0, -p], [0.0; 3]), nodal("D", [0.0, 0.0, -p], [0.0; 3])])],
+            vec![
+                support("A", pinned),
+                support("B", pinned),
+                support("C", guided),
+                support("D", guided),
+            ],
+            vec![case(
+                "P",
+                vec![
+                    nodal("C", [0.0, 0.0, -p], [0.0; 3]),
+                    nodal("D", [0.0, 0.0, -p], [0.0; 3]),
+                ],
+            )],
         ),
         s,
     );
@@ -253,7 +311,11 @@ fn sway_portal_frame_buckling_matches_slope_deflection_equation() {
     close(pcr, exact, 5.0e-4, 0.0);
     // The first mode is the sway: both top nodes move the same way in X.
     let shape = &report(&result).buckling.as_ref().unwrap().modes[0].shape;
-    let ux: Vec<f64> = shape.iter().filter(|c| c.dof == "ux" && (c.node == "C" || c.node == "D")).map(|c| c.value).collect();
+    let ux: Vec<f64> = shape
+        .iter()
+        .filter(|c| c.dof == "ux" && (c.node == "C" || c.node == "D"))
+        .map(|c| c.value)
+        .collect();
     assert_eq!(ux.len(), 2);
     assert!(ux[0] * ux[1] > 0.0);
 }
@@ -263,7 +325,11 @@ fn load_above_critical_and_non_convergence_block_the_results() {
     let pcr = euler(2.0);
     // P-Δ above the critical load: the tangent is not positive definite.
     let model = with(
-        column([F; 6], None, vec![nodal("B", [1000.0, 0.0, -1.05 * pcr], [0.0; 3])]),
+        column(
+            [F; 6],
+            None,
+            vec![nodal("B", [1000.0, 0.0, -1.05 * pcr], [0.0; 3])],
+        ),
         settings(GeometricFormulation::PDelta, 8),
     );
     let result = run(&model);
@@ -271,13 +337,22 @@ fn load_above_critical_and_non_convergence_block_the_results() {
     assert!(result.cases.is_empty());
     assert_eq!(report(&result).state, NonlinearState::Unstable);
     assert!(report(&result).nodes.is_empty());
-    assert!(result.diagnostics.iter().any(|d| d.code == "tangent_not_positive_definite"));
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "tangent_not_positive_definite")
+    );
     assert!(nonlinear::recheck(&model, &result).is_err());
     // Incremental path: the last stable increment is reported.
     let mut s = settings(GeometricFormulation::PDelta, 8);
     s.load_steps = 10;
     let model = with(
-        column([F; 6], None, vec![nodal("B", [1000.0, 0.0, -1.05 * pcr], [0.0; 3])]),
+        column(
+            [F; 6],
+            None,
+            vec![nodal("B", [1000.0, 0.0, -1.05 * pcr], [0.0; 3])],
+        ),
         s,
     );
     let result = run(&model);
@@ -288,14 +363,33 @@ fn load_above_critical_and_non_convergence_block_the_results() {
     // First order with buckling: the elastic critical factor below 1 blocks.
     let mut s = settings(GeometricFormulation::FirstOrder, 8);
     s.buckling = Some(BucklingSettings::default());
-    let model = with(column([F; 6], None, vec![nodal("B", [0.0, 0.0, -1.05 * pcr], [0.0; 3])]), s);
+    let model = with(
+        column(
+            [F; 6],
+            None,
+            vec![nodal("B", [0.0, 0.0, -1.05 * pcr], [0.0; 3])],
+        ),
+        s,
+    );
     let result = run(&model);
     assert_eq!(result.status, AnalysisStatus::Unstable);
-    assert!(result.diagnostics.iter().any(|d| d.code == "load_above_elastic_critical"));
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "load_above_elastic_critical")
+    );
     // Iteration limit: not converged, nothing delivered.
     let mut s = settings(GeometricFormulation::PDelta, 8);
     s.max_iterations = 1;
-    let model = with(column([F; 6], None, vec![nodal("B", [1000.0, 0.0, -0.5 * pcr], [0.0; 3])]), s);
+    let model = with(
+        column(
+            [F; 6],
+            None,
+            vec![nodal("B", [1000.0, 0.0, -0.5 * pcr], [0.0; 3])],
+        ),
+        s,
+    );
     let result = run(&model);
     assert_eq!(result.status, AnalysisStatus::NotConverged);
     assert!(result.cases.is_empty());
@@ -318,7 +412,11 @@ fn bow_imperfection_grows_with_amplitude_and_tends_to_the_critical_load() {
                 origin: origin(),
             }];
             let model = with(
-                column([F, F, F, O, O, F], Some([F, F, O, O, O, O]), vec![nodal("B", [0.0, 0.0, -alpha * pcr], [0.0; 3])]),
+                column(
+                    [F, F, F, O, O, F],
+                    Some([F, F, O, O, O, O]),
+                    vec![nodal("B", [0.0, 0.0, -alpha * pcr], [0.0; 3])],
+                ),
                 s,
             );
             let result = solved_nl(&model);
@@ -342,14 +440,33 @@ fn bow_imperfection_grows_with_amplitude_and_tends_to_the_critical_load() {
     // linearity is small and falls about four times when e0 is halved.
     let response = |e0: f64| {
         let mut s = settings(GeometricFormulation::PDelta, 16);
-        s.imperfections = vec![Imperfection::MemberBow { member: "c".into(), axis: BowAxis::Z, amplitude_m: e0, origin: origin() }];
-        let model = with(column([F, F, F, O, O, F], Some([F, F, O, O, O, O]), vec![nodal("B", [0.0, 0.0, -0.5 * pcr], [0.0; 3])]), s);
+        s.imperfections = vec![Imperfection::MemberBow {
+            member: "c".into(),
+            axis: BowAxis::Z,
+            amplitude_m: e0,
+            origin: origin(),
+        }];
+        let model = with(
+            column(
+                [F, F, F, O, O, F],
+                Some([F, F, O, O, O, O]),
+                vec![nodal("B", [0.0, 0.0, -0.5 * pcr], [0.0; 3])],
+            ),
+            s,
+        );
         let result = solved_nl(&model);
-        report(&result).nodes.iter().find(|n| n.node == "c#8").unwrap().translation_m[0]
+        report(&result)
+            .nodes
+            .iter()
+            .find(|n| n.node == "c#8")
+            .unwrap()
+            .translation_m[0]
     };
     let departure = |e0: f64| response(e0) / (2.0 * response(0.5 * e0)) - 1.0;
     let (large, small) = (departure(0.01), departure(0.005));
-    println!("arqueamento: afastamento da linearidade {large:.3e} (e0 = 0,01 m), {small:.3e} (e0 = 0,005 m)");
+    println!(
+        "arqueamento: afastamento da linearidade {large:.3e} (e0 = 0,01 m), {small:.3e} (e0 = 0,005 m)"
+    );
     assert!(large.abs() < 5.0e-5 && small.abs() < large.abs() / 3.0);
 }
 
@@ -359,24 +476,42 @@ fn modal_imperfection_amplifies_like_the_first_mode() {
     let alpha = 0.6;
     let e0 = 0.005;
     let mut s = settings(GeometricFormulation::PDelta, 16);
-    s.buckling = Some(BucklingSettings { modes: 2, ..BucklingSettings::default() });
-    s.imperfections = vec![Imperfection::Modal { mode: 1, amplitude_m: e0, origin: origin() }];
+    s.buckling = Some(BucklingSettings {
+        modes: 2,
+        ..BucklingSettings::default()
+    });
+    s.imperfections = vec![Imperfection::Modal {
+        mode: 1,
+        amplitude_m: e0,
+        origin: origin(),
+    }];
     let model = with(
-        column([F, F, F, O, O, F], Some([F, F, O, O, O, O]), vec![nodal("B", [0.0, 0.0, -alpha * pcr], [0.0; 3])]),
+        column(
+            [F, F, F, O, O, F],
+            Some([F, F, O, O, O, O]),
+            vec![nodal("B", [0.0, 0.0, -alpha * pcr], [0.0; 3])],
+        ),
         s,
     );
     let result = solved_nl(&model);
     let r = report(&result);
     let lambda = r.buckling.as_ref().unwrap().modes[0].load_factor;
-    let largest = r.nodes.iter().map(|n| {
-        let t = n.translation_m;
-        (t[0] * t[0] + t[1] * t[1]).sqrt()
-    }).fold(0.0_f64, f64::max);
+    let largest = r
+        .nodes
+        .iter()
+        .map(|n| {
+            let t = n.translation_m;
+            (t[0] * t[0] + t[1] * t[1]).sqrt()
+        })
+        .fold(0.0_f64, f64::max);
     // Amplification of an imperfection affine to the first mode: e0/(λ − 1).
     // The bowed geometry loads the bar through its chords (string terms),
     // not through the consistent Kg·e0, so the discrete agreement is within
     // the 0.5 % already used for the sinusoidal bow.
-    println!("modal: {largest:.6e} contra e0/(λ − 1) = {:.6e}", e0 / (lambda - 1.0));
+    println!(
+        "modal: {largest:.6e} contra e0/(λ − 1) = {:.6e}",
+        e0 / (lambda - 1.0)
+    );
     close(largest, e0 / (lambda - 1.0), 5.0e-3, 0.0);
     assert_eq!(r.imperfections[0].kind, "modal_1");
 }
@@ -391,13 +526,27 @@ fn global_sway_and_equivalent_notional_load_give_the_same_second_order_state() {
     let run_with = |imperfection: Imperfection| {
         let mut s = settings(GeometricFormulation::PDelta, 8);
         s.imperfections = vec![imperfection];
-        let model = with(column([F; 6], None, vec![nodal("B", [0.0, 0.0, -p], [0.0; 3])]), s);
+        let model = with(
+            column([F; 6], None, vec![nodal("B", [0.0, 0.0, -p], [0.0; 3])]),
+            s,
+        );
         let result = solved_nl(&model);
-        (displacement(&result, 0, "B")[0], reaction(&result, 0, "A")[4])
+        (
+            displacement(&result, 0, "B")[0],
+            reaction(&result, 0, "A")[4],
+        )
     };
     let compare = |phi: f64| {
-        let sway = run_with(Imperfection::GlobalSway { direction: [1.0, 0.0, 0.0], ratio: phi, origin: origin() });
-        let notional = run_with(Imperfection::NotionalLoads { direction: [1.0, 0.0, 0.0], ratio: phi, origin: origin() });
+        let sway = run_with(Imperfection::GlobalSway {
+            direction: [1.0, 0.0, 0.0],
+            ratio: phi,
+            origin: origin(),
+        });
+        let notional = run_with(Imperfection::NotionalLoads {
+            direction: [1.0, 0.0, 0.0],
+            ratio: phi,
+            origin: origin(),
+        });
         let shortening = phi * p * L / (E * AREA);
         let top = ((sway.0 - (notional.0 - shortening)) / notional.0).abs();
         let base = ((sway.1 - notional.1) / notional.1).abs();
@@ -406,16 +555,27 @@ fn global_sway_and_equivalent_notional_load_give_the_same_second_order_state() {
     let phi = 1.0 / 300.0;
     let (sway, notional, top, base) = compare(phi);
     let (_, _, top_half, base_half) = compare(0.5 * phi);
-    println!("desaprumo × carga nocional: topo {top:.2e} / {top_half:.2e}, base {base:.2e} / {base_half:.2e}");
+    println!(
+        "desaprumo × carga nocional: topo {top:.2e} / {top_half:.2e}, base {base:.2e} / {base_half:.2e}"
+    );
     assert!(top < 2.0e-5 && base < 1.0e-5);
     // Second order in φ: halving φ divides the relative difference by about 4.
     assert!(top_half < top / 3.0 && base_half < base / 3.0);
     // And the notional load equals the exact response to H = φ·P.
     let k = (p / (E * I)).sqrt();
     let h = phi * p;
-    close(notional.0, h * ((k * L).tan() - k * L) / (p * k), 1.0e-4, 0.0);
+    close(
+        notional.0,
+        h * ((k * L).tan() - k * L) / (p * k),
+        1.0e-4,
+        0.0,
+    );
     // Opposite direction, opposite response.
-    let opposite = run_with(Imperfection::GlobalSway { direction: [-1.0, 0.0, 0.0], ratio: phi, origin: origin() });
+    let opposite = run_with(Imperfection::GlobalSway {
+        direction: [-1.0, 0.0, 0.0],
+        ratio: phi,
+        origin: origin(),
+    });
     close(opposite.0, -sway.0, 1.0e-9, 0.0);
 }
 
@@ -453,7 +613,10 @@ fn corotational(segments: u32, steps: u32) -> NonlinearSettings {
     s.force_tolerance = 1.0e-8;
     s.displacement_tolerance = 1.0e-8;
     s.energy_tolerance = 1.0e-12;
-    s.monitor = Some(MonitoredDof { node: "B".into(), dof: 2 });
+    s.monitor = Some(MonitoredDof {
+        node: "B".into(),
+        dof: 2,
+    });
     s
 }
 
@@ -477,33 +640,51 @@ fn corotational_cantilever_rolls_into_a_circle_under_tip_moment() {
     // straight sub-element replaces an arc of angle θe by its chord, so the
     // tip error is of order θe²/24 per unit length and falls four times when
     // the subdivision doubles; the extrapolated value must be exact.
-    for (fraction, segments) in [(0.25, 16)] {
-        let m = fraction * 2.0 * PI * E * I / L;
-        let r = E * I / m;
-        let (x, z) = (r * (L / r).sin(), r * (1.0 - (L / r).cos()));
-        let tip = |n: u32| {
-            let model = horizontal_cantilever(vec![nodal("B", [0.0; 3], [0.0, -m, 0.0])], corotational(n, 40));
-            let result = solved_nl(&model);
-            assert!(report(&result).max_local_rotation_rad.unwrap() <= MAX_LOCAL_ROTATION_RAD);
-            let t = displacement(&result, 0, "B");
-            (L + t[0], t[2])
-        };
-        let coarse = tip(segments);
-        let fine = tip(2 * segments);
-        let theta = fraction * 2.0 * PI / f64::from(segments);
-        let error = |p: (f64, f64)| (p.0 - x).hypot(p.1 - z);
-        println!("círculo {fraction}: erros {:.3e} ({segments}) e {:.3e} ({}), limite θe²/24·L = {:.3e}", error(coarse), error(fine), 2 * segments, theta * theta / 24.0 * L);
-        assert!(error(coarse) <= theta * theta / 24.0 * L);
-        assert!(error(fine) < error(coarse) / 3.5);
-        let extrapolated = (fine.0 + (fine.0 - coarse.0) / 3.0, fine.1 + (fine.1 - coarse.1) / 3.0);
-        assert!(error(extrapolated) <= 1.0e-6 * L, "{:e}", error(extrapolated));
-    }
+    let (fraction, segments) = (0.25, 16_u32);
+    let m = fraction * 2.0 * PI * E * I / L;
+    let r = E * I / m;
+    let (x, z) = (r * (L / r).sin(), r * (1.0 - (L / r).cos()));
+    let tip = |n: u32| {
+        let model = horizontal_cantilever(
+            vec![nodal("B", [0.0; 3], [0.0, -m, 0.0])],
+            corotational(n, 40),
+        );
+        let result = solved_nl(&model);
+        assert!(report(&result).max_local_rotation_rad.unwrap() <= MAX_LOCAL_ROTATION_RAD);
+        let t = displacement(&result, 0, "B");
+        (L + t[0], t[2])
+    };
+    let coarse = tip(segments);
+    let fine = tip(2 * segments);
+    let theta = fraction * 2.0 * PI / f64::from(segments);
+    let error = |p: (f64, f64)| (p.0 - x).hypot(p.1 - z);
+    println!(
+        "círculo {fraction}: erros {:.3e} ({segments}) e {:.3e} ({}), limite θe²/24·L = {:.3e}",
+        error(coarse),
+        error(fine),
+        2 * segments,
+        theta * theta / 24.0 * L
+    );
+    assert!(error(coarse) <= theta * theta / 24.0 * L);
+    assert!(error(fine) < error(coarse) / 3.5);
+    let extrapolated = (
+        fine.0 + (fine.0 - coarse.0) / 3.0,
+        fine.1 + (fine.1 - coarse.1) / 3.0,
+    );
+    assert!(
+        error(extrapolated) <= 1.0e-6 * L,
+        "{:e}",
+        error(extrapolated)
+    );
     // Known limit, recorded in the evidence: with the couple kept as a fixed
     // global vector, the path to the full circle stops converging near
     // M/M_circle ≈ 0.36 (tip rotation ≈ 130°). The engine must say so and
     // deliver nothing.
     let m = 2.0 * PI * E * I / L;
-    let result = run(&horizontal_cantilever(vec![nodal("B", [0.0; 3], [0.0, -m, 0.0])], corotational(40, 40)));
+    let result = run(&horizontal_cantilever(
+        vec![nodal("B", [0.0; 3], [0.0, -m, 0.0])],
+        corotational(40, 40),
+    ));
     assert_eq!(result.status, AnalysisStatus::NotConverged);
     assert!(result.cases.is_empty());
     let reached = report(&result).load_factor_reached;
@@ -523,7 +704,10 @@ fn corotational_load_path_matches_the_elastica_and_is_step_independent() {
     close(shortening / L, 0.55500, 0.0, 1.0e-5);
     let steps = 20;
     let path = |segments: u32| {
-        let result = solved_nl(&horizontal_cantilever(vec![nodal("B", [0.0, 0.0, -top], [0.0; 3])], corotational(segments, steps)));
+        let result = solved_nl(&horizontal_cantilever(
+            vec![nodal("B", [0.0, 0.0, -top], [0.0; 3])],
+            corotational(segments, steps),
+        ));
         let records = report(&result).steps.clone();
         assert_eq!(records.len(), steps as usize, "sem divisão de incrementos");
         (records, displacement(&result, 0, "B"))
@@ -538,18 +722,37 @@ fn corotational_load_path_matches_the_elastica_and_is_step_independent() {
         // Second-order convergence; Richardson value within 2e-5·L.
         let extrapolated = vb + (vb - va) / 3.0;
         worst = worst.max((extrapolated - exact).abs());
-        assert!((vb - exact).abs() <= (va - exact).abs() / 3.0 + 1.0e-7 * L, "{}", a.load_factor);
+        assert!(
+            (vb - exact).abs() <= (va - exact).abs() / 3.0 + 1.0e-7 * L,
+            "{}",
+            a.load_factor
+        );
     }
-    println!("elástica: maior erro extrapolado ao longo do caminho {:.3e}·L", worst / L);
+    println!(
+        "elástica: maior erro extrapolado ao longo do caminho {:.3e}·L",
+        worst / L
+    );
     assert!(worst <= 2.0e-5 * L);
     let u = -(fine_tip[0] + (fine_tip[0] - coarse_tip[0]) / 3.0);
     let v = -(fine_tip[2] + (fine_tip[2] - coarse_tip[2]) / 3.0);
-    println!("PL²/EI = 10: v/L = {:.5} (elástica {:.5}), u/L = {:.5} (elástica {:.5})", v / L, deflection / L, u / L, shortening / L);
+    println!(
+        "PL²/EI = 10: v/L = {:.5} (elástica {:.5}), u/L = {:.5} (elástica {:.5})",
+        v / L,
+        deflection / L,
+        u / L,
+        shortening / L
+    );
     close(u, shortening, 0.0, 2.0e-5 * L);
     close(v, deflection, 0.0, 2.0e-5 * L);
     // Step independence: 10 and 40 increments reach the same state.
-    let coarse = solved_nl(&horizontal_cantilever(vec![nodal("B", [0.0, 0.0, -top], [0.0; 3])], corotational(32, 10)));
-    let fine = solved_nl(&horizontal_cantilever(vec![nodal("B", [0.0, 0.0, -top], [0.0; 3])], corotational(32, 40)));
+    let coarse = solved_nl(&horizontal_cantilever(
+        vec![nodal("B", [0.0, 0.0, -top], [0.0; 3])],
+        corotational(32, 10),
+    ));
+    let fine = solved_nl(&horizontal_cantilever(
+        vec![nodal("B", [0.0, 0.0, -top], [0.0; 3])],
+        corotational(32, 40),
+    ));
     let a = displacement(&coarse, 0, "B");
     let b = displacement(&fine, 0, "B");
     for k in 0..3 {
@@ -561,7 +764,10 @@ fn corotational_load_path_matches_the_elastica_and_is_step_independent() {
 fn corotational_agrees_with_pdelta_at_small_displacements() {
     let pcr = euler(2.0);
     let loads = vec![nodal("B", [100.0, 0.0, -0.3 * pcr], [0.0; 3])];
-    let pdelta = solved_nl(&with(column([F; 6], None, loads.clone()), settings(GeometricFormulation::PDelta, 8)));
+    let pdelta = solved_nl(&with(
+        column([F; 6], None, loads.clone()),
+        settings(GeometricFormulation::PDelta, 8),
+    ));
     let mut s = corotational(8, 4);
     s.monitor = None;
     let corot = solved_nl(&with(column([F; 6], None, loads), s));
@@ -580,10 +786,18 @@ fn braced_panel(h: f64, diagonals: &[&str], behavior: MemberBehavior) -> Analysi
     ];
     for d in diagonals {
         let (a, b) = if *d == "AC" { ("A", "C") } else { ("B", "D") };
-        members.push(Member { behavior, ..truss(d, a, b, [0.0, 1.0, 0.0], 0.5 * AREA) });
+        members.push(Member {
+            behavior,
+            ..truss(d, a, b, [0.0, 1.0, 0.0], 0.5 * AREA)
+        });
     }
     input(
-        vec![node("A", [0.0; 3]), node("B", [L, 0.0, 0.0]), node("C", [L, 0.0, L]), node("D", [0.0, 0.0, L])],
+        vec![
+            node("A", [0.0; 3]),
+            node("B", [L, 0.0, 0.0]),
+            node("C", [L, 0.0, L]),
+            node("D", [0.0, 0.0, L]),
+        ],
         members,
         vec![
             support("A", [F, F, F, O, O, O]),
@@ -591,27 +805,56 @@ fn braced_panel(h: f64, diagonals: &[&str], behavior: MemberBehavior) -> Analysi
             support("C", [O, F, O, O, O, O]),
             support("D", [O, F, O, O, O, O]),
         ],
-        vec![case("vento +X", vec![nodal("D", [h, 0.0, 0.0], [0.0; 3])]), case("vento -X", vec![nodal("D", [-h, 0.0, 0.0], [0.0; 3])])],
+        vec![
+            case("vento +X", vec![nodal("D", [h, 0.0, 0.0], [0.0; 3])]),
+            case("vento -X", vec![nodal("D", [-h, 0.0, 0.0], [0.0; 3])]),
+        ],
     )
 }
 
 #[test]
 fn cross_bracing_switches_diagonal_under_wind_reversal() {
     let h = 20_000.0;
-    for formulation in [GeometricFormulation::FirstOrder, GeometricFormulation::PDelta] {
-        let model = with(braced_panel(h, &["AC", "BD"], MemberBehavior::TensionOnly), settings(formulation, 1));
+    for formulation in [
+        GeometricFormulation::FirstOrder,
+        GeometricFormulation::PDelta,
+    ] {
+        let model = with(
+            braced_panel(h, &["AC", "BD"], MemberBehavior::TensionOnly),
+            settings(formulation, 1),
+        );
         let result = solved_nl(&model);
         let reports = &result.nonlinear.as_ref().unwrap().cases;
         // +X at the top: A–C (bottom left to top right) stretches, B–D goes
         // slack; reversed for −X.
         for (case_index, (tension, slack)) in [("AC", "BD"), ("BD", "AC")].iter().enumerate() {
-            let activity = |id: &str| reports[case_index].members.iter().find(|m| m.member == id).unwrap().clone();
-            assert!(activity(tension).active && !activity(slack).active, "{formulation:?} {case_index} {:#?}", reports[case_index].members);
+            let activity = |id: &str| {
+                reports[case_index]
+                    .members
+                    .iter()
+                    .find(|m| m.member == id)
+                    .unwrap()
+                    .clone()
+            };
+            assert!(
+                activity(tension).active && !activity(slack).active,
+                "{formulation:?} {case_index} {:#?}",
+                reports[case_index].members
+            );
             assert_eq!(activity(slack).axial_force_n, 0.0);
             // Statics of the panel: N = H / cos 45°.
             // (in the deformed geometry for P-Δ, within the drift ratio).
-            let tolerance = if formulation == GeometricFormulation::FirstOrder { 1.0e-9 } else { 1.0e-3 };
-            close(activity(tension).axial_force_n, h * 2.0_f64.sqrt(), tolerance, 0.0);
+            let tolerance = if formulation == GeometricFormulation::FirstOrder {
+                1.0e-9
+            } else {
+                1.0e-3
+            };
+            close(
+                activity(tension).axial_force_n,
+                h * 2.0_f64.sqrt(),
+                tolerance,
+                0.0,
+            );
             // Independent check: linear engine with only the tensioned diagonal.
             let mut linear = braced_panel(h, &[tension], MemberBehavior::Truss);
             linear.load_cases = vec![linear.load_cases[case_index].clone()];
@@ -620,27 +863,52 @@ fn cross_bracing_switches_diagonal_under_wind_reversal() {
                 let a = displacement(&result, case_index, node);
                 let b = displacement(&reference, 0, node);
                 for k in 0..3 {
-                    let tolerance = if formulation == GeometricFormulation::FirstOrder { 1.0e-9 } else { 1.0e-3 };
-                    close(a[k], b[k], tolerance, tolerance * b.iter().fold(1.0e-12_f64, |m, v| m.max(v.abs())));
+                    let tolerance = if formulation == GeometricFormulation::FirstOrder {
+                        1.0e-9
+                    } else {
+                        1.0e-3
+                    };
+                    close(
+                        a[k],
+                        b[k],
+                        tolerance,
+                        tolerance * b.iter().fold(1.0e-12_f64, |m, v| m.max(v.abs())),
+                    );
                 }
             }
         }
     }
     // A slack tie never stabilizes the model: with a single diagonal pushed
     // into compression the panel is a mechanism and nothing is delivered.
-    let mut model = with(braced_panel(h, &["BD"], MemberBehavior::TensionOnly), settings(GeometricFormulation::FirstOrder, 1));
+    let mut model = with(
+        braced_panel(h, &["BD"], MemberBehavior::TensionOnly),
+        settings(GeometricFormulation::FirstOrder, 1),
+    );
     // +X: B–D is the compressed diagonal.
     model.load_cases.remove(1);
     let result = run(&model);
-    assert_eq!(result.status, AnalysisStatus::SingularMechanism, "{:#?}", result.diagnostics);
+    assert_eq!(
+        result.status,
+        AnalysisStatus::SingularMechanism,
+        "{:#?}",
+        result.diagnostics
+    );
     assert!(result.cases.is_empty());
     assert_eq!(report(&result).state, NonlinearState::Mechanism);
     // Active-set limit: one change allowed only, the switch is not accepted.
     let mut s = settings(GeometricFormulation::FirstOrder, 1);
     s.max_active_set_iterations = 1;
-    let result = run(&with(braced_panel(h, &["AC", "BD"], MemberBehavior::TensionOnly), s));
+    let result = run(&with(
+        braced_panel(h, &["AC", "BD"], MemberBehavior::TensionOnly),
+        s,
+    ));
     assert_eq!(result.status, AnalysisStatus::NotConverged);
-    assert!(result.diagnostics.iter().any(|d| d.code == "active_set_not_converged"));
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "active_set_not_converged")
+    );
     // The linear engine refuses the tension-only bars.
     let linear = analyse(&braced_panel(h, &["AC", "BD"], MemberBehavior::TensionOnly));
     assert_eq!(linear.status, AnalysisStatus::Refused);
@@ -651,12 +919,25 @@ fn cable(t0: f64, load: [f64; 3]) -> AnalysisInput {
     let a = 2.0;
     let behavior = MemberBehavior::Cable { pretension_n: t0 };
     input(
-        vec![node("A", [0.0; 3]), node("M", [a, 0.0, 0.0]), node("B", [2.0 * a, 0.0, 0.0])],
         vec![
-            Member { behavior, ..truss("AM", "A", "M", [0.0, 1.0, 0.0], 1.0e-4) },
-            Member { behavior, ..truss("MB", "M", "B", [0.0, 1.0, 0.0], 1.0e-4) },
+            node("A", [0.0; 3]),
+            node("M", [a, 0.0, 0.0]),
+            node("B", [2.0 * a, 0.0, 0.0]),
         ],
-        vec![support("A", [F, F, F, O, O, O]), support("B", [F, F, F, O, O, O])],
+        vec![
+            Member {
+                behavior,
+                ..truss("AM", "A", "M", [0.0, 1.0, 0.0], 1.0e-4)
+            },
+            Member {
+                behavior,
+                ..truss("MB", "M", "B", [0.0, 1.0, 0.0], 1.0e-4)
+            },
+        ],
+        vec![
+            support("A", [F, F, F, O, O, O]),
+            support("B", [F, F, F, O, O, O]),
+        ],
         vec![case("P", vec![nodal("M", load, [0.0; 3])])],
     )
 }
@@ -665,11 +946,22 @@ fn cable(t0: f64, load: [f64; 3]) -> AnalysisInput {
 fn pretensioned_cable_against_closed_form_and_slackening() {
     let (a, ea, t0, p) = (2.0, E * 1.0e-4, 50_000.0, 4_000.0);
     // First order: no transverse stiffness at M, a mechanism, never stiffened.
-    let first = run(&with(cable(t0, [0.0, 0.0, -p]), settings(GeometricFormulation::FirstOrder, 1)));
+    let first = run(&with(
+        cable(t0, [0.0, 0.0, -p]),
+        settings(GeometricFormulation::FirstOrder, 1),
+    ));
     assert_eq!(first.status, AnalysisStatus::SingularMechanism);
     // Linearized: string stiffness 2·T0/a, δ = P·a/(2·T0).
-    let pdelta = solved_nl(&with(cable(t0, [0.0, 0.0, -p]), settings(GeometricFormulation::PDelta, 1)));
-    close(-displacement(&pdelta, 0, "M")[2], p * a / (2.0 * t0), 1.0e-9, 0.0);
+    let pdelta = solved_nl(&with(
+        cable(t0, [0.0, 0.0, -p]),
+        settings(GeometricFormulation::PDelta, 1),
+    ));
+    close(
+        -displacement(&pdelta, 0, "M")[2],
+        p * a / (2.0 * t0),
+        1.0e-9,
+        0.0,
+    );
     // Large displacement: 2·T·sinθ = P with T = T0 + EA(√(a²+δ²) − a)/a.
     let mut s = settings(GeometricFormulation::Corotational, 1);
     s.load_steps = 10;
@@ -678,19 +970,39 @@ fn pretensioned_cable_against_closed_form_and_slackening() {
         let l = (a * a + d * d).sqrt();
         2.0 * (t0 + ea * (l - a) / a) * d / l - p
     });
-    println!("cabo: δ = {:.9e} (equação {:.9e})", -displacement(&corot, 0, "M")[2], delta);
+    println!(
+        "cabo: δ = {:.9e} (equação {:.9e})",
+        -displacement(&corot, 0, "M")[2],
+        delta
+    );
     close(-displacement(&corot, 0, "M")[2], delta, 1.0e-6, 0.0);
     let tension = report(&corot).members[0].axial_force_n;
-    close(tension, t0 + ea * ((a * a + delta * delta).sqrt() - a) / a, 1.0e-6, 0.0);
+    close(
+        tension,
+        t0 + ea * ((a * a + delta * delta).sqrt() - a) / a,
+        1.0e-6,
+        0.0,
+    );
     // Pulling M along +X by 3·T0: M–B goes slack, A–M carries 3·T0 and
     // δ = 2·T0·a/EA. With 1·T0 both stay taut (re-engaged state).
     for (factor, slack) in [(3.0, true), (1.0, false)] {
-        let result = solved_nl(&with(cable(t0, [factor * t0, 0.0, 0.0]), settings(GeometricFormulation::PDelta, 1)));
+        let result = solved_nl(&with(
+            cable(t0, [factor * t0, 0.0, 0.0]),
+            settings(GeometricFormulation::PDelta, 1),
+        ));
         let r = report(&result);
         assert_eq!(r.members[1].active, !slack);
-        let expected = if slack { (factor - 1.0) * t0 * a / ea } else { factor * t0 * a / (2.0 * ea) };
+        let expected = if slack {
+            (factor - 1.0) * t0 * a / ea
+        } else {
+            factor * t0 * a / (2.0 * ea)
+        };
         close(displacement(&result, 0, "M")[0], expected, 1.0e-9, 0.0);
-        let expected_n = if slack { factor * t0 } else { t0 + factor * t0 / 2.0 };
+        let expected_n = if slack {
+            factor * t0
+        } else {
+            t0 + factor * t0 / 2.0
+        };
         close(r.members[0].axial_force_n, expected_n, 1.0e-9, 0.0);
     }
 }
@@ -709,7 +1021,15 @@ fn unilateral_support_lifts_off_or_bears_against_linear_references() {
         ];
         let members = ["A", "M1", "B", "M2", "C"]
             .windows(2)
-            .map(|w| frame(&format!("{}{}", w[0], w[1]), w[0], w[1], [0.0, 1.0, 0.0], props(AREA, I, I, J)))
+            .map(|w| {
+                frame(
+                    &format!("{}{}", w[0], w[1]),
+                    w[0],
+                    w[1],
+                    [0.0, 1.0, 0.0],
+                    props(AREA, I, I, J),
+                )
+            })
             .collect();
         input(
             nodes,
@@ -719,12 +1039,20 @@ fn unilateral_support_lifts_off_or_bears_against_linear_references() {
                 support("B", [O, F, F, O, O, O]),
                 support("C", [O, F, c, O, O, O]),
             ],
-            vec![case("P", vec![nodal(load_at, [0.0, 0.0, -10_000.0], [0.0; 3])])],
+            vec![case(
+                "P",
+                vec![nodal(load_at, [0.0, 0.0, -10_000.0], [0.0; 3])],
+            )],
         )
     };
-    let contact = SupportCondition::Unilateral { prevents_positive: false };
+    let contact = SupportCondition::Unilateral {
+        prevents_positive: false,
+    };
     for (load_at, engaged) in [("M1", false), ("M2", true)] {
-        let result = solved_nl(&with(build(contact, load_at), settings(GeometricFormulation::FirstOrder, 1)));
+        let result = solved_nl(&with(
+            build(contact, load_at),
+            settings(GeometricFormulation::FirstOrder, 1),
+        ));
         let state = &report(&result).supports[0];
         assert_eq!(state.engaged, engaged, "{load_at}");
         let reference = solved(&build(if engaged { F } else { O }, load_at));
@@ -745,30 +1073,63 @@ fn unilateral_support_lifts_off_or_bears_against_linear_references() {
 
 #[test]
 fn refusals_and_declared_limits() {
-    let base = || column([F; 6], None, vec![nodal("B", [0.0, 0.0, -1000.0], [0.0; 3])]);
+    let base = || {
+        column(
+            [F; 6],
+            None,
+            vec![nodal("B", [0.0, 0.0, -1000.0], [0.0; 3])],
+        )
+    };
     let refused = |model: &AnalysisInput, code: &str| {
         let result = run(model);
         assert_eq!(result.status, AnalysisStatus::Refused, "{code}");
-        assert!(result.diagnostics.iter().any(|d| d.code == code), "{code}: {:#?}", result.diagnostics);
+        assert!(
+            result.diagnostics.iter().any(|d| d.code == code),
+            "{code}: {:#?}",
+            result.diagnostics
+        );
         assert!(result.cases.is_empty());
     };
     let mut s = settings(GeometricFormulation::PDelta, 4);
     s.imperfections = vec![Imperfection::GlobalSway {
         direction: [1.0, 0.0, 0.0],
         ratio: 1.0 / 200.0,
-        origin: ImperfectionOrigin { source: " ".into(), justification: "x".into() },
+        origin: ImperfectionOrigin {
+            source: " ".into(),
+            justification: "x".into(),
+        },
     }];
     refused(&with(base(), s), "imperfection_without_origin");
     let mut s = settings(GeometricFormulation::PDelta, 4);
-    s.imperfections = vec![Imperfection::Modal { mode: 1, amplitude_m: 0.01, origin: origin() }];
+    s.imperfections = vec![Imperfection::Modal {
+        mode: 1,
+        amplitude_m: 0.01,
+        origin: origin(),
+    }];
     refused(&with(base(), s), "modal_imperfection_without_mode");
     let mut s = settings(GeometricFormulation::PDelta, 4);
-    s.imperfections = vec![Imperfection::GlobalSway { direction: [0.0, 0.0, 1.0], ratio: 0.01, origin: origin() }];
+    s.imperfections = vec![Imperfection::GlobalSway {
+        direction: [0.0, 0.0, 1.0],
+        ratio: 0.01,
+        origin: origin(),
+    }];
     refused(&with(base(), s), "invalid_imperfection");
     let mut model = base();
     model.members[0].releases[1][4] = EndCondition::Released;
-    refused(&with(model, settings(GeometricFormulation::Corotational, 4)), "corotational_release_not_supported");
-    refused(&with(base(), NonlinearSettings { max_iterations: 0, ..settings(GeometricFormulation::PDelta, 4) }), "invalid_nonlinear_settings");
+    refused(
+        &with(model, settings(GeometricFormulation::Corotational, 4)),
+        "corotational_release_not_supported",
+    );
+    refused(
+        &with(
+            base(),
+            NonlinearSettings {
+                max_iterations: 0,
+                ..settings(GeometricFormulation::PDelta, 4)
+            },
+        ),
+        "invalid_nonlinear_settings",
+    );
     // PRU-024 couplings are not carried by the second order yet: refused,
     // never dropped.
     let mut model = base();
@@ -779,25 +1140,52 @@ fn refusals_and_declared_limits() {
         slave_node: "C".into(),
         coupled: [true; 6],
     });
-    refused(&with(model, settings(GeometricFormulation::PDelta, 4)), "nonlinear_coupling_not_supported");
+    refused(
+        &with(model, settings(GeometricFormulation::PDelta, 4)),
+        "nonlinear_coupling_not_supported",
+    );
     // The report declares the limits for bars, plates and large displacements.
-    let result = solved_nl(&with(base(), settings(GeometricFormulation::Corotational, 4)));
+    let result = solved_nl(&with(
+        base(),
+        settings(GeometricFormulation::Corotational, 4),
+    ));
     let domain = result.nonlinear.as_ref().unwrap().domain.join(" ");
-    for text in ["flambagem lateral", "Placas e cascas", "Corotacional", "rotações locais"] {
+    for text in [
+        "flambagem lateral",
+        "Placas e cascas",
+        "Corotacional",
+        "rotações locais",
+    ] {
         assert!(domain.contains(text), "{text}");
     }
     // Bending in the reference state: lateral-torsional buckling not covered.
     let mut s = settings(GeometricFormulation::FirstOrder, 4);
     s.buckling = Some(BucklingSettings::default());
-    let result = solved_nl(&with(column([F; 6], None, vec![nodal("B", [500.0, 0.0, -1000.0], [0.0; 3])]), s));
-    assert!(result.diagnostics.iter().any(|d| d.code == "lateral_torsional_buckling_not_covered"));
+    let result = solved_nl(&with(
+        column(
+            [F; 6],
+            None,
+            vec![nodal("B", [500.0, 0.0, -1000.0], [0.0; 3])],
+        ),
+        s,
+    ));
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "lateral_torsional_buckling_not_covered")
+    );
 }
 
 #[test]
 fn client_recheck_detects_altered_reactions_and_displacements() {
     let pcr = euler(2.0);
     let model = with(
-        column([F; 6], None, vec![nodal("B", [1000.0, 0.0, -0.5 * pcr], [0.0; 3])]),
+        column(
+            [F; 6],
+            None,
+            vec![nodal("B", [1000.0, 0.0, -0.5 * pcr], [0.0; 3])],
+        ),
         settings(GeometricFormulation::PDelta, 8),
     );
     let result = solved_nl(&model);
@@ -811,7 +1199,10 @@ fn client_recheck_detects_altered_reactions_and_displacements() {
     }
     assert!(nonlinear::recheck(&model, &altered).is_err());
     let mut altered = result;
-    altered.cases[0].displacements[1].translation_m.as_mut().unwrap()[0] *= 0.5;
+    altered.cases[0].displacements[1]
+        .translation_m
+        .as_mut()
+        .unwrap()[0] *= 0.5;
     assert!(nonlinear::recheck(&model, &altered).is_err());
 }
 
@@ -820,23 +1211,45 @@ fn client_recheck_recomputes_declared_derived_quantities() {
     let pcr = euler(2.0);
     let mut s = settings(GeometricFormulation::PDelta, 8);
     s.buckling = Some(BucklingSettings::default());
-    let model = with(column([F; 6], None, vec![nodal("B", [1000.0, 0.0, -0.5 * pcr], [0.0; 3])]), s);
+    let model = with(
+        column(
+            [F; 6],
+            None,
+            vec![nodal("B", [1000.0, 0.0, -0.5 * pcr], [0.0; 3])],
+        ),
+        s,
+    );
     let result = solved_nl(&model);
     let tamper = |change: &dyn Fn(&mut NonlinearCaseReport)| {
         let mut altered = result.clone();
         change(&mut altered.nonlinear.as_mut().unwrap().cases[0]);
         nonlinear::recheck(&model, &altered).is_err()
     };
-    assert!(tamper(&|r| r.amplification = Some(r.amplification.unwrap() * 0.9)));
-    assert!(tamper(&|r| r.max_translation_m = Some(r.max_translation_m.unwrap() * 0.9)));
+    assert!(tamper(
+        &|r| r.amplification = Some(r.amplification.unwrap() * 0.9)
+    ));
+    assert!(tamper(
+        &|r| r.max_translation_m = Some(r.max_translation_m.unwrap() * 0.9)
+    ));
     assert!(tamper(&|r| r.second_order_moment_nm[1] *= 0.5));
-    assert!(tamper(&|r| r.buckling.as_mut().unwrap().usable_as_resistance = true));
-    assert!(tamper(&|r| r.buckling.as_mut().unwrap().modes[0].multiplicity = 1));
-    assert!(tamper(&|r| r.buckling.as_mut().unwrap().modes[0].load_factor = 0.9));
+    assert!(tamper(&|r| r
+        .buckling
+        .as_mut()
+        .unwrap()
+        .usable_as_resistance = true));
+    assert!(tamper(
+        &|r| r.buckling.as_mut().unwrap().modes[0].multiplicity = 1
+    ));
+    assert!(tamper(
+        &|r| r.buckling.as_mut().unwrap().modes[0].load_factor = 0.9
+    ));
     assert!(tamper(&|r| r.load_factor_reached = 0.5));
     // Active set of the braced panel and state of a unilateral contact.
     let h = 20_000.0;
-    let panel = with(braced_panel(h, &["AC", "BD"], MemberBehavior::TensionOnly), settings(GeometricFormulation::FirstOrder, 1));
+    let panel = with(
+        braced_panel(h, &["AC", "BD"], MemberBehavior::TensionOnly),
+        settings(GeometricFormulation::FirstOrder, 1),
+    );
     let solved_panel = solved_nl(&panel);
     let mut altered = solved_panel.clone();
     // The slack diagonal declared active with a compressive force.

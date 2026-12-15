@@ -283,9 +283,10 @@ fn verify(
         || result.nonlinear.as_ref().is_some_and(|report| {
             report.cases.len() > input.load_cases.len()
                 || (result.status == AnalysisStatus::Solved
-                    && report.cases.iter().any(|c| {
-                        c.state != crate::nonlinear_contract::NonlinearState::Converged
-                    }))
+                    && report
+                        .cases
+                        .iter()
+                        .any(|c| c.state != crate::nonlinear_contract::NonlinearState::Converged))
         })
     {
         return mismatch("Relatório não linear e estado declarado");

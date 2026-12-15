@@ -597,7 +597,9 @@ fn member_state_map(
     if options.member_states.len() > MAX_MEMBER_STATES {
         issues.push(issue(
             "too_many_member_states",
-            format!("Informe no máximo {MAX_MEMBER_STATES} hipóteses de comportamento por análise."),
+            format!(
+                "Informe no máximo {MAX_MEMBER_STATES} hipóteses de comportamento por análise."
+            ),
             &[],
         ));
         return map;

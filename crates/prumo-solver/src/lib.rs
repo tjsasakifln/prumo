@@ -31,5 +31,5 @@ pub use analysis::{
     engine_identity, input_sha256, shell_mesh_report, validate,
 };
 pub use contract::*;
-pub use nonlinear_contract::*;
 pub use coupling::*;
+pub use nonlinear_contract::*;

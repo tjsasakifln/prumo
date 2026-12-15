@@ -54,12 +54,16 @@ async fn second_order_through_mcp_matches_closed_form_and_the_ui_service() {
     let revision = host.read().unwrap().revision;
     let client = sdk_options(&path, &["--scopes", "read,model,calculation"], false).await;
     let listed = client.list_all_tools().await.unwrap();
-    let run_tool = listed.iter().find(|tool| tool.name == "prumo.analysis.run").unwrap();
+    let run_tool = listed
+        .iter()
+        .find(|tool| tool.name == "prumo.analysis.run")
+        .unwrap();
     let schema = serde_json::to_string(&run_tool.input_schema).unwrap();
     assert!(schema.contains("second_order") && schema.contains("member_states"));
     assert!(!schema.contains("\"path\"") && !schema.contains("worker"));
 
-    let second_order = json!({"formulation":"p_delta","segments_per_member":16,"buckling":{"modes":2}});
+    let second_order =
+        json!({"formulation":"p_delta","segments_per_member":16,"buckling":{"modes":2}});
     let report = call(
         &client,
         "prumo.analysis.run",
@@ -83,19 +87,28 @@ async fn second_order_through_mcp_matches_closed_form_and_the_ui_service() {
     assert!((lambda - 2.0).abs() <= 1.0e-4 * 2.0, "{lambda}");
 
     // O mesmo serviço chamado diretamente dá a mesma resposta numérica.
-    let options: prumo_app::LinearAnalysisOptions =
-        serde_json::from_value(json!({"formulation":"euler_bernoulli","second_order":second_order})).unwrap();
+    let options: prumo_app::LinearAnalysisOptions = serde_json::from_value(
+        json!({"formulation":"euler_bernoulli","second_order":second_order}),
+    )
+    .unwrap();
     let direct = ProjectService::open_scoped(
         &path,
         prumo_app::ProjectGrant {
             project_id: None,
-            scopes: vec![prumo_app::AccessScope::Read, prumo_app::AccessScope::Calculation],
+            scopes: vec![
+                prumo_app::AccessScope::Read,
+                prumo_app::AccessScope::Calculation,
+            ],
             disciplines: None,
         },
         "ui",
     )
     .unwrap()
-    .run_linear_analysis(host.read().unwrap().revision, options, &std::sync::atomic::AtomicBool::new(false))
+    .run_linear_analysis(
+        host.read().unwrap().revision,
+        options,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
     .unwrap();
     assert_eq!(
         report["result"]["cases"],
@@ -130,7 +143,13 @@ async fn second_order_through_mcp_matches_closed_form_and_the_ui_service() {
     )
     .await;
     assert_eq!(refused["status"], "refused_by_translation");
-    assert!(refused["translation_issues"].as_array().unwrap().iter().any(|i| i["code"] == "member_state_requires_second_order"));
+    assert!(
+        refused["translation_issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["code"] == "member_state_requires_second_order")
+    );
     let revision = host.read().unwrap().revision;
     let refused = call(
         &client,
@@ -139,7 +158,14 @@ async fn second_order_through_mcp_matches_closed_form_and_the_ui_service() {
             "member_states":[{"member_id":Uuid::new_v4(),"behavior":{"cable":{"pretension_n":10}},"justification":"x"}]}),
     )
     .await;
-    assert!(refused["translation_issues"].as_array().unwrap().iter().any(|i| i["code"] == "unknown_member_state"), "{refused}");
+    assert!(
+        refused["translation_issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["code"] == "unknown_member_state"),
+        "{refused}"
+    );
 
     // Acima da carga crítica: instável, sem resultado aceito.
     add_axial(&host, tip, 0.6 * pcr);
@@ -152,6 +178,9 @@ async fn second_order_through_mcp_matches_closed_form_and_the_ui_service() {
     .await;
     assert_eq!(unstable["status"], "unstable", "{unstable}");
     assert!(unstable["result"]["cases"].as_array().unwrap().is_empty());
-    assert_eq!(unstable["result"]["nonlinear"]["cases"][0]["state"], "unstable");
+    assert_eq!(
+        unstable["result"]["nonlinear"]["cases"][0]["state"],
+        "unstable"
+    );
     client.cancel().await.unwrap();
 }

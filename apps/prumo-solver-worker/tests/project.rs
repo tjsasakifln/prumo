@@ -483,13 +483,22 @@ fn refusals_conflicts_scopes_and_cancellation_leave_the_project_untouched() {
     let contact_report = service
         .run_linear_analysis(project.revision, options, &AtomicBool::new(false))
         .unwrap();
-    assert_eq!(contact_report.status, "solved", "{:?}", contact_report.result.as_ref().map(|r| &r.diagnostics));
+    assert_eq!(
+        contact_report.status,
+        "solved",
+        "{:?}",
+        contact_report.result.as_ref().map(|r| &r.diagnostics)
+    );
     let result = contact_report.result.as_ref().unwrap();
     let support_state = &result.nonlinear.as_ref().unwrap().cases[0].supports[0];
     assert!(support_state.engaged);
     let linear = report_fixed.result.as_ref().unwrap();
     // Same field to round-off (the nonlinear path subdivides the bar).
-    for (a, b) in result.cases[0].displacements.iter().zip(&linear.cases[0].displacements) {
+    for (a, b) in result.cases[0]
+        .displacements
+        .iter()
+        .zip(&linear.cases[0].displacements)
+    {
         assert_eq!(a.node, b.node);
         let (ta, tb) = (a.translation_m.unwrap(), b.translation_m.unwrap());
         for k in 0..3 {
