@@ -48,3 +48,14 @@ unsafe_code = "forbid"
 lto = "thin"
 strip = "debuginfo"
 
+
+# O solver é exercitado por testes de integração com malhas reais e prazo de
+# 120 s por análise. Sem otimização, a compilação de desenvolvimento leva esses
+# testes perto do prazo em máquinas carregadas. A otimização não altera a
+# semântica IEEE 754 em Rust (não há fast-math), logo os resultados numéricos
+# são os mesmos da compilação de lançamento.
+[profile.dev.package.prumo-solver]
+opt-level = 3
+
+[profile.dev.package.prumo-solver-worker]
+opt-level = 3
