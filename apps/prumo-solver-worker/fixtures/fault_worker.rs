@@ -172,6 +172,40 @@ fn main() {
             let start = at + out[at..].find("\"load_factor\":").unwrap() + 14;
             let end = start + out[start..].find([',', '}']).unwrap();
             out.replace_range(start..end, "0.5");
+        } else if name.starts_with("tamper_modal_frequency") {
+            // Modal (PRU-028): first frequency raised by 1 %, with ω, f and T
+            // kept consistent with the altered ω².
+            let scale = |out: &mut String, key: &str, factor: f64| {
+                let start = out.find(key).unwrap() + key.len();
+                let end = start + out[start..].find([',', '}']).unwrap();
+                let value: f64 = out[start..end].parse().unwrap();
+                out.replace_range(start..end, &format!("{:?}", value * factor));
+            };
+            scale(&mut out, "\"eigenvalue_rad2_per_s2\":", 1.0201);
+            scale(&mut out, "\"angular_frequency_rad_per_s\":", 1.01);
+            scale(&mut out, "\"frequency_hz\":", 1.01);
+            scale(&mut out, "\"period_s\":", 1.0 / 1.01);
+        } else if name.starts_with("tamper_modal_omit") {
+            // Drops the second mode of a double pair and declares the first
+            // simple, with a Sturm record for one mode.
+            let at = out.find("\"modes\":[{\"index\":1").unwrap() + 9;
+            let first_end = object_end(&out, at);
+            let second_end = object_end(&out, first_end + 1);
+            out.replace_range(first_end..second_end, "");
+            let m = at + out[at..].find("\"multiplicity\":2").unwrap();
+            out.replace_range(m..m + 16, "\"multiplicity\":1");
+            out = out.replacen(
+                "\"negative_pivots\":2,\"modes_returned\":2",
+                "\"negative_pivots\":1,\"modes_returned\":1",
+                1,
+            );
+        } else if name.starts_with("tamper_modal_participation") {
+            // Adds 1 kg to the first effective mass of the first mode.
+            let key = "\"effective_mass_kg\":[";
+            let start = out.find(key).unwrap() + key.len();
+            let end = start + out[start..].find(',').unwrap();
+            let value: f64 = out[start..end].parse().unwrap();
+            out.replace_range(start..end, &format!("{:?}", value + 1.0));
         } else {
             out = out.replacen(
                 "\"reactions\":[{",
