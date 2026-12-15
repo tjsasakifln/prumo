@@ -73,8 +73,9 @@ pub enum LawModel {
         #[serde(default)]
         max_abs_strain_si: Option<f64>,
     },
-    /// Nonlinear elastic polyline through the origin: loading and unloading
-    /// follow the same curve (no dissipation, path independent). Outside the
+    /// Nonlinear elastic polyline through the origin, strictly increasing
+    /// (a unique state for each load): loading and unloading follow the same
+    /// curve (no dissipation, path independent). Outside the
     /// first and last abscissas the law has no declared value: such a state
     /// is reported as outside the domain, never as a result.
     Multilinear { points: Vec<[f64; 2]> },
@@ -249,6 +250,13 @@ impl LawModel {
                 }
                 if points.iter().any(|p| p[0] * p[1] < 0.0) {
                     return Err("força e deslocamento com o mesmo sinal (lei passiva)".into());
+                }
+                // Elastic without memory: a descending segment would give
+                // several states for one load (review A2), so the polyline
+                // must be strictly increasing. Softening needs a law with
+                // history and displacement control.
+                if points.windows(2).any(|w| w[1][1] <= w[0][1]) {
+                    return Err("ordenadas estritamente crescentes: uma poligonal elástica com trecho descendente tem mais de um estado para a mesma carga".into());
                 }
             }
             Self::Unilateral {
@@ -456,7 +464,11 @@ impl LawModel {
                 ..
             } => {
                 let e0 = self.initial_modulus();
-                let etu = self.softening_strain(h).unwrap_or(0.0);
+                // Without a valid regularization for this band (snap-back),
+                // the cracked branch is outside the domain of the law: never
+                // silently brittle (review M3).
+                let regularized = self.softening_strain(h);
+                let etu = regularized.unwrap_or(f64::INFINITY);
                 let tension = |eps: f64| -> (f64, f64) {
                     if *ft == 0.0 {
                         return (0.0, 0.0);
@@ -480,7 +492,8 @@ impl LawModel {
                         (-fc, 0.0)
                     }
                 };
-                let outside = -strain > *ecu;
+                let outside = -strain > *ecu
+                    || (regularized.is_none() && *ft > 0.0 && strain > ft / e0);
                 let (value, tangent) = if strain >= 0.0 {
                     if strain >= committed.max_tension_strain {
                         state.max_tension_strain = strain;

@@ -234,6 +234,13 @@ fn law_validation_refuses_undeclared_or_invalid_parameters() {
         LawModel::Multilinear {
             points: vec![[0.1, 1.0], [0.2, 2.0]],
         },
+        // A2: poligonal da revisão (0,0)(1,2)(2,10)(3,5)(10,75). Com o trecho
+        // descendente, F = 7 em um incremento dava u = 3,2 (o caminho seguido
+        // dá 1,625) e F = 5,5 parava no ramo de rigidez negativa como
+        // resolvido. Uma poligonal elástica deve ser estritamente crescente.
+        LawModel::Multilinear {
+            points: vec![[0.0, 0.0], [1.0, 2.0], [2.0, 10.0], [3.0, 5.0], [10.0, 75.0]],
+        },
         LawModel::Unilateral {
             modulus_si: E,
             resists: ResistedSense::Tension,
@@ -1707,6 +1714,70 @@ fn section_study_runs_inside_the_analysis_and_is_rechecked() {
     assert!(
         (last.moment_nm - rectangle_moment(6.0 * ky, b, h)).abs() <= 1.0e-4 * FY * b * h * h / 4.0
     );
+}
+
+/// M3: o estudo para no primeiro ponto fora do domínio (o ponto não entra
+/// no diagrama), o aviso diz a verdade, inversões são recusadas, e uma lei de
+/// concreto sem regularização possível marca o ponto fissurado como fora do
+/// domínio em vez de virar frágil em silêncio.
+#[test]
+fn section_study_stops_outside_the_domain_and_refuses_reversal() {
+    let (b, h) = (0.2, 0.5);
+    let base = input(
+        vec![node("A", [0.0; 3])],
+        vec![],
+        vec![],
+        vec![case("vazio", vec![])],
+    );
+    let ky = 2.0 * FY / (E * h);
+    let mut limited = steel("aço", 0.0);
+    if let LawModel::Bilinear {
+        max_abs_strain_si, ..
+    } = &mut limited.model
+    {
+        *max_abs_strain_si = Some(4.0 * FY / E);
+    }
+    let mut nl = model(vec![limited], vec![rectangle("ret", "aço", b, h, 400)], vec![]);
+    let study = SectionStudy {
+        id: "mk".into(),
+        section: "ret".into(),
+        axis: BendingAxis::Z,
+        axial_force_n: 0.0,
+        // Fibra extrema: ε = κ·h/2 = 4·εy em κ = 4·κy.
+        curvatures_per_m: (1..=10).map(|k| f64::from(k) * ky).collect(),
+        characteristic_length_m: 1.0,
+        tolerance: 1.0e-10,
+    };
+    nl.section_studies.push(study.clone());
+    let result = solved_nl(&with_nonlinear(base.clone(), nl.clone()));
+    let out = &result.nonlinear.as_ref().unwrap().physical.as_ref().unwrap().section_studies[0];
+    assert!(!out.complete);
+    assert_eq!(out.stopped.as_deref(), Some("outside_domain"));
+    assert_eq!(out.points.len(), 4, "κ = 5·κy já tem fibra fora do domínio");
+    assert!(out.points.iter().all(|p| p.outside_domain_fibers == 0));
+    assert!(result.diagnostics.iter().any(|d| d.code == "section_study_incomplete"));
+    // Inversão de curvatura: recusada.
+    let mut reversed = nl.clone();
+    reversed.section_studies[0].curvatures_per_m = vec![ky, 2.0 * ky, ky];
+    assert!(
+        refused_code(&with_nonlinear(base, reversed))
+            .contains(&"section_study_reversal_unsupported".to_string())
+    );
+    // Concreto com energia de fratura abaixo da elástica da faixa: o ponto
+    // fissurado fica fora do domínio, não frágil.
+    let brittle = concrete(
+        "c",
+        FT,
+        TensionSoftening::FractureEnergy {
+            fracture_energy_n_per_m: 1.0,
+        },
+    );
+    let e0 = brittle.model.initial_modulus();
+    assert!(brittle.model.softening_strain(1.0).is_none());
+    let response = brittle
+        .model
+        .evaluate(&LawState::default(), 2.0 * FT / e0, 1.0);
+    assert!(response.outside_domain);
 }
 
 // --------------------------------------------------------------- recusas ---

@@ -239,11 +239,15 @@ pub struct SectionStudyResult {
     pub axis: BendingAxis,
     pub axial_force_n: f64,
     pub fibers: usize,
-    /// Initial flexural stiffness Σ E0·A·d² about the axis (N·m²).
+    /// Initial flexural stiffness about the axis at constant normal force
+    /// (condensed, N·m²); Σ E0·A·d² about the elastic centroid.
     pub initial_stiffness_nm2: f64,
     pub points: Vec<MomentCurvaturePoint>,
     /// Every point converged and stayed inside the domain of the laws.
     pub complete: bool,
+    /// Why the diagram stops before the last curvature (`not_converged` or
+    /// `outside_domain`); the failed point is not in `points`.
+    pub stopped: Option<String>,
     pub path_dependent: bool,
 }
 
@@ -266,6 +270,7 @@ pub fn moment_curvature(
         study.characteristic_length_m,
     );
     let mut committed = virgin;
+    let mut stop: Option<String> = None;
     let mut axial = 0.0;
     let mut points = Vec::with_capacity(study.curvatures_per_m.len());
     let mut path_dependent = false;
@@ -307,14 +312,19 @@ pub fn moment_curvature(
             r = at(axial);
             converged = (r.forces[0] - target).abs() <= tol;
         }
+        // The study stops at the first point without convergence of the
+        // normal force or with a fiber outside the domain of its law: that
+        // point is not part of the diagram (review M3).
+        if !converged {
+            stop = Some("not_converged".to_string());
+            break;
+        }
+        if r.outside_fibers > 0 {
+            stop = Some("outside_domain".to_string());
+            break;
+        }
         let moment = if bend == 1 { r.forces[1] } else { r.forces[2] };
-        // Tangent flexural stiffness at constant N: K_bb − K_b0·K_0b/K_00.
-        let k = r.tangent;
-        let tangent = if k[(0, 0)] > 0.0 {
-            k[(bend, bend)] - k[(bend, 0)] * k[(0, bend)] / k[(0, 0)]
-        } else {
-            k[(bend, bend)]
-        };
+        let tangent = condensed(&r.tangent, bend);
         points.push(MomentCurvaturePoint {
             curvature_per_m: kappa,
             moment_nm: moment,
@@ -330,11 +340,7 @@ pub fn moment_curvature(
         });
         path_dependent |=
             r.inelastic_fibers > 0 && fibers.iter().any(|f| laws[f.law].model.path_dependent());
-        if converged {
-            committed = r.states;
-        } else {
-            break;
-        }
+        committed = r.states;
     }
     let complete = points.len() == study.curvatures_per_m.len()
         && points
@@ -346,10 +352,22 @@ pub fn moment_curvature(
         axis: study.axis,
         axial_force_n: study.axial_force_n,
         fibers: fibers.len(),
-        initial_stiffness_nm2: initial.tangent[(bend, bend)],
+        initial_stiffness_nm2: condensed(&initial.tangent, bend),
         points,
         complete,
+        stopped: stop,
         path_dependent,
+    }
+}
+
+/// Flexural tangent at constant normal force about axis `k` (1: z, 2: y):
+/// K_kk − K_k0·K_0k/K_00, the stiffness comparable with Ec·Icr in a cracked
+/// section. With no axial tangent the diagonal term is returned.
+pub fn condensed(t: &Matrix3<f64>, k: usize) -> f64 {
+    if t[(0, 0)] > 0.0 {
+        t[(k, k)] - t[(k, 0)] * t[(0, k)] / t[(0, 0)]
+    } else {
+        t[(k, k)]
     }
 }
 

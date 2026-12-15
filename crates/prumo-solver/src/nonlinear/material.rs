@@ -388,16 +388,6 @@ pub fn crack_band_length(element_length: f64) -> f64 {
     element_length
 }
 
-/// Condensed flexural tangent at constant normal force about axis `k`
-/// (1: z, 2: y): K_kk − K_k0·K_0k/K_00. With a null axial tangent (section
-/// without axial stiffness) the diagonal term is returned.
-pub fn condensed(t: &Matrix3<f64>, k: usize) -> f64 {
-    if t[(0, 0)].abs() > 0.0 {
-        t[(k, k)] - t[(k, 0)] * t[(0, k)] / t[(0, 0)]
-    } else {
-        t[(k, k)]
-    }
-}
 
 pub(crate) fn gauss(points: u32) -> Vec<(f64, f64)> {
     // Abscissas on [0, 1] and weights summing to 1.
@@ -463,6 +453,36 @@ pub fn state_points(model: &PhysicalModel) -> usize {
                 .saturating_mul(m.integration_points as usize)
         })
         .fold(model.springs.len(), usize::saturating_add)
+}
+
+/// Concrete laws of a section whose crack band `h` would need a snap-back
+/// branch (fracture energy below the elastic energy of the band). One check
+/// for members and section studies.
+fn snap_back_laws<'a>(
+    model: &PhysicalModel,
+    laws: &BTreeMap<&str, usize>,
+    section: &'a FiberSection,
+    h: f64,
+) -> Vec<&'a str> {
+    let mut out: Vec<&str> = Vec::new();
+    for law_id in section
+        .patches
+        .iter()
+        .map(|p| p.law.as_str())
+        .chain(section.points.iter().map(|p| p.law.as_str()))
+    {
+        if let Some(&i) = laws.get(law_id) {
+            let law = &model.laws[i].model;
+            if matches!(law, crate::constitutive::LawModel::Concrete { .. })
+                && law.validate(LawQuantity::StressStrain).is_ok()
+                && law.softening_strain(h).is_none()
+                && !out.contains(&law_id)
+            {
+                out.push(law_id);
+            }
+        }
+    }
+    out
 }
 
 /// Checks of the nonlinear content. Errors refuse the analysis before any
@@ -634,24 +654,9 @@ pub fn validate_physical(input: &AnalysisInput, model: &PhysicalModel) -> Vec<Di
         }
         if let Some((a, b)) = flexible_length(input, member) {
             let length = (b - a).norm() / f64::from(nm.elements);
-            {
-                let h = crack_band_length(length);
-                for law_id in section
-                    .patches
-                    .iter()
-                    .map(|p| &p.law)
-                    .chain(section.points.iter().map(|p| &p.law))
-                {
-                    if let Some(&i) = laws.get(law_id.as_str()) {
-                        let law = &model.laws[i].model;
-                        if matches!(law, crate::constitutive::LawModel::Concrete { .. })
-                            && law.validate(LawQuantity::StressStrain).is_ok()
-                            && law.softening_strain(h).is_none()
-                        {
-                            out.push(located("crack_band_snap_back", format!("Barra '{}': com subelementos de {length:.4} m, a energia de fratura da lei '{law_id}' é menor que a elástica do ponto (h = {h:.4} m): a regularização exigiria ramo com retorno. Refine a malha ou revise Gf.", nm.member)));
-                        }
-                    }
-                }
+            let h = crack_band_length(length);
+            for law_id in snap_back_laws(model, &laws, section, h) {
+                out.push(located("crack_band_snap_back", format!("Barra '{}': com subelementos de {length:.4} m, a energia de fratura da lei '{law_id}' é menor que a elástica do ponto (h = {h:.4} m): a regularização exigiria ramo com retorno. Refine a malha ou revise Gf.", nm.member)));
             }
         }
     }
@@ -818,6 +823,27 @@ pub fn validate_physical(input: &AnalysisInput, model: &PhysicalModel) -> Vec<Di
                 && study.tolerance <= super::contract::MAX_FORCE_TOLERANCE)
         {
             out.push(error("invalid_section_study", format!("Estudo de seção '{}': seção existente, 1 a {} curvaturas finitas, força normal finita, comprimento característico positivo e tolerância em (0, 1e-6].", study.id, fiber::MAX_STUDY_POINTS)));
+        }
+        // Monotonic curvature only: a reversal would make the diagram depend
+        // on the history of laws with memory and is not a study result.
+        let mut direction = 0.0_f64;
+        let mut previous = 0.0_f64;
+        for k in &study.curvatures_per_m {
+            let step = k - previous;
+            if step != 0.0 {
+                if direction != 0.0 && step.signum() != direction {
+                    out.push(error("section_study_reversal_unsupported", format!("Estudo de seção '{}': as curvaturas devem crescer em módulo, num só sentido a partir de zero; ciclos e inversões não são estudos de seção.", study.id)));
+                    break;
+                }
+                direction = step.signum();
+            }
+            previous = *k;
+        }
+        // The same crack-band check as the members, with the declared length.
+        if let Some(section) = sections.get(study.section.as_str()) {
+            for law_id in snap_back_laws(model, &laws, section, study.characteristic_length_m) {
+                out.push(error("crack_band_snap_back", format!("Estudo de seção '{}': com h = {} m, a energia de fratura da lei '{law_id}' é menor que a elástica: a regularização exigiria ramo com retorno.", study.id, study.characteristic_length_m)));
+            }
         }
     }
     if model.paths.is_empty() && model.section_studies.is_empty() {
@@ -1396,20 +1422,20 @@ pub(crate) fn evaluate(
                     mz_nm: if e.truss { 0.0 } else { r.forces[1] },
                     my_nm: if e.truss { 0.0 } else { r.forces[2] },
                     axial_tangent_n: r.tangent[(0, 0)],
-                    flexural_tangent_z_nm2: condensed(&r.tangent, 1),
-                    flexural_tangent_y_nm2: condensed(&r.tangent, 2),
+                    flexural_tangent_z_nm2: fiber::condensed(&r.tangent, 1),
+                    flexural_tangent_y_nm2: fiber::condensed(&r.tangent, 2),
                     section_tangent: [
                         [r.tangent[(0, 0)], r.tangent[(0, 1)], r.tangent[(0, 2)]],
                         [r.tangent[(1, 0)], r.tangent[(1, 1)], r.tangent[(1, 2)]],
                         [r.tangent[(2, 0)], r.tangent[(2, 1)], r.tangent[(2, 2)]],
                     ],
                     flexural_tangent_ratio_z: ratio(
-                        condensed(&r.tangent, 1),
-                        condensed(&initial, 1),
+                        fiber::condensed(&r.tangent, 1),
+                        fiber::condensed(&initial, 1),
                     ),
                     flexural_tangent_ratio_y: ratio(
-                        condensed(&r.tangent, 2),
-                        condensed(&initial, 2),
+                        fiber::condensed(&r.tangent, 2),
+                        fiber::condensed(&initial, 2),
                     ),
                     inelastic_fibers: r.inelastic_fibers,
                     outside_domain_fibers: r.outside_fibers,
