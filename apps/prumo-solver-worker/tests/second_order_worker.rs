@@ -195,7 +195,7 @@ fn tampered_second_order_answers_are_refused_by_the_client() {
         ("tamper_nl_axial", "Equilíbrio"),
         ("tamper_nl_amplification", "amplificação"),
         ("tamper_nl_resistance", "flambagem"),
-        ("tamper_nl_lambda", "flambagem"),
+        ("tamper_nl_lambda", "Sturm"),
     ] {
         let (directory, path) = fault_binary(mode);
         match process::run_worker(

@@ -945,7 +945,7 @@ pub(crate) fn summary(
         }),
         condition_estimate: result.condition_estimate,
         shell_elements: input.shells.len(),
-        second_order: second_order_summary(result, input),
+        second_order: second_order_summary(result, input).map(Box::new),
     }
 }
 

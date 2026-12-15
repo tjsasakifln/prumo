@@ -811,6 +811,8 @@ struct SmallElement {
 }
 
 impl Ctx<'_> {
+    // The error is the outcome of the case, returned once per failure.
+    #[allow(clippy::result_large_err)]
     fn small_elements(
         &self,
         geometry: &Geometry,
@@ -1037,6 +1039,8 @@ impl Ctx<'_> {
     /// internal forces and reactions) and its round-off floor. Used by the
     /// solver and, from the declared state, by the client.
     #[allow(clippy::too_many_arguments)]
+    // The error is the outcome of the case, returned once per failure.
+    #[allow(clippy::result_large_err)]
     fn small_evaluate(
         &self,
         geometry: &Geometry,
@@ -1516,7 +1520,7 @@ impl Ctx<'_> {
             let kd = DMatrix::from_column_slice(12, 12, kt.as_slice());
             let block = self.frame_block(&[ia, ib]);
             let k = &block * kd * block.transpose();
-            let map = self.element_map(&numbering, &[ia, ib]);
+            let map = self.element_map(numbering, &[ia, ib]);
             for (r, gr) in map.iter().enumerate() {
                 let Some(gr) = gr else { continue };
                 for (c, gc) in map.iter().enumerate() {
@@ -2945,7 +2949,8 @@ impl Ctx<'_> {
         let mut positions = Vec::with_capacity(n);
         for (state, p) in nl.nodes.iter().zip(&base_positions) {
             let declared_p = Vector3::from(state.initial_position_m);
-            if !((declared_p - p).amax() <= modal_bound * (1.0 + 1.0e-9) + 1.0e-12 * extent) {
+            let gap = (declared_p - p).amax();
+            if gap.is_nan() || gap > modal_bound * (1.0 + 1.0e-9) + 1.0e-12 * extent {
                 return err(
                     "geometria analisada difere da entrada além das imperfeições declaradas",
                 );
@@ -3134,7 +3139,7 @@ impl Ctx<'_> {
                     &notional,
                 );
                 let residual = norm_inf(&ce.residual);
-                if !(residual <= (tolerance * ce.scale).max(ce.floor)) {
+                if residual.is_nan() || residual > (tolerance * ce.scale).max(ce.floor) {
                     return err(
                         "o resíduo recalculado no estado declarado excede a tolerância de força",
                     );
@@ -3169,7 +3174,7 @@ impl Ctx<'_> {
                 else {
                     return err("extremidade liberada sem rigidez ou instável no estado declarado");
                 };
-                if !(eval.force <= tolerance) {
+                if eval.force.is_nan() || eval.force > tolerance {
                     return err(
                         "o resíduo recalculado no estado declarado excede a tolerância de força",
                     );

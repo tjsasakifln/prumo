@@ -130,7 +130,7 @@ pub enum InspectionPayload {
         shell_elements: usize,
         /// Second-order option of the run (PRU-026); absent for a linear run.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        second_order: Option<SecondOrderSummary>,
+        second_order: Option<Box<SecondOrderSummary>>,
     },
     /// Metadata for future producers; no public command accepts or approves this evidence.
     ExternalEvidence {
