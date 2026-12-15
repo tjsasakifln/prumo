@@ -1255,6 +1255,16 @@ fn softening_bar(
     target: f64,
     increments: u32,
 ) -> AnalysisInput {
+    softening_bar_points(n, softening, target, increments, 1)
+}
+
+fn softening_bar_points(
+    n: u32,
+    softening: TensionSoftening,
+    target: f64,
+    increments: u32,
+    points: u32,
+) -> AnalysisInput {
     let h = BAR_L / f64::from(n);
     let nodes: Vec<Node> = (0..=n)
         .map(|i| node(&format!("N{i}"), [f64::from(i) * h, 0.0, 0.0]))
@@ -1291,7 +1301,7 @@ fn softening_bar(
             point_section("sã", "concreto", BAR_A),
         ],
         (0..n)
-            .map(|i| nl_member(&format!("B{i}"), if i == 0 { "fraca" } else { "sã" }, 1, 1))
+            .map(|i| nl_member(&format!("B{i}"), if i == 0 { "fraca" } else { "sã" }, 1, points))
             .collect(),
     );
     nl.paths = vec![path(
@@ -1404,6 +1414,38 @@ fn crack_band_regularization_makes_dissipation_mesh_objective() {
     assert!(plain[1] < 0.5 * plain[0], "sem regularização {plain:?}");
 }
 
+/// M1: a faixa de fissuração é o comprimento do subelemento, não o peso do
+/// ponto de Gauss. Antes, com h = w·L, a força final da mesma barra variava
+/// com o número de pontos (8757, 20059 e 23061 N com 1, 2 e 3 pontos na
+/// revisão). Tolerância pré-registrada: 1e-9 entre números de pontos (a
+/// deformação axial é constante no subelemento, todos os pontos são iguais)
+/// e 5e-3 contra a solução fechada.
+#[test]
+fn crack_band_is_objective_in_the_number_of_integration_points() {
+    let ft = 0.99 * FT;
+    let target = 0.9 * 2.0 * GF / ft;
+    let softening = TensionSoftening::FractureEnergy {
+        fracture_energy_n_per_m: GF,
+    };
+    let (rf, _) = softening_reference(4, 2.0 * GF / (ft * BAR_L / 4.0), target);
+    let mut forces = Vec::new();
+    for points in 1..=5 {
+        let result = solved_nl(&softening_bar_points(4, softening, target, 400, points));
+        let (force, _) = work_and_force(&result, 4);
+        let report = result.nonlinear.as_ref().unwrap().physical.as_ref().unwrap();
+        assert!(report.members[0]
+            .characteristic_lengths_m
+            .iter()
+            .all(|h| close(*h, BAR_L / 4.0, EXACT)));
+        assert!(close(force, rf, 5.0e-3), "{points} pontos: {force} contra {rf}");
+        forces.push(force);
+    }
+    assert!(
+        forces.iter().all(|f| close(*f, forces[0], 1.0e-9)),
+        "forças finais {forces:?}"
+    );
+}
+
 /// A2: um estado convergido sob controle de carga com pivô negativo na
 /// tangente desse estado (ramo descendente) é instável e não é resultado.
 #[test]
@@ -1458,7 +1500,7 @@ fn rc_cantilever(load: f64) -> AnalysisInput {
                 "concreto",
                 FT,
                 TensionSoftening::FractureEnergy {
-                    fracture_energy_n_per_m: 100.0,
+                    fracture_energy_n_per_m: GF,
                 },
             ),
             law(
@@ -1485,6 +1527,105 @@ fn rc_cantilever(load: f64) -> AnalysisInput {
         ],
     )];
     with_nonlinear(base, nl)
+}
+
+/// M2: a rigidez de flexão fissurada do ponto é a condensada a força normal
+/// constante, K_bb − K_b0·K_0b/K_00, comparável com Ec·Icr; o termo
+/// diagonal K_zz (antes relatado) superestima a rigidez porque a linha
+/// neutra sobe. Duas referências independentes do motor: (a) a seção de
+/// 2000 camadas resolvida aqui (linha neutra por bissecção, tangente somando
+/// as camadas comprimidas), tolerância 1e-9; (b) Ec·Icr da seção contínua,
+/// tolerância 2e-4 (a do estudo de seção). Registro: a primeira versão usava
+/// força na ponta e falhou em (b) com 1,24e-3, porque N ≠ 0 nos pontos de
+/// Gauss; o carregamento foi trocado por momento depois de ver esse
+/// resultado. As tolerâncias não foram alteradas.
+#[test]
+fn cracked_point_reports_the_condensed_stiffness_ec_icr() {
+    const TOL_LAYERS: f64 = 1.0e-9;
+    const TOL: f64 = 2.0e-4;
+    let (b, h, d, area_s) = (0.2, 0.5, 0.45, 1.0e-3);
+    let (ec, es) = (30.0e9, 200.0e9);
+    let s = props(b * h, h * b.powi(3) / 12.0, b * h.powi(3) / 12.0, 1.0e-3);
+    let base = input(
+        vec![node("A", [0.0; 3]), node("B", [2.0, 0.0, 0.0])],
+        vec![frame("AB", "A", "B", [0.0, 1.0, 0.0], s)],
+        vec![fixed("A")],
+        vec![case("P", vec![nodal("B", [0.0; 3], [0.0, 0.0, -1.0])])],
+    );
+    let mut section = rectangle("rc", "c", b, h, 2000);
+    // Momento na ponta (flexão pura, N = 0 em todo ponto, o que o elemento
+    // por deslocamentos reproduz com ε0 constante): tração na face +y. Com
+    // força na ponta, N nos pontos de Gauss não é nulo (acoplamento do campo
+    // axial linear) e a referência N = 0 não se aplica.
+    section.points.push(FiberPoint {
+        law: "s".into(),
+        y_m: d - h / 2.0,
+        z_m: 0.0,
+        area_m2: area_s,
+    });
+    let mut nl = model(
+        vec![
+            law(
+                "c",
+                LawQuantity::StressStrain,
+                LawModel::Unilateral {
+                    modulus_si: ec,
+                    resists: ResistedSense::Compression,
+                    gap_si: 0.0,
+                },
+            ),
+            law("s", LawQuantity::StressStrain, LawModel::Linear { modulus_si: es }),
+        ],
+        vec![section],
+        vec![nl_member("AB", "rc", 1, 2)],
+    );
+    nl.paths = vec![path("p", vec![stage("carga", &[("P", 15.0e3)], 1)])];
+    let result = solved_nl(&with_nonlinear(base, nl));
+    let n = es / ec;
+    let x = (-n * area_s + ((n * area_s).powi(2) + 2.0 * b * n * area_s * d).sqrt()) / b;
+    let icr = b * x.powi(3) / 3.0 + n * area_s * (d - x).powi(2);
+    // (a) Seção discreta: camadas em y_i, tração na face +y.
+    let layers = 2000;
+    let ys = d - h / 2.0;
+    let y: Vec<f64> = (0..layers)
+        .map(|i| -h / 2.0 + (f64::from(i) + 0.5) * h / f64::from(layers))
+        .collect();
+    let a = b * h / f64::from(layers);
+    let normal = |yn: f64| {
+        y.iter().map(|yi| ec * a * (yi - yn).min(0.0)).sum::<f64>() + es * area_s * (ys - yn)
+    };
+    let (mut lo, mut hi) = (-h / 2.0, ys);
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if normal(mid) > 0.0 { lo = mid } else { hi = mid }
+    }
+    let yn = 0.5 * (lo + hi);
+    let (mut k00, mut k01, mut k11) = (es * area_s, es * area_s * ys, es * area_s * ys * ys);
+    for yi in y.iter().filter(|yi| **yi < yn) {
+        k00 += ec * a;
+        k01 += ec * a * yi;
+        k11 += ec * a * yi * yi;
+    }
+    let layered = k11 - k01 * k01 / k00;
+    let report = result.nonlinear.as_ref().unwrap().physical.as_ref().unwrap();
+    for p in &report.states[0].members[0].points {
+        assert!(
+            close(p.flexural_tangent_z_nm2, layered, TOL_LAYERS),
+            "EI condensada {} contra a seção em camadas {layered}",
+            p.flexural_tangent_z_nm2
+        );
+        assert!(
+            close(p.flexural_tangent_z_nm2, ec * icr, TOL),
+            "EI condensada {} contra Ec·Icr {}",
+            p.flexural_tangent_z_nm2,
+            ec * icr
+        );
+        assert!(
+            p.section_tangent[1][1] > 1.3 * p.flexural_tangent_z_nm2,
+            "o termo diagonal não condensado é maior: {:?}",
+            p.section_tangent
+        );
+    }
 }
 
 #[test]

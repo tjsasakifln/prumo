@@ -194,8 +194,8 @@ pub struct NonlinearMemberSummary {
     pub integration: String,
     pub integration_points: u32,
     pub fibers: usize,
-    /// Length represented by each integration point of a sub-element (m),
-    /// used by the crack-band regularization.
+    /// Crack-band length of each integration point of a sub-element (m):
+    /// the sub-element length for every point (see [`crack_band_length`]).
     pub characteristic_lengths_m: Vec<f64>,
 }
 
@@ -290,9 +290,16 @@ pub struct IntegrationPointResult {
     pub mz_nm: f64,
     pub my_nm: f64,
     pub axial_tangent_n: f64,
+    /// Flexural tangent at constant normal force: the axial degree is
+    /// condensed, K_bb − K_b0·K_0b/K_00 (N·m²). In a cracked section the
+    /// neutral axis moves and this, not the diagonal term, is the stiffness
+    /// comparable with Ec·Icr.
     pub flexural_tangent_z_nm2: f64,
     pub flexural_tangent_y_nm2: f64,
-    /// Tangent / initial stiffness (cracked or yielded section < 1).
+    /// Full section tangent [ε0, κz, κy] → [N, Mz, My] (not condensed).
+    pub section_tangent: [[f64; 3]; 3],
+    /// Condensed tangent / condensed initial stiffness (cracked or yielded
+    /// section < 1).
     pub flexural_tangent_ratio_z: f64,
     pub flexural_tangent_ratio_y: f64,
     pub inelastic_fibers: usize,
@@ -369,6 +376,28 @@ pub(crate) fn error(code: &str, message: String) -> Diagnostic {
 pub(crate) type StageEnd = (usize, Vec<f64>, Evaluation, Vec<f64>, f64);
 /// Etapa refeita pelo cliente: deslocamentos, avaliação, forças externas,
 /// fração alcançada e piso do equilíbrio.
+
+/// Crack-band length of the integration points of a sub-element of length
+/// `element_length`. In the displacement-based element the axial strain is
+/// constant along the sub-element (and the curvature linear), so a crack
+/// localizes over the whole sub-element, not over the weight of one point:
+/// with h = length the energy dissipated by a fully cracked sub-element is
+/// Gf·A whatever the number of points. With h = w·L (the former choice) it
+/// depended on the number of points (review M1).
+pub fn crack_band_length(element_length: f64) -> f64 {
+    element_length
+}
+
+/// Condensed flexural tangent at constant normal force about axis `k`
+/// (1: z, 2: y): K_kk − K_k0·K_0k/K_00. With a null axial tangent (section
+/// without axial stiffness) the diagonal term is returned.
+pub fn condensed(t: &Matrix3<f64>, k: usize) -> f64 {
+    if t[(0, 0)].abs() > 0.0 {
+        t[(k, k)] - t[(k, 0)] * t[(0, k)] / t[(0, 0)]
+    } else {
+        t[(k, k)]
+    }
+}
 
 pub(crate) fn gauss(points: u32) -> Vec<(f64, f64)> {
     // Abscissas on [0, 1] and weights summing to 1.
@@ -605,8 +634,8 @@ pub fn validate_physical(input: &AnalysisInput, model: &PhysicalModel) -> Vec<Di
         }
         if let Some((a, b)) = flexible_length(input, member) {
             let length = (b - a).norm() / f64::from(nm.elements);
-            for (_, w) in gauss(nm.integration_points) {
-                let h = w * length;
+            {
+                let h = crack_band_length(length);
                 for law_id in section
                     .patches
                     .iter()
@@ -1329,7 +1358,7 @@ pub(crate) fn evaluate(
             }
             let offset = e.state_offset + ip * fibers.len();
             let range = offset..offset + fibers.len();
-            let h = w * e.length;
+            let h = crack_band_length(e.length);
             let r = fiber::respond(fibers, laws, &committed.points[range.clone()], strains, h);
             state.points[range].copy_from_slice(&r.states);
             inelastic += r.inelastic_fibers;
@@ -1367,10 +1396,21 @@ pub(crate) fn evaluate(
                     mz_nm: if e.truss { 0.0 } else { r.forces[1] },
                     my_nm: if e.truss { 0.0 } else { r.forces[2] },
                     axial_tangent_n: r.tangent[(0, 0)],
-                    flexural_tangent_z_nm2: r.tangent[(1, 1)],
-                    flexural_tangent_y_nm2: r.tangent[(2, 2)],
-                    flexural_tangent_ratio_z: ratio(r.tangent[(1, 1)], initial[(1, 1)]),
-                    flexural_tangent_ratio_y: ratio(r.tangent[(2, 2)], initial[(2, 2)]),
+                    flexural_tangent_z_nm2: condensed(&r.tangent, 1),
+                    flexural_tangent_y_nm2: condensed(&r.tangent, 2),
+                    section_tangent: [
+                        [r.tangent[(0, 0)], r.tangent[(0, 1)], r.tangent[(0, 2)]],
+                        [r.tangent[(1, 0)], r.tangent[(1, 1)], r.tangent[(1, 2)]],
+                        [r.tangent[(2, 0)], r.tangent[(2, 1)], r.tangent[(2, 2)]],
+                    ],
+                    flexural_tangent_ratio_z: ratio(
+                        condensed(&r.tangent, 1),
+                        condensed(&initial, 1),
+                    ),
+                    flexural_tangent_ratio_y: ratio(
+                        condensed(&r.tangent, 2),
+                        condensed(&initial, 2),
+                    ),
                     inelastic_fibers: r.inelastic_fibers,
                     outside_domain_fibers: r.outside_fibers,
                 });
@@ -1865,7 +1905,7 @@ pub(crate) fn report_skeleton(model: &PhysicalModel, discrete: &Model) -> Physic
                     fibers: discrete.sections.get(index).map_or(0, Vec::len),
                     characteristic_lengths_m: gauss(m.integration_points)
                         .iter()
-                        .map(|(_, w)| w * length)
+                        .map(|_| crack_band_length(length))
                         .collect(),
                 }
             })
