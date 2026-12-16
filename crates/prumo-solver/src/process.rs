@@ -289,10 +289,20 @@ fn verify(
         None => input.load_cases.iter().map(|c| c.id.clone()).collect(),
     };
     let nonlinear_input = input.settings.nonlinear.is_some() || input.physical.is_some();
+    // A linear input is never unstable or outside the domain; it is "not
+    // converged" only through its modal iteration (PRU-028), whose report
+    // must then say so.
+    let modal_not_converged = result.status == AnalysisStatus::NotConverged
+        && input.settings.modal.is_some()
+        && result
+            .modal
+            .as_ref()
+            .is_some_and(|r| r.state == crate::modal_contract::ModalState::NotConverged);
     let linear_only_status = matches!(
         result.status,
         AnalysisStatus::NotConverged | AnalysisStatus::Unstable | AnalysisStatus::OutsideDomain
-    ) && !nonlinear_input;
+    ) && !nonlinear_input
+        && !modal_not_converged;
     let consistent = if result.status == AnalysisStatus::Solved {
         result.cases.len() == expected_ids.len()
             && result
