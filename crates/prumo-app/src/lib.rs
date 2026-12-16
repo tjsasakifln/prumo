@@ -12,6 +12,11 @@ pub mod loads;
 pub mod shells;
 pub use authoring::{WebViewExport, read_regular_host_file, reference_import_from_host_file};
 mod modeling;
+pub mod nonlinear;
+pub use nonlinear::{
+    ActionFactor, LastNonlinearAnalysis, NonlinearAnalysisOptions, NonlinearAnalysisReport,
+    PathRequest, SectionStudyRequest, StageControlRequest, StageRequest,
+};
 mod storage;
 mod transactions;
 pub use access::{AccessScope, ProjectGrant, ScopedModelView};
@@ -67,6 +72,7 @@ pub struct ProjectService {
     solver_worker: Option<PathBuf>,
     solver_limits: prumo_solver::process::WorkerLimits,
     last_analysis: Arc<Mutex<Option<analysis::LinearAnalysisReport>>>,
+    last_nonlinear: Arc<Mutex<Option<nonlinear::NonlinearAnalysisReport>>>,
     last_study: Arc<Mutex<Option<shells::MeshStudyReport>>>,
     #[cfg(test)]
     fault: Option<storage::SavePhase>,
@@ -184,6 +190,7 @@ impl ProjectService {
             solver_worker: None,
             solver_limits: prumo_solver::process::WorkerLimits::default(),
             last_analysis: Arc::new(Mutex::new(None)),
+            last_nonlinear: Arc::new(Mutex::new(None)),
             last_study: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             fault: None,

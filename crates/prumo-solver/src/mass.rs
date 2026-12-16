@@ -192,6 +192,9 @@ pub fn nonlinear_features(input: &AnalysisInput) -> Vec<&'static str> {
     }) {
         out.push("apoios unilaterais");
     }
+    if input.physical.is_some() {
+        out.push("não linearidade física");
+    }
     out
 }
 

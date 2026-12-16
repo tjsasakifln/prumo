@@ -24,8 +24,15 @@ O planejamento integral permanece nas 250 issues. Esta página identifica o incr
 | PRU-018 | Importação IFC como referência, reimportação por GUID com conflitos e promoção controlada (incremento na branch, issue aberta) | [Matriz PRU-018](evidencias/PRU-018.md) |
 | PRU-019 | Conjuntos com vínculo e exceções, cópia de pavimento, edição em lote com prévia e modelos de partida (incremento na branch, issue aberta) | [Matriz PRU-019](evidencias/PRU-019.md) |
 | PRU-020 | Revisão guiada por etapas com impedimentos, confirmações justificadas e emissão validada impedida (incremento na branch, issue aberta) | [Matriz PRU-020](evidencias/PRU-020.md) |
+| PRU-021 | Contrato do solver, montagem e solução linear esparsa em processo isolado, com reconferência no cliente (incremento na branch, issue aberta) | [Matriz PRU-021](evidencias/PRU-021.md) |
+| PRU-022 | Elementos de barra, pórtico espacial, torção e grelha (incremento na branch, issue aberta) | [Matriz PRU-022](evidencias/PRU-022.md) |
+| PRU-023 | Placas, cascas e malha com contraprovas de referência (incremento na branch, issue aberta) | [Matriz PRU-023](evidencias/PRU-023.md) |
+| PRU-024 | Diafragmas, vínculos multiponto e condensação, com recusa de vínculo não rígido (incremento na branch, issue aberta) | [Matriz PRU-024](evidencias/PRU-024.md) |
+| PRU-025 | Transferência de cargas entre componentes, deduções e livro de balanço (incremento na branch, issue aberta) | [Matriz PRU-025](evidencias/PRU-025.md) |
+| PRU-026 | Segunda ordem geométrica, instabilidade com contagem de Sturm e imperfeições (incremento na branch, issue aberta) | [Matriz PRU-026](evidencias/PRU-026.md) |
+| PRU-027 | Não linearidade física: leis uniaxiais com origem declarada, seções de fibras, barras por fibras e molas, Newton com controle de carga ou de deslocamento, convergência por resíduo, deslocamento e energia, trajetórias sem superposição; integrada sobre a PRU-026 na branch de trabalho, ainda não na principal (incremento na branch, issue aberta) | [Matriz PRU-027](evidencias/PRU-027.md) |
 | PRU-028 | Modos próprios, massas com origem declarada, participação modal, Sturm e reconferência no cliente, por serviço, MCP e painel (incremento na branch, issue aberta) | [Matriz PRU-028](evidencias/PRU-028.md) |
-| PRU-021 a PRU-250 | Planejadas | [Roadmap](../ROADMAP.md) |
+| Demais PRU-021 a PRU-250 | Planejadas ou em incremento nas suas branches | [Roadmap](../ROADMAP.md) |
 
 O primeiro incremento das PRU-011 a PRU-015 foi integrado pela PR #259. A PR #262 consolidou a base e os aceites das PRU-006 a PRU-010. A [PR #263](https://github.com/tjsasakifln/prumo/pull/263) e o [registro conjunto PRU-011 a PRU-015](evidencias/PRU-011-015.md) distinguem a matriz inicial, as correções e os ensaios da versão revisada. A ordem de aceite segue os estados registrados nas issues.
 

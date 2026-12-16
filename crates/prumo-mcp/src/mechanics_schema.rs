@@ -130,7 +130,12 @@ pub(super) fn mechanics_edit() -> Value {
             "justification":justification}),
         &["name", "terms", "justification"],
     );
+    let nonlinear = nonlinear_schemas(&justification, &dof);
     json!({"oneOf":[
+        tagged("operation","put_constitutive_law",json!({"id":id(),"law":nonlinear[0]}),&["id","law"]),
+        tagged("operation","put_fiber_section",json!({"id":id(),"section":nonlinear[1]}),&["id","section"]),
+        tagged("operation","put_nonlinear_member",json!({"id":id(),"member":nonlinear[2]}),&["id","member"]),
+        tagged("operation","put_nonlinear_spring",json!({"id":id(),"spring":nonlinear[3]}),&["id","spring"]),
         tagged("operation","put_diaphragm",json!({"id":id(),"diaphragm":diaphragm}),&["id","diaphragm"]),
         tagged("operation","put_constraint_equation",json!({"id":id(),"equation":equation}),&["id","equation"]),
         tagged("operation","put_support",json!({"id":id(),"support":support}),&["id","support"]),
@@ -139,4 +144,89 @@ pub(super) fn mechanics_edit() -> Value {
         tagged("operation","put_offset",json!({"id":id(),"offset":offset}),&["id","offset"]),
         tagged("operation","remove",json!({"id":id()}),&["id"])
     ]})
+}
+
+/// PRU-027: leis constitutivas, seções de fibras, barras e molas não lineares.
+/// Os limites repetem os do domínio e do motor, que os conferem de novo.
+fn nonlinear_schemas(justification: &Value, dof: &Value) -> [Value; 4] {
+    let positive = json!({"type":"number","exclusiveMinimum":0});
+    let non_negative = json!({"type":"number","minimum":0});
+    let single = |name: &str, body: Value, required: &[&str]| {
+        object(json!({ name: object(body, required) }), &[name])
+    };
+    let model = json!({"oneOf":[
+        single("linear", json!({"modulus_si":positive}), &["modulus_si"]),
+        single("bilinear", json!({"modulus_si":positive,"yield_si":positive,
+            "hardening_modulus_si":non_negative,
+            "rule":{"type":"string","enum":["kinematic","isotropic"]},
+            "max_abs_strain_si":{"oneOf":[{"type":"null"},positive]}}),
+            &["modulus_si","yield_si","hardening_modulus_si","rule"]),
+        single("multilinear", json!({"points":{"type":"array","minItems":2,
+            "maxItems":prumo_solver::constitutive::MAX_LAW_POINTS,
+            "items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},
+            "description":"Poligonal [deformação, valor] pela origem, abscissas crescentes; fora dela o estado é declarado fora do domínio."}}),
+            &["points"]),
+        single("unilateral", json!({"modulus_si":positive,
+            "resists":{"type":"string","enum":["tension","compression"]},
+            "gap_si":non_negative}), &["modulus_si","resists"]),
+        single("concrete", json!({"compressive_strength_pa":positive,"peak_strain":positive,
+            "ultimate_strain":positive,"exponent":positive,"tensile_strength_pa":non_negative,
+            "softening":{"oneOf":[
+                single("linear", json!({"ultimate_strain":positive}), &["ultimate_strain"]),
+                single("fracture_energy", json!({"fracture_energy_n_per_m":positive}), &["fracture_energy_n_per_m"])
+            ]}}),
+            &["compressive_strength_pa","peak_strain","ultimate_strain","exponent","tensile_strength_pa","softening"])
+    ],"description":"Parâmetros em SI, todos declarados pelo usuário com a origem; o Prumo não sugere valores normativos."});
+    let law = object(
+        json!({"name":text(prumo_domain::MAX_NAME_CHARACTERS),
+            "quantity":{"type":"string","enum":["stress_strain","force_displacement","moment_rotation"]},
+            "model":model,
+            "source":text(prumo_domain::nonlinear::MAX_SOURCE_CHARACTERS)}),
+        &["name", "quantity", "model", "source"],
+    );
+    let coordinate = json!({"type":"number","minimum":-1000,"maximum":1000});
+    let divisions =
+        json!({"type":"integer","minimum":1,"maximum":prumo_solver::fiber::MAX_FIBERS_PER_SECTION});
+    let patch = object(
+        json!({"law":id(),"y_min_m":coordinate,"y_max_m":coordinate,"z_min_m":coordinate,
+            "z_max_m":coordinate,"divisions_y":divisions,"divisions_z":divisions}),
+        &[
+            "law",
+            "y_min_m",
+            "y_max_m",
+            "z_min_m",
+            "z_max_m",
+            "divisions_y",
+            "divisions_z",
+        ],
+    );
+    let fiber = object(
+        json!({"law":id(),"y_m":coordinate,"z_m":coordinate,"area_m2":positive}),
+        &["law", "y_m", "z_m", "area_m2"],
+    );
+    let section = object(
+        json!({"name":text(prumo_domain::MAX_NAME_CHARACTERS),
+            "patches":{"type":"array","maxItems":prumo_solver::fiber::MAX_FIBERS_PER_SECTION,"items":patch},
+            "points":{"type":"array","maxItems":prumo_solver::fiber::MAX_FIBERS_PER_SECTION,"items":fiber}}),
+        &["name"],
+    );
+    let member = object(
+        json!({"member_id":id(),"section_id":id(),
+            "elements":{"type":"integer","minimum":1,"maximum":prumo_domain::nonlinear::MAX_ELEMENTS_PER_MEMBER},
+            "integration_points":{"type":"integer","minimum":1,"maximum":prumo_domain::nonlinear::MAX_INTEGRATION_POINTS},
+            "justification":justification}),
+        &[
+            "member_id",
+            "section_id",
+            "elements",
+            "integration_points",
+            "justification",
+        ],
+    );
+    let spring = object(
+        json!({"name":text(prumo_domain::MAX_NAME_CHARACTERS),"node_id":id(),"dof":dof,
+            "law_id":id(),"justification":justification}),
+        &["name", "node_id", "dof", "law_id", "justification"],
+    );
+    [law, section, member, spring]
 }

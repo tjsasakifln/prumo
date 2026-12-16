@@ -138,6 +138,7 @@ fn beam(modes: u32, segments: u32) -> AnalysisInput {
             ..Default::default()
         },
         coupling: Default::default(),
+        physical: None,
         shells: vec![],
     }
 }

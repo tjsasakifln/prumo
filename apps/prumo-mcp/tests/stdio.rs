@@ -41,6 +41,8 @@ mod modal_tests;
 mod model_tests;
 #[path = "stdio/modeling.rs"]
 mod modeling_tests;
+#[path = "stdio/nonlinear.rs"]
+mod nonlinear_tests;
 #[path = "stdio/patterns.rs"]
 mod patterns_tests;
 #[path = "stdio/references.rs"]

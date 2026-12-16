@@ -32,6 +32,13 @@ pub struct AnalysisInput {
     /// Four-node flat shell elements (PRU-023). Absent in bar-only models.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shells: Vec<Shell>,
+    /// Physical nonlinearity (PRU-027): laws, fiber sections, nonlinear
+    /// members and springs, load paths and section studies. Absent for the
+    /// linear analysis, whose input and hash are unchanged. Geometric
+    /// nonlinearity is `settings.nonlinear` (PRU-026); an input with both is
+    /// refused until the combined engine is qualified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical: Option<crate::nonlinear::PhysicalModel>,
 }
 
 /// Transverse shear treatment of the shell element.
@@ -339,7 +346,7 @@ pub struct SolverSettings {
     /// Second-order, stability and state-dependent procedure (PRU-026).
     /// `None` runs the linear static analysis.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub nonlinear: Option<crate::nonlinear_contract::NonlinearSettings>,
+    pub nonlinear: Option<crate::nonlinear::contract::NonlinearSettings>,
     /// Natural modes, masses and modal participation (PRU-028). `None`
     /// runs no modal analysis.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -387,10 +394,17 @@ pub enum AnalysisStatus {
     Refused,
     Cancelled,
     LimitExceeded,
-    /// Nonlinear procedure without convergence (PRU-026).
+    /// Nonlinear procedure (PRU-026 or PRU-027) without convergence of an
+    /// increment within the declared iterations and bisections. Never a result.
     NotConverged,
-    /// Loss of stability: limit point, bifurcation or load above critical.
+    /// Loss of stability: limit point, bifurcation or load above critical
+    /// (negative pivots of the tangent at the converged state under load
+    /// control). Never a result.
     Unstable,
+    /// A converged state left the declared domain of a law or of the
+    /// formulation (rupture, crushing, extrapolation of a polyline). Never a
+    /// result.
+    OutsideDomain,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -699,7 +713,7 @@ pub struct AnalysisResult {
     pub shell_mesh: Option<ShellMeshReport>,
     /// Present when `settings.nonlinear` is set, also when not converged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub nonlinear: Option<crate::nonlinear_contract::NonlinearReport>,
+    pub nonlinear: Option<crate::nonlinear::contract::NonlinearReport>,
     /// Present when `settings.modal` is set, also when refused or not
     /// converged (then without modes, masses or participation).
     #[serde(default, skip_serializing_if = "Option::is_none")]

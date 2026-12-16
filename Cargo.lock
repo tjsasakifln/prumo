@@ -2868,6 +2868,7 @@ dependencies = [
  "geo",
  "nalgebra",
  "png",
+ "prumo-mechanics",
  "robust",
  "serde",
  "serde_json",
@@ -2909,6 +2910,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "prumo-mechanics"
+version = "0.1.0"
+dependencies = [
+ "nalgebra",
+ "serde",
+]
+
+[[package]]
 name = "prumo-registry"
 version = "0.1.0"
 dependencies = [
@@ -2921,6 +2930,7 @@ name = "prumo-solver"
 version = "0.1.0"
 dependencies = [
  "nalgebra",
+ "prumo-mechanics",
  "serde",
  "serde_json",
  "sha2",

@@ -139,6 +139,9 @@ pub enum InspectionPayload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         load_balance: Option<Box<LoadBalanceStamp>>,
     },
+    /// Summary of a physically nonlinear analysis (PRU-027), with its own
+    /// method, controls and hypotheses: never shown as a linear analysis.
+    PhysicalNonlinearAnalysis(Box<PhysicalNonlinearSummary>),
     /// Metadata for future producers; no public command accepts or approves this evidence.
     ExternalEvidence {
         artifact_sha256: String,
@@ -227,6 +230,75 @@ impl ModalSummary {
                     || self.participation_criterion_met.is_none()))
         {
             return Err(invalid("Resumo modal inválido."));
+        }
+        Ok(())
+    }
+}
+
+/// Record of a physically nonlinear analysis (PRU-027). The complete result
+/// is identified by `result_sha256`; no state approves a design.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhysicalNonlinearSummary {
+    pub result_sha256: String,
+    pub input_sha256: String,
+    /// `solved`, `not_converged`, `unstable`, `outside_domain`, `refused`,
+    /// `cancelled` or `limit_exceeded`.
+    pub status: String,
+    pub engine: String,
+    pub engine_version: String,
+    pub method: String,
+    pub force_tolerance: f64,
+    pub displacement_tolerance: f64,
+    pub energy_tolerance: f64,
+    pub max_iterations: u32,
+    pub max_bisections: u32,
+    /// SHA-256 of the canonical JSON of the laws, fiber sections, nonlinear
+    /// members and springs sent to the engine.
+    pub hypotheses_sha256: String,
+    pub paths: usize,
+    pub stages: usize,
+    pub section_studies: usize,
+    /// Some path left the elastic range of a law with memory.
+    pub path_dependent: bool,
+    pub free_dofs: usize,
+    pub diagnostics: usize,
+}
+
+impl PhysicalNonlinearSummary {
+    fn validate(&self) -> Result<(), DomainError> {
+        validate_hash(&self.result_sha256)?;
+        validate_hash(&self.input_sha256)?;
+        validate_hash(&self.hypotheses_sha256)?;
+        validate_name(&self.engine)?;
+        validate_name(&self.engine_version)?;
+        let tolerance = |v: f64, cap: f64| v.is_finite() && v > 0.0 && v <= cap;
+        if ![
+            "solved",
+            "not_converged",
+            "unstable",
+            "outside_domain",
+            "refused",
+            "cancelled",
+            "limit_exceeded",
+        ]
+        .contains(&self.status.as_str())
+            || self.method.is_empty()
+            || self.method.chars().count() > 1_000
+            || !tolerance(self.force_tolerance, 1.0e-6)
+            || !tolerance(self.displacement_tolerance, 1.0e-3)
+            || !tolerance(self.energy_tolerance, 1.0e-3)
+            || [
+                self.paths,
+                self.stages,
+                self.section_studies,
+                self.free_dofs,
+                self.diagnostics,
+            ]
+            .into_iter()
+            .any(|count| count > 10_000_000)
+        {
+            return Err(invalid("Resumo de análise não linear física inválido."));
         }
         Ok(())
     }
@@ -377,6 +449,10 @@ impl InspectionPayload {
                 {
                     return Err(invalid("Resumo de análise linear inválido."));
                 }
+                None
+            }
+            Self::PhysicalNonlinearAnalysis(summary) => {
+                summary.validate()?;
                 None
             }
             Self::ExternalEvidence {
@@ -909,7 +985,11 @@ pub fn record_linear_analysis(
     payload: InspectionPayload,
     sources: &BTreeSet<SourceKey>,
 ) -> Result<Uuid, DomainError> {
-    if !matches!(payload, InspectionPayload::LinearAnalysis { .. }) || sources.is_empty() {
+    if !matches!(
+        payload,
+        InspectionPayload::LinearAnalysis { .. } | InspectionPayload::PhysicalNonlinearAnalysis(_)
+    ) || sources.is_empty()
+    {
         return Err(invalid(
             "Registro de análise linear sem resumo ou sem fontes.",
         ));

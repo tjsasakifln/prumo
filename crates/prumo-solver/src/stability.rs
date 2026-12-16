@@ -17,7 +17,7 @@
 //! above λ₁, by the same LDLᵀ without pivoting) confirms that no smaller
 //! positive factor was missed. Negative factors are reported only when they
 //! converged; they are never used to accept a result.
-use crate::nonlinear_contract::{BucklingSettings, BucklingState};
+use crate::nonlinear::contract::{BucklingSettings, BucklingState};
 use crate::sparse::{self, FactorOutcome, SkylineFactor, SymmetricTriplets};
 use nalgebra::{DMatrix, SymmetricEigen};
 use std::sync::atomic::AtomicBool;

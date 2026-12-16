@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Isolated linear analysis worker: one JSON request on stdin, one JSON
+//! Isolated linear and physically nonlinear analysis worker: one JSON request on stdin, one JSON
 //! response on stdout. It never reads or writes project files.
 use prumo_solver::process::{
     MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, PROTOCOL_VERSION, WORKER_NAME, WorkerRequest, WorkerResponse,
@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("Análise linear: {error}");
+        eprintln!("Análise: {error}");
         std::process::exit(2);
     }
 }
@@ -19,7 +19,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         [] => {}
         [flag] if flag == "--help" => {
             println!(
-                "Prumo: motor de análise estática linear isolado\nUso: {WORKER_NAME} < pedido.json > resultado.json\nUnidades SI. O resultado nunca aprova um projeto de engenharia."
+                "Prumo: motor de análise estática isolado (linear e não linear física)\nUso: {WORKER_NAME} < pedido.json > resultado.json\nUnidades SI. O resultado nunca aprova um projeto de engenharia."
             );
             return Ok(());
         }

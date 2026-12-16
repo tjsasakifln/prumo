@@ -106,6 +106,7 @@ fn column(p: f64, h: f64, settings: NonlinearSettings) -> AnalysisInput {
         },
         shells: Vec::new(),
         coupling: Default::default(),
+        physical: None,
     }
 }
 

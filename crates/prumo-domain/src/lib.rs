@@ -20,6 +20,7 @@ pub mod ifc_import;
 pub mod layout;
 pub mod mechanics;
 pub mod model;
+pub mod nonlinear;
 mod numeric;
 pub mod patterns;
 pub mod references;

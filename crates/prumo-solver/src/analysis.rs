@@ -34,6 +34,8 @@ pub fn engine_identity() -> EngineIdentity {
             "condensation.static.v1".into(),
             "shell.flat.mitc4.v1".into(),
             "shell.flat.full_integration_locking_study.v1".into(),
+            "bar.fiber.displacement_based.euler_bernoulli.v1".into(),
+            "spring.nonlinear.uniaxial.v1".into(),
         ],
     }
 }
@@ -175,7 +177,7 @@ fn run(
     assembly: &mut AssemblyCapture,
 ) -> AnalysisResult {
     // Second order, stability and state-dependent members (PRU-026).
-    if input.settings.nonlinear.is_some() {
+    if input.settings.nonlinear.is_some() || input.physical.is_some() {
         let mut result = crate::nonlinear::run(input, cancel);
         crate::modal::block(input, &mut result);
         return result;
@@ -305,7 +307,10 @@ pub fn interior_nodes(input: &AnalysisInput) -> usize {
         .members
         .iter()
         .map(|m| (segment_count(m, min_segments) as usize).saturating_sub(1))
-        .fold(0usize, usize::saturating_add)
+        .fold(
+            crate::nonlinear::material::interior_nodes(input),
+            usize::saturating_add,
+        )
 }
 
 /// Sub-elements of a member: the variable-section subdivision, and at least

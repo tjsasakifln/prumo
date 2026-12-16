@@ -236,48 +236,29 @@ pub fn run_worker(
     let output = outcome?;
     let response: WorkerResponse =
         serde_json::from_slice(&output).map_err(|e| WorkerError::Protocol(e.to_string()))?;
-    verify_bounded(
+    let remaining = limits.timeout.saturating_sub(started.elapsed());
+    verify(
         &response,
         &request.request_id,
         &expected_hash,
         input,
         cancel,
-        started + limits.timeout,
-        limits.timeout,
+        remaining,
     )?;
     Ok(response.result)
 }
 
-/// [`verify_bounded`] without cancellation and with a generous deadline,
-/// for the unit tests of the protocol checks.
-#[cfg(test)]
+/// Protocol and content checks of a worker answer, under the caller's
+/// cancellation and what remains of the deadline (`budget`).
 fn verify(
     response: &WorkerResponse,
     request_id: &str,
     expected_hash: &str,
     input: &AnalysisInput,
-) -> Result<(), WorkerError> {
-    let timeout = Duration::from_secs(600);
-    verify_bounded(
-        response,
-        request_id,
-        expected_hash,
-        input,
-        &AtomicBool::new(false),
-        Instant::now() + timeout,
-        timeout,
-    )
-}
-
-fn verify_bounded(
-    response: &WorkerResponse,
-    request_id: &str,
-    expected_hash: &str,
-    input: &AnalysisInput,
     cancel: &AtomicBool,
-    deadline: Instant,
-    timeout: Duration,
+    budget: Duration,
 ) -> Result<(), WorkerError> {
+    let deadline = Instant::now() + budget;
     let result = &response.result;
     let mismatch = |what: &str| Err(WorkerError::Protocol(format!("{what} não coincide.")));
     if response.protocol_version != PROTOCOL_VERSION || response.worker != WORKER_NAME {
@@ -297,31 +278,57 @@ fn verify_bounded(
     {
         return mismatch("Contrato, unidades, motor, tolerâncias ou estado de liberação");
     }
+    // Nonlinear analysis (PRU-027): one result per stage of each load path,
+    // identified as "path/stage"; load cases are never results by themselves.
+    let expected_ids: Vec<String> = match &input.physical {
+        Some(model) => model
+            .paths
+            .iter()
+            .flat_map(|p| p.stages.iter().map(move |s| format!("{}/{}", p.id, s.id)))
+            .collect(),
+        None => input.load_cases.iter().map(|c| c.id.clone()).collect(),
+    };
+    let nonlinear_input = input.settings.nonlinear.is_some() || input.physical.is_some();
+    let linear_only_status = matches!(
+        result.status,
+        AnalysisStatus::NotConverged | AnalysisStatus::Unstable | AnalysisStatus::OutsideDomain
+    ) && !nonlinear_input;
     let consistent = if result.status == AnalysisStatus::Solved {
-        result.cases.len() == input.load_cases.len()
+        result.cases.len() == expected_ids.len()
             && result
                 .cases
                 .iter()
-                .zip(&input.load_cases)
-                .all(|(r, c)| r.id == c.id && r.equilibrium.passed)
+                .zip(&expected_ids)
+                .all(|(r, id)| r.id == *id && r.equilibrium.passed)
     } else {
-        result.cases.is_empty()
+        result.cases.is_empty() && !linear_only_status
     };
     if !consistent {
         return mismatch("Conteúdo do resultado e estado declarado");
     }
     // A nonlinear request always returns its report, and a linear one never.
-    if input.settings.nonlinear.is_some() != result.nonlinear.is_some()
+    if nonlinear_input != result.nonlinear.is_some()
+        || result
+            .nonlinear
+            .as_ref()
+            .is_some_and(|report| report.physical.is_some() != input.physical.is_some())
         || result.nonlinear.as_ref().is_some_and(|report| {
             report.cases.len() > input.load_cases.len()
                 || (result.status == AnalysisStatus::Solved
                     && report
                         .cases
                         .iter()
-                        .any(|c| c.state != crate::nonlinear_contract::NonlinearState::Converged))
+                        .any(|c| c.state != crate::nonlinear::contract::NonlinearState::Converged))
         })
     {
         return mismatch("Relatório não linear e estado declarado");
+    }
+    // Common rule of both nonlinear formulations: an unconverged, unstable,
+    // mechanism or out-of-domain answer has no case and no state value.
+    if let Some(report) = &result.nonlinear
+        && let Err(e) = crate::nonlinear::recheck::blocking(result.status, &result.cases, report)
+    {
+        return mismatch(&format!("Resultado não linear bloqueado: {e}"));
     }
     if result.engine.version != crate::analysis::ENGINE_VERSION {
         return mismatch("Versão do motor do processo isolado");
@@ -332,7 +339,7 @@ fn verify_bounded(
     // Under the caller's cancellation and the same deadline as the worker.
     crate::modal::recheck_bounded(input, result, cancel, Some(deadline)).map_err(|e| match e {
         crate::modal::RecheckFailure::Cancelled => WorkerError::Cancelled,
-        crate::modal::RecheckFailure::Timeout => WorkerError::Timeout(timeout),
+        crate::modal::RecheckFailure::Timeout => WorkerError::Timeout(budget),
         crate::modal::RecheckFailure::Memory(m) => WorkerError::LimitExceeded(m),
         crate::modal::RecheckFailure::Mismatch(m) => {
             WorkerError::Protocol(format!("Análise modal não confere: {m}."))
@@ -344,8 +351,12 @@ fn verify_bounded(
         let nodes: std::collections::BTreeSet<&str> =
             input.nodes.iter().map(|n| n.id.as_str()).collect();
         // Reactions belong to supports only: constraint forces are internal.
-        let supported: std::collections::BTreeSet<&str> =
+        let mut supported: std::collections::BTreeSet<&str> =
             input.supports.iter().map(|s| s.node.as_str()).collect();
+        // Nonlinear springs to the ground also react (PRU-027).
+        if let Some(model) = &input.physical {
+            supported.extend(model.springs.iter().map(|s| s.node.as_str()));
+        }
         let members: Vec<&str> = input.members.iter().map(|m| m.id.as_str()).collect();
         for case in &result.cases {
             let displaced: Vec<&str> = case.displacements.iter().map(|d| d.node.as_str()).collect();
@@ -400,12 +411,15 @@ fn verify_bounded(
         // nonlinear result is checked in its analysed configuration (PRU-026).
         // The checks follow the client's own input, never the answer: a
         // response whose nonlinear report does not match the input was
-        // refused above.
-        let nonlinear = input.settings.nonlinear.is_some();
-        if nonlinear {
-            crate::nonlinear::recheck(input, result)
-        } else {
+        // refused above. The physically nonlinear replay (PRU-027) runs
+        // below for every status.
+        let linear = input.settings.nonlinear.is_none() && input.physical.is_none();
+        if input.settings.nonlinear.is_some() {
+            crate::nonlinear::geometric::recheck(input, result)
+        } else if linear {
             crate::analysis::recheck_equilibrium(input, result)
+        } else {
+            Ok(())
         }
         .map_err(|e| WorkerError::Protocol(format!("Equilíbrio do resultado não confere: {e}.")))?;
         // The returned displacements must satisfy every constraint (PRU-024).
@@ -418,10 +432,11 @@ fn verify_bounded(
             WorkerError::Protocol(format!("Relatório de vínculos não confere: {e}."))
         })?;
         // Element residual K·u − F with reactions and constraint forces, and
-        // the strain energy, recomputed without factorization.
-        // Element residual K·u − F of the linear analysis; a second-order
-        // answer is checked against its own residual in `nonlinear::recheck`.
-        if !nonlinear {
+        // the strain energy, recomputed without factorization, for linear
+        // answers only: the elastic K does not describe a nonlinear state
+        // (second order is checked by `nonlinear::geometric::recheck`, the
+        // physical analysis by the replay below).
+        if linear {
             crate::analysis::recheck_residual(input, result).map_err(|e| {
                 WorkerError::Protocol(format!("Resíduo recalculado no cliente não confere: {e}."))
             })?;
@@ -438,12 +453,29 @@ fn verify_bounded(
         // recalculados; o livro de balanço usa essas forças.
         // The force flow is linear (K·u in the initial geometry): it applies
         // to linear answers only; the ledger is not published for second
-        // order.
-        if !nonlinear {
+        // order nor for the physical nonlinear analysis.
+        if linear {
             crate::load_flow::recheck_load_flow(input, result).map_err(|e| {
                 WorkerError::Protocol(format!("Fluxo de forças do resultado não confere: {e}."))
             })?;
         }
+    }
+    // Nonlinear analysis (PRU-027): every converged step is replayed from
+    // the input, also when the analysis did not converge, so a declared
+    // convergence, a hidden path dependence or a non-converged path reported
+    // as solved are refused.
+    // The replay is cancellable and bounded by what remains of the deadline.
+    if let Err(e) = crate::nonlinear::recheck::recheck_physical_with(input, result, cancel, budget)
+    {
+        if cancel.load(Ordering::Acquire) {
+            return Err(WorkerError::Cancelled);
+        }
+        if e.contains("limite de tempo") {
+            return Err(WorkerError::Timeout(budget));
+        }
+        return Err(WorkerError::Protocol(format!(
+            "Análise não linear do resultado não confere: {e}."
+        )));
     }
     Ok(())
 }
@@ -456,7 +488,7 @@ mod tests {
     //! answer labelled otherwise is refused.
     use super::*;
     use crate::contract::*;
-    use crate::nonlinear_contract::*;
+    use crate::nonlinear::contract::*;
 
     fn input(nonlinear: Option<NonlinearSettings>) -> AnalysisInput {
         let props = SectionProperties {
@@ -520,7 +552,23 @@ mod tests {
             },
             shells: Vec::new(),
             coupling: Default::default(),
+            physical: None,
         }
+    }
+
+    fn check(
+        response: &WorkerResponse,
+        hash: &str,
+        input: &AnalysisInput,
+    ) -> Result<(), WorkerError> {
+        verify(
+            response,
+            "r",
+            hash,
+            input,
+            &AtomicBool::new(false),
+            Duration::from_secs(60),
+        )
     }
 
     fn pdelta() -> NonlinearSettings {
@@ -553,11 +601,11 @@ mod tests {
         assert!(crate::analysis::recheck_residual(&nl, &result).is_err());
         // ...and the client does not apply it: the answer is accepted.
         let hash = input_sha256(&nl);
-        verify(&response(result.clone()), "r", &hash, &nl).unwrap();
+        check(&response(result.clone()), &hash, &nl).unwrap();
         // A tampered second-order answer is still refused.
         let mut tampered = result;
         tampered.cases[0].members[0].end_forces_local[0][0] *= 0.5;
-        assert!(verify(&response(tampered), "r", &hash, &nl).is_err());
+        assert!(check(&response(tampered), &hash, &nl).is_err());
     }
 
     #[test]
@@ -565,10 +613,10 @@ mod tests {
         let linear = input(None);
         let hash = input_sha256(&linear);
         let mut result = crate::analysis::analyse(&linear);
-        verify(&response(result.clone()), "r", &hash, &linear).unwrap();
+        check(&response(result.clone()), &hash, &linear).unwrap();
         // Same linear input answered with a nonlinear report attached.
         result.nonlinear = crate::analysis::analyse(&input(Some(pdelta()))).nonlinear;
-        let error = verify(&response(result), "r", &hash, &linear).unwrap_err();
+        let error = check(&response(result), &hash, &linear).unwrap_err();
         assert!(
             matches!(&error, WorkerError::Protocol(m) if m.contains("Relatório não linear")),
             "{error:?}"
@@ -577,6 +625,6 @@ mod tests {
         // input is refused as well.
         let mut answer = crate::analysis::analyse(&input(Some(pdelta())));
         answer.input_sha256 = hash.clone();
-        assert!(verify(&response(answer), "r", &hash, &linear).is_err());
+        assert!(check(&response(answer), &hash, &linear).is_err());
     }
 }

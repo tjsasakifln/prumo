@@ -35,6 +35,7 @@ fn input(
     loads: Vec<Load>,
 ) -> AnalysisInput {
     AnalysisInput {
+        physical: None,
         schema_version: SCHEMA_VERSION,
         units: UNITS.into(),
         label: "revisão".into(),

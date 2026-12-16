@@ -99,6 +99,7 @@ pub fn input(
     load_cases: Vec<LoadCase>,
 ) -> AnalysisInput {
     AnalysisInput {
+        physical: None,
         schema_version: SCHEMA_VERSION,
         units: UNITS.into(),
         label: "referência".into(),

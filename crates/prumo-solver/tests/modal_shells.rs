@@ -86,6 +86,7 @@ fn plate(n: usize, matrix: MassMatrixKind) -> AnalysisInput {
         settings: SolverSettings::default(),
         shells,
         coupling: Default::default(),
+        physical: None,
     };
     input.settings.modal = Some(ModalSettings {
         modes: 1,

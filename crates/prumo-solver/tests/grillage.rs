@@ -26,6 +26,7 @@ fn spec(edge: EdgeSupport, nx: u32, ny: u32) -> GrillageSpec {
 fn model(spec: &GrillageSpec, pressure: f64) -> AnalysisInput {
     let g = generate(spec).unwrap();
     AnalysisInput {
+        physical: None,
         schema_version: SCHEMA_VERSION,
         units: UNITS.into(),
         label: "grelha".into(),

@@ -88,6 +88,7 @@ fn plate(a: f64, b: f64, nx: usize, ny: usize) -> AnalysisInput {
         settings: SolverSettings::default(),
         shells,
         coupling: Default::default(),
+        physical: None,
     }
 }
 

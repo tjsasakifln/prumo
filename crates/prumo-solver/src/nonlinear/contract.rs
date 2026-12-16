@@ -366,4 +366,11 @@ pub struct NonlinearReport {
     pub domain: Vec<String>,
     pub segments_per_member: u32,
     pub cases: Vec<NonlinearCaseReport>,
+    /// Physically nonlinear analysis (PRU-027, `AnalysisInput::physical`):
+    /// laws, members, springs, load paths, states and section studies. With
+    /// it, `formulation` is `first_order` (equilibrium on the undeformed
+    /// geometry), `segments_per_member` is 1 (the fiber sub-elements are in
+    /// `physical.members`) and `cases` is empty. Absent in PRU-026.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical: Option<super::material::PhysicalReport>,
 }

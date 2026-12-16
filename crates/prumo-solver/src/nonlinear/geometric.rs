@@ -2,7 +2,7 @@
 //! state-dependent members and supports (PRU-026).
 //!
 //! The procedure is selected by `settings.nonlinear`; see
-//! [`crate::nonlinear_contract`]. Every load case is a complete combination
+//! [`super::contract`]. Every load case is a complete combination
 //! solved from the unstressed initial state: nonlinear results are never
 //! superposed. Results are delivered only when every case converged within
 //! the declared criteria and no loss of stability was found; otherwise the
@@ -15,6 +15,8 @@
 // one of them would hide that correspondence.
 #![allow(clippy::needless_range_loop)]
 
+use super::contract::*;
+use super::newton::{displacement_change, norm_inf, ratio};
 use crate::analysis::{
     self, DOF_LABELS, Discrete, axes_matrix, diagnostic, empty_result, error_member, error_node,
 };
@@ -22,7 +24,6 @@ use crate::contract::*;
 use crate::corotational::{CoBar, EndState, exp_so3, log_so3};
 use crate::element::{AssembledBar, BarSegment, Element, SpanLoad, loads_before, local_stiffness};
 use crate::geometric::{CondensedTangent, geometric_local, segment_fixed_end_forces};
-use crate::nonlinear_contract::*;
 use crate::sparse::{self, FactorOutcome, SymmetricTriplets};
 use crate::stability;
 use nalgebra::{DMatrix, DVector, Matrix3, Vector3};
@@ -418,53 +419,12 @@ struct State {
     force_floor: f64,
 }
 
-/// Largest absolute value; NaN if any entry is not finite (`f64::max` would
-/// silently drop a NaN and let a broken state pass a tolerance).
-fn norm_inf(v: &[f64]) -> f64 {
-    v.iter().fold(0.0_f64, |m, x| {
-        if x.is_finite() && m.is_finite() {
-            m.max(x.abs())
-        } else {
-            f64::NAN
-        }
-    })
-}
-
-/// Relative change of a displacement vector (6 degrees per node), with the
-/// rotations multiplied by a characteristic length so that translations and
-/// rotations share one unit (m) and a vanishing family (rotations of a column
-/// under pure compression, for instance) does not stall the criterion on
-/// round-off.
-fn displacement_change(delta: &[f64], total: &[f64], length: f64) -> f64 {
-    let measure = |v: &[f64]| {
-        let scaled: Vec<f64> = v
-            .iter()
-            .enumerate()
-            .map(|(i, x)| if i % 6 < 3 { *x } else { length * x })
-            .collect();
-        norm_inf(&scaled)
-    };
-    ratio(measure(delta), measure(total))
-}
-
 fn characteristic_length(geometry: &Geometry) -> f64 {
     geometry
         .bars
         .iter()
         .fold(0.0_f64, |m, b| m.max(b.bar.length))
         .max(f64::MIN_POSITIVE)
-}
-
-fn ratio(a: f64, b: f64) -> f64 {
-    if a.is_nan() || b.is_nan() {
-        f64::NAN
-    } else if b > 0.0 {
-        a / b
-    } else if a == 0.0 {
-        0.0
-    } else {
-        f64::INFINITY
-    }
 }
 
 /// Rebuilds the bar segments on displaced node positions: chord, length and
@@ -3638,6 +3598,7 @@ pub fn run(input: &AnalysisInput, cancel: &AtomicBool) -> AnalysisResult {
         domain: domain(settings.formulation),
         segments_per_member: settings.segments_per_member,
         cases: Vec::new(),
+        physical: None,
     };
     let mut diagnostics: Vec<Diagnostic> = analysis::validate(input)
         .into_iter()

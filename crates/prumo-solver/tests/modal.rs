@@ -1486,4 +1486,23 @@ fn any_nonlinear_feature_refuses_the_modal_analysis() {
         "{:?}",
         codes(&result)
     );
+    // Physical nonlinearity (PRU-027, `input.physical`), even with no law.
+    let mut model = simply_supported(4, MassMatrixKind::Consistent, 8.33e-6);
+    model.physical = Some(prumo_solver::nonlinear::PhysicalModel {
+        laws: Vec::new(),
+        sections: Vec::new(),
+        members: Vec::new(),
+        springs: Vec::new(),
+        paths: Vec::new(),
+        section_studies: Vec::new(),
+        controls: Default::default(),
+    });
+    let result = analyse(&model);
+    assert!(
+        codes(&result).contains(&"modal_nonlinear_analysis_present".to_string()),
+        "{:?}",
+        codes(&result)
+    );
+    let modal = result.modal.as_ref().unwrap();
+    assert!(modal.modes.is_empty() && modal.mass.is_none() && modal.sturm.is_none());
 }
