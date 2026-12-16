@@ -374,14 +374,10 @@ pub(crate) fn error(code: &str, message: String) -> Diagnostic {
     diag(Severity::Error, code, message)
 }
 
-/// Fim de etapa convergida: etapa, deslocamentos, avaliação, forças
-/// externas e piso do equilíbrio.
 /// What is kept of a finished stage: its result and its reported states.
 /// The fiber states of the stage are not kept (review A4): only the current
 /// state of the path is in memory, whatever the number of stages.
 pub(crate) type StageEnd = (CaseResult, CaseState);
-/// Etapa refeita pelo cliente: deslocamentos, avaliação, forças externas,
-/// fração alcançada e piso do equilíbrio.
 
 /// Crack-band length of the integration points of a sub-element of length
 /// `element_length`. In the displacement-based element the axial strain is
