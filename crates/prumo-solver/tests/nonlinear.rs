@@ -2364,8 +2364,44 @@ fn recheck_is_cancellable_and_history_is_bounded() {
         result
             .diagnostics
             .iter()
-            .any(|d| d.code == "nonlinear_history_limit_exceeded")
+            .any(|d| d.code == "nonlinear_history_limit_exceeded"
+                && d.message.contains("pontos relatados"))
     );
+}
+
+/// A4: o bloqueio comum retira casos e estados de qualquer resultado não
+/// aprovado, mesmo que o laço os tenha produzido.
+#[test]
+fn blocking_clears_cases_and_states_of_a_blocked_result() {
+    let input = cantilever(8, 50, None, 4);
+    let solved = solved_nl(&input);
+    assert!(!solved.cases.is_empty());
+    for status in [
+        AnalysisStatus::NotConverged,
+        AnalysisStatus::Unstable,
+        AnalysisStatus::OutsideDomain,
+        AnalysisStatus::SingularMechanism,
+    ] {
+        let mut blocked = solved.clone();
+        blocked.status = status;
+        prumo_solver::nonlinear::recheck::enforce_blocking(&mut blocked);
+        assert!(blocked.cases.is_empty(), "{status:?}");
+        let physical = blocked
+            .nonlinear
+            .as_ref()
+            .unwrap()
+            .physical
+            .as_ref()
+            .unwrap();
+        assert!(physical.states.is_empty(), "{status:?}");
+        assert!(
+            physical.paths[0]
+                .steps
+                .iter()
+                .all(|s| s.displacements.is_empty() && s.control_value.is_none()),
+            "{status:?}"
+        );
+    }
 }
 
 #[test]

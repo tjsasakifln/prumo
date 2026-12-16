@@ -554,15 +554,15 @@ fn changing_the_law_invalidates_only_the_nonlinear_result() {
     // Tolerâncias acima do teto comum são recusadas pelo serviço, antes do motor.
     let mut loose = options(vec![path("p", 1.0)]);
     loose.controls.force_tolerance = 0.5;
-    assert!(
-        service
-            .run_nonlinear_analysis(
-                service.read().unwrap().revision,
-                loose,
-                &AtomicBool::new(false)
-            )
-            .is_err()
-    );
+    let error = service
+        .run_nonlinear_analysis(
+            service.read().unwrap().revision,
+            loose,
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), "invalid_input");
+    assert!(format!("{error:?}").contains("teto comum"), "{error:?}");
 
     // B4: lei declarada e não usada fica fora do pedido e das fontes; mudá-la
     // não torna o resultado obsoleto. (Acrescentar ou retirar qualquer
