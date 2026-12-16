@@ -635,6 +635,17 @@ fn type_into(harness: &mut Harness<'_>, label: &str, text: &str) {
 /// Abre o painel e pede 2 modos consistentes com 16 subelementos e critério
 /// de participação em Y; sem origem do critério o pedido fica bloqueado.
 fn modal_panel(desktop: &mut Desktop, with_origin: bool, expected: &str) -> bool {
+    modal_panel_with(desktop, with_origin, expected, None)
+}
+
+/// Como [`modal_panel`], com iterações e uma massa nodal (nó, kg) pelos
+/// widgets reais (PRU-028, M3).
+fn modal_panel_with(
+    desktop: &mut Desktop,
+    with_origin: bool,
+    expected: &str,
+    extra: Option<(&str, &str, &str)>,
+) -> bool {
     let mut harness = Harness::builder()
         .with_size(eframe::egui::vec2(1400.0, 5000.0))
         .build_ui(|ui| desktop.render(ui));
@@ -647,6 +658,24 @@ fn modal_panel(desktop: &mut Desktop, with_origin: bool, expected: &str) -> bool
     harness.get_by_label("Direção Y").click();
     harness.run();
     type_into(&mut harness, "Razão mínima de massa efetiva (0 a 1)", "0,6");
+    if let Some((iterations, node, kg)) = extra {
+        type_into(&mut harness, "Iterações (vazio = 300)", iterations);
+        type_into(
+            &mut harness,
+            "Massas nodais (nó: kg, separadas por ponto e vírgula)",
+            &format!("{node}: {kg}"),
+        );
+        type_into(
+            &mut harness,
+            "Origem das massas nodais",
+            "Equipamento do ensaio",
+        );
+        type_into(
+            &mut harness,
+            "Justificativa das massas nodais",
+            "Massa declarada no ensaio.",
+        );
+    }
     if !with_origin {
         return harness.query_by_label(MODAL_BUTTON).is_none()
             && harness.query_by_label(MODAL_ERROR).is_some();
@@ -1008,4 +1037,92 @@ fn panel_sends_line_point_and_tributary_loads_through_the_service() {
     assert!((fz(&case("sobrecarga")) + 48_000.0).abs() <= 1e-6 * 48_000.0);
     assert_eq!(ledger["traces"][0]["load_id"], "ponto");
     assert_eq!(ledger["traces"][0]["closed"], true);
+}
+
+/// M3 e B1: massas nodais e iterações pelo painel, no mesmo serviço do MCP,
+/// e o livro-razão exibido com natureza, fator e origem de cada massa.
+#[test]
+fn modal_panel_drives_nodal_masses_and_iterations_through_the_service() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("modal-massas.prumo");
+    let (host, _, tip) = cantilever(&path);
+    let tip_name = host
+        .read()
+        .unwrap()
+        .model
+        .analytical_nodes
+        .iter()
+        .find(|n| n.id == tip)
+        .unwrap()
+        .name
+        .clone();
+    drop(host);
+    let mut desktop = Desktop::new(path.clone());
+    assert!(
+        modal_panel_with(
+            &mut desktop,
+            true,
+            "Resolvido. Confira equilíbrio, condicionamento e diagnósticos.",
+            Some(("50", &tip_name, "500")),
+        ),
+        "{}",
+        desktop.view.notice
+    );
+    let report = desktop.view.analysis.report.clone().unwrap();
+    let options = &report["options"]["modal"];
+    assert_eq!(options["max_iterations"], 50, "{options}");
+    assert_eq!(options["nodal_masses"][0]["node_id"], tip.to_string());
+    assert_eq!(
+        options["nodal_masses"][0]["translational_kg"],
+        json!([500.0, 500.0, 500.0])
+    );
+    let modal = &report["result"]["modal"];
+    assert_eq!(modal["state"], "converged", "{modal}");
+    let all = modal["mass"]["sources"].as_array().unwrap();
+    let by_kind = |kind: &str| all.iter().find(|s| s["kind"] == kind).unwrap().clone();
+    let sources = [by_kind("load_case"), by_kind("nodal")];
+    assert_eq!(sources[0]["nature"], "self_weight");
+    assert_eq!(sources[1]["mass_kg"], json!([500.0, 500.0, 500.0]));
+    // O mesmo pedido pelo serviço (o mesmo do MCP) dá o mesmo resultado.
+    let request: prumo_app::LinearAnalysisOptions =
+        serde_json::from_value(report["options"].clone()).unwrap();
+    let service = ProjectService::open_scoped(
+        &path,
+        prumo_app::ProjectGrant {
+            project_id: None,
+            scopes: vec![
+                prumo_app::AccessScope::Read,
+                prumo_app::AccessScope::Calculation,
+            ],
+            disciplines: None,
+        },
+        "mcp",
+    )
+    .unwrap();
+    let direct = service
+        .run_linear_analysis(
+            service.read().unwrap().revision,
+            request,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+    assert_eq!(
+        *modal,
+        serde_json::to_value(&direct.result.as_ref().unwrap().modal).unwrap()
+    );
+    // Livro-razão no painel com natureza e fator da massa própria.
+    let mut harness = Harness::builder()
+        .with_size(eframe::egui::vec2(1400.0, 5000.0))
+        .build_ui(|ui| desktop.render(ui));
+    harness.get_by_label("Análise linear").click();
+    harness.run();
+    harness.get_by_label("Origens de massa").click();
+    harness.run();
+    let mass = sources[0]["mass_kg"][0].as_f64().unwrap();
+    let line = format!(
+        "massa_propria (load_case, case:peso_proprio, natureza peso próprio, fator 1): X {mass:.4e}, Y {mass:.4e}, Z {mass:.4e} kg | fonte: {} | {}",
+        sources[0]["source"].as_str().unwrap(),
+        sources[0]["justification"].as_str().unwrap()
+    );
+    assert!(harness.query_by_label(&line).is_some(), "{line}");
 }

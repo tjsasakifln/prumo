@@ -188,7 +188,7 @@ fn modal_schema() -> serde_json::Value {
         "segments_per_member":{"type":"integer","minimum":1,"maximum":MAX_MODAL_SEGMENTS},
         "max_iterations":{"type":"integer","minimum":1,"maximum":MAX_MODAL_ITERATIONS},
         "material_density":{"type":"boolean",
-            "description":"Massa própria de barras e superfícies pela densidade do material do projeto (padrão true)."},
+            "description":"Massa própria = peso próprio da PRU-025 / g (densidade dos materiais, deduções de sobreposição, trechos rígidos excluídos), padrão true. Não combine com loads.self_weight (modal_self_weight_twice)."},
         "nodal_masses":{"type":"array","maxItems":prumo_app::analysis::MAX_MODAL_NODAL_MASSES,"items":{"type":"object","additionalProperties":false,
             "required":["node_id","translational_kg","origin"],"properties":{
             "node_id":{"type":"string","format":"uuid"},
@@ -200,6 +200,8 @@ fn modal_schema() -> serde_json::Value {
             "nature":{"type":"string","enum":["self_weight","permanent","variable"]},
             "factor":{"type":"number","exclusiveMinimum":0,"maximum":1,
                 "description":"1 para peso próprio e permanente; para variável, fator declarado pelo usuário com fonte (o Prumo não fornece valor normativo)."},
+            "excludes_self_weight":{"type":"boolean",
+                "description":"Declaração de que o caso 'acoes' não contém peso próprio; exigida para ações permanentes junto com material_density."},
             "origin":origin.clone()}}],
             "description":"Ações nodais do modelo (caso 'acoes', só forças verticais para baixo) convertidas em massa m = fator·W/g, g = 9,80665 m/s²."},
         "participation":{"type":"object","additionalProperties":false,"required":["directions","minimum_ratio","origin"],"properties":{

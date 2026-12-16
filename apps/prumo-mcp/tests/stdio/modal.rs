@@ -131,6 +131,25 @@ async fn modal_analysis_through_mcp_matches_euler_bernoulli_and_the_ui_service()
     }
     assert_eq!(result["participation_criterion_met"], true);
     assert_eq!(result["sturm"]["passed"], true);
+    // A2: uma única fonte de massa própria, o peso próprio da PRU-025, com
+    // fechamento Σ peso próprio / g = massa própria (livro de balanço).
+    let source = &ledger["sources"][0];
+    assert_eq!(source["id"], "massa_propria");
+    assert_eq!(source["nature"], "self_weight");
+    assert_eq!(source["factor"], 1.0);
+    let weight = report["load_balance"]["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["case"] == "peso_proprio")
+        .unwrap()["applied_force_n"][2]
+        .as_f64()
+        .unwrap();
+    let self_mass = source["mass_kg"][2].as_f64().unwrap();
+    assert!(
+        (-weight / GRAVITY - self_mass).abs() <= MASS_TOLERANCE * self_mass,
+        "{weight} {self_mass}"
+    );
 
     // Registro no grafo: "Análise modal", com o resumo das massas e modos.
     let record = report["record_id"].as_str().unwrap();
@@ -211,21 +230,71 @@ async fn modal_analysis_through_mcp_matches_euler_bernoulli_and_the_ui_service()
         .unwrap();
     assert!(w < modes[0]["angular_frequency_rad_per_s"].as_f64().unwrap());
 
-    // Peso próprio por densidade e por ação ao mesmo tempo: recusado.
-    let twice = call(
+    // A1: peso próprio contado duas vezes, por qualquer caminho, é recusado
+    // antes do cálculo; o rótulo do pedido não basta.
+    for (args, code) in [
+        (
+            json!({"modal":modal(json!({"actions_as_mass":
+                {"nature":"self_weight","factor":1,"origin":origin("Peso próprio")}}))}),
+            "self_weight_mass_duplicated",
+        ),
+        (
+            json!({"modal":modal(json!({"actions_as_mass":
+                {"nature":"permanent","factor":1,"origin":origin("Permanente")}}))}),
+            "actions_mass_may_contain_self_weight",
+        ),
+        (
+            json!({"modal":modal(json!({})),"loads":{"self_weight":{}}}),
+            "modal_self_weight_twice",
+        ),
+        (
+            json!({"modal":modal(json!({"material_density":false})),
+                "loads":{"self_weight":{"direction":[0,0.6,-0.8]}}}),
+            "modal_gravity_direction_not_supported",
+        ),
+        (
+            json!({"modal":modal(json!({})),"second_order":{"formulation":"p_delta"}}),
+            "modal_nonlinear_analysis_present",
+        ),
+    ] {
+        let mut args = args;
+        args["expected_revision"] = json!(rev());
+        let refused = call(&client, "prumo.analysis.run", args).await;
+        assert_eq!(
+            refused["status"], "refused_by_translation",
+            "{code}: {refused}"
+        );
+        assert!(
+            serde_json::to_string(&refused["translation_issues"])
+                .unwrap()
+                .contains(code),
+            "{code}: {refused}"
+        );
+        no_modal_values(&refused);
+    }
+    // Com a declaração explícita de que as ações não contêm peso próprio,
+    // as ações permanentes somam W/g uma única vez à massa própria.
+    let declared = call(
         &client,
         "prumo.analysis.run",
         json!({"expected_revision":rev(),"modal":modal(json!({"actions_as_mass":
-            {"nature":"self_weight","factor":1,"origin":origin("Peso próprio")}}))}),
+            {"nature":"permanent","factor":1,"excludes_self_weight":true,
+             "origin":origin("Permanente sem peso próprio")}}))}),
     )
     .await;
-    assert_eq!(twice["status"], "refused", "{twice}");
-    no_modal_values(&twice);
+    let ledger = &declared["result"]["modal"]["mass"];
+    let expected = total + 10.0e3 / GRAVITY;
     assert!(
-        serde_json::to_string(&twice["result"]["diagnostics"])
-            .unwrap()
-            .contains("self_weight_mass_duplicated")
+        (ledger["total_kg"][2].as_f64().unwrap() - expected).abs() <= MASS_TOLERANCE * expected,
+        "{ledger}"
     );
+    let natures: Vec<&Value> = ledger["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| &s["nature"])
+        .collect();
+    assert_eq!(natures, [&json!("self_weight"), &json!("permanent")]);
 
     // Massa nodal sem origem, negativa, nó inexistente e modos fora do
     // limite: recusados no serviço ou no motor, sem nenhum valor modal.
@@ -309,5 +378,51 @@ async fn modal_analysis_through_mcp_matches_euler_bernoulli_and_the_ui_service()
     );
     let last = call(&client, "prumo.analysis.last", json!({})).await;
     assert_eq!(last["current"], false);
+    client.cancel().await.unwrap();
+}
+
+/// A2: laje sobre pilares. A massa própria é o peso próprio da PRU-025 com
+/// as deduções do volume comum pilar-laje, não o volume integral, e fecha
+/// com o livro de balanço: Σ peso próprio / g = massa própria.
+#[tokio::test]
+async fn self_mass_is_the_deducted_self_weight_of_the_load_ledger() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("laje.prumo");
+    let (host, _) = crate::analysis_tests::slab_on_columns(&path);
+    let client = sdk_options(&path, &["--scopes", "read,model,calculation"], false).await;
+    let report = call(
+        &client,
+        "prumo.analysis.run",
+        json!({"expected_revision":host.read().unwrap().revision,"modal":modal(json!({
+            "modes":4,"segments_per_member":4,
+            "participation":{"directions":["x","y"],"minimum_ratio":0.5,"origin":origin("Critério do ensaio")}}))}),
+    )
+    .await;
+    assert_eq!(report["status"], "solved", "{report}");
+    let modal = &report["result"]["modal"];
+    assert_eq!(modal["state"], "converged", "{modal}");
+    let ledger = &report["load_balance"];
+    let records = serde_json::to_string(ledger).unwrap();
+    assert!(records.contains("deducao_sobreposicao"), "{ledger}");
+    let weight = ledger["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["case"] == "peso_proprio")
+        .unwrap()["applied_force_n"][2]
+        .as_f64()
+        .unwrap();
+    let self_mass = modal["mass"]["sources"][0]["mass_kg"][2].as_f64().unwrap();
+    assert!(
+        (-weight / GRAVITY - self_mass).abs() <= MASS_TOLERANCE * self_mass,
+        "{weight} {self_mass}"
+    );
+    // Volume integral (laje 4 × 4 × 0,2 e quatro pilares 0,3 × 0,3 × 3):
+    // a massa deduzida é menor.
+    let integral = 2500.0 * (4.0 * 4.0 * 0.2 + 4.0 * 0.3 * 0.3 * 3.0);
+    assert!(
+        self_mass < integral * (1.0 - 1.0e-4),
+        "{self_mass} {integral}"
+    );
     client.cancel().await.unwrap();
 }

@@ -105,8 +105,9 @@ pub const DEFAULT_MODAL_ITERATIONS: u32 = 300;
 /// Pedido de análise modal no serviço comum (interface, CLI e MCP).
 ///
 /// Origens de massa, todas declaradas e somadas uma única vez:
-/// - `material_density`: massa própria de barras e superfícies pela
-///   densidade do material do projeto (origem: o próprio material);
+/// - `material_density`: massa própria = peso próprio da PRU-025 / g (mesmas
+///   barras e superfícies, mesmas deduções de sobreposição, trechos rígidos
+///   excluídos), num único caso de natureza peso próprio;
 /// - `nodal_masses`: massas concentradas com fonte e justificativa;
 /// - `actions_as_mass`: as ações nodais do modelo (caso `acoes`) convertidas
 ///   em massa m = fator · W / g, com natureza e fator declarados.
@@ -152,6 +153,10 @@ pub struct ActionsAsMass {
     /// pelo usuário com a fonte (pendência normativa registrada).
     pub factor: f64,
     pub origin: solver::ValueOrigin,
+    /// Declaração explícita de que o caso `acoes` não contém peso próprio;
+    /// exigida para ações permanentes junto com a massa própria.
+    #[serde(default)]
+    pub excludes_self_weight: bool,
 }
 
 const fn default_modal_segments() -> u32 {
@@ -493,7 +498,6 @@ pub fn translate_with_resolved_loads(
     }
     let catalogue = project_catalogue(project).map_err(invalid_input)?;
     let mut members = Vec::new();
-    let mut member_materials = Vec::new();
     for member in &project.model.analytical_members {
         sources.insert(key(SourceKind::AnalyticalMember, member.id));
         let Some(owner) = owners.get(&member.id) else {
@@ -651,7 +655,6 @@ pub fn translate_with_resolved_loads(
             continue;
         };
         let elastic = material.elastic_modulus.si();
-        member_materials.push(material.id);
         members.push(solver::Member {
             id: member.id.to_string(),
             start_node: member.start_node_id.to_string(),
@@ -763,22 +766,10 @@ pub fn translate_with_resolved_loads(
     resolved.extend(extra);
     nodes.extend(surface_translation.nodes);
     coupling.rigid_links.extend(surface_translation.links);
-    let modal = options.modal.as_ref().map(|modal| {
-        modal_settings(
-            project,
-            modal,
-            &members,
-            &member_materials,
-            &surface_translation.shells,
-            &surface_translation.shell_materials,
-            &mut issues,
-        )
-    });
     let settings = solver::SolverSettings {
         shell_drilling_factor: options.surfaces.drilling_factor,
         shell_singular_radius_m: surface_translation.singular_radius_m,
         nonlinear: options.second_order.clone(),
-        modal,
         ..Default::default()
     };
     let mut input = solver::AnalysisInput {
@@ -806,9 +797,19 @@ pub fn translate_with_resolved_loads(
             &[],
         ));
     }
+    // PRU-028: a massa própria é o peso próprio da PRU-025 (mesmas barras e
+    // superfícies, mesmas deduções, trechos rígidos excluídos), num único
+    // caso convertido em massa com natureza do próprio registro.
+    let mut load_options = options.loads.clone();
+    if let Some(modal) = &options.modal {
+        modal_request_checks(project, options, modal, &mut issues);
+        if modal.material_density && load_options.self_weight.is_none() {
+            load_options.self_weight = Some(crate::loads::SelfWeightOptions::default());
+        }
+    }
     let plan = crate::loads::translate_loads(
         project,
-        &options.loads,
+        &load_options,
         resolved,
         &mut input,
         &surface_translation.meshes,
@@ -816,6 +817,13 @@ pub fn translate_with_resolved_loads(
         &mut issues,
         cancel,
     )?;
+    if let Some(modal) = &options.modal {
+        let settings = modal_settings(project, modal, &mut issues);
+        if modal.material_density {
+            self_mass_closure(&input, &settings, &plan, &mut issues);
+        }
+        input.settings.modal = Some(settings);
+    }
     Ok(Translation {
         input,
         sources,
@@ -826,47 +834,121 @@ pub fn translate_with_resolved_loads(
     })
 }
 
-/// Origens de massa do pedido modal no contrato do motor. A conferência
-/// completa (origem, sinal, duplicidade, limites) é a do motor; aqui só se
-/// recusa o que o motor não pode localizar (nó inexistente, limite de lista).
+/// Identificador da fonte de massa própria no contrato do motor.
+pub const SELF_MASS_SOURCE_ID: &str = "massa_propria";
+
+/// Recusas do pedido modal que dependem do projeto e das demais opções,
+/// antes de traduzir as cargas (PRU-028).
+fn modal_request_checks(
+    project: &Project,
+    options: &LinearAnalysisOptions,
+    modal: &ModalOptions,
+    issues: &mut Vec<TranslationIssue>,
+) {
+    // Qualquer análise não linear: o mesmo código do motor.
+    let unilateral = mechanics::state(project).ok().is_some_and(|state| {
+        state.supports.iter().any(|s| {
+            s.spec
+                .conditions
+                .iter()
+                .any(|c| matches!(c, mechanics::SupportCondition::Unilateral { .. }))
+        })
+    });
+    if options.second_order.is_some() || !options.member_states.is_empty() || unilateral {
+        issues.push(issue(
+            "modal_nonlinear_analysis_present",
+            "A análise modal parte da rigidez elástica linear e não é combinada com nenhuma análise não linear (segunda ordem, tirantes, escoras, cabos, apoios unilaterais ou não linearidade física). Pedido recusado em vez de ignorar uma das opções.",
+            &[],
+        ));
+    }
+    if let Some(sw) = &options.loads.self_weight {
+        if modal.material_density {
+            issues.push(issue(
+                "modal_self_weight_twice",
+                "A massa própria (material_density) já é o peso próprio da PRU-025, gerado com a gravidade em −Z; não informe também loads.self_weight, para que o peso próprio não seja contado duas vezes.",
+                &[],
+            ));
+        }
+        if sw.direction != [0.0, 0.0, -1.0] {
+            issues.push(issue(
+                "modal_gravity_direction_not_supported",
+                "A análise modal converte peso em massa só com a gravidade em −Z; a direção informada para o peso próprio é recusada.",
+                &[],
+            ));
+        }
+    }
+    if let Some(actions) = &modal.actions_as_mass
+        && modal.material_density
+    {
+        match actions.nature {
+            solver::LoadMassNature::SelfWeight => issues.push(issue(
+                "self_weight_mass_duplicated",
+                "As ações nodais declaradas como peso próprio duplicariam a massa própria pela densidade do material.",
+                &[],
+            )),
+            solver::LoadMassNature::Permanent if !actions.excludes_self_weight => issues.push(issue(
+                "actions_mass_may_contain_self_weight",
+                "Ações permanentes convertidas em massa junto com a massa própria: declare excludes_self_weight (o caso não contém peso próprio) ou use a natureza variável; o rótulo do pedido não basta para afastar a contagem dupla.",
+                &[],
+            )),
+            _ => {}
+        }
+    }
+}
+
+/// Fechamento Σ peso próprio declarado / g = massa própria do livro do
+/// motor, conferido antes do cálculo com a tolerância da distribuição das
+/// cargas (PRU-025).
+fn self_mass_closure(
+    input: &solver::AnalysisInput,
+    settings: &solver::ModalSettings,
+    plan: &crate::loads::LoadPlan,
+    issues: &mut Vec<TranslationIssue>,
+) {
+    let declared: f64 = plan
+        .records
+        .iter()
+        .filter(|r| r.case_id == crate::loads::DEFAULT_SELF_WEIGHT_CASE)
+        .map(|r| -r.declared_force_n[2])
+        .sum::<f64>()
+        / solver::STANDARD_GRAVITY_M_PER_S2;
+    let ledger = prumo_solver::mass::ledger(input, settings);
+    let assembled = ledger
+        .iter()
+        .find(|r| r.id == SELF_MASS_SOURCE_ID)
+        .map_or(0.0, |r| r.mass_kg[2]);
+    if (declared - assembled).abs()
+        > crate::loads::DISTRIBUTION_TOLERANCE * declared.abs().max(assembled.abs()).max(1.0)
+    {
+        issues.push(issue(
+            "modal_self_mass_closure",
+            format!("O peso próprio declarado dividido por g ({declared:.9e} kg) difere da massa própria convertida pelo motor ({assembled:.9e} kg); nada foi calculado."),
+            &[],
+        ));
+    }
+}
+
+/// Origens de massa do pedido modal no contrato do motor, depois da
+/// tradução das cargas. A conferência completa (origem, sinal, duplicidade,
+/// pareamento das deduções, limites) é a do motor; aqui só se recusa o que
+/// o motor não pode localizar (nó inexistente, limite de lista).
 fn modal_settings(
     project: &Project,
     modal: &ModalOptions,
-    members: &[solver::Member],
-    member_materials: &[Uuid],
-    shells: &[solver::Shell],
-    shell_materials: &[Uuid],
     issues: &mut Vec<TranslationIssue>,
 ) -> solver::ModalSettings {
     let mut mass = solver::MassModel::default();
-    let material = |id: Uuid| project.model.materials.iter().find(|m| m.id == id);
-    let origin = |m: &prumo_domain::model::Material| solver::ValueOrigin {
-        source: format!("Material do projeto '{}' ({})", m.name, m.id),
-        justification:
-            "Massa própria pela densidade do material (kg/m³) e pela geometria analítica.".into(),
-    };
     if modal.material_density {
-        for (member, id) in members.iter().zip(member_materials) {
-            let Some(m) = material(*id) else {
-                continue;
-            };
-            mass.density.push(solver::DensityMass {
-                id: format!("densidade:{}", member.id),
-                target: solver::MassTarget::Member(member.id.clone()),
-                density_kg_per_m3: m.density.si(),
-                origin: origin(m),
-            });
-        }
-        for (shell, id) in shells.iter().zip(shell_materials) {
-            if let Some(m) = material(*id) {
-                mass.density.push(solver::DensityMass {
-                    id: format!("densidade:{}", shell.id),
-                    target: solver::MassTarget::Shell(shell.id.clone()),
-                    density_kg_per_m3: m.density.si(),
-                    origin: origin(m),
-                });
-            }
-        }
+        mass.load_cases.push(solver::LoadCaseMass {
+            id: SELF_MASS_SOURCE_ID.into(),
+            case: crate::loads::DEFAULT_SELF_WEIGHT_CASE.into(),
+            nature: solver::LoadMassNature::SelfWeight,
+            factor: 1.0,
+            origin: solver::ValueOrigin {
+                source: "Peso próprio da PRU-025: densidade dos materiais do projeto, deduções de sobreposição e trechos rígidos excluídos".into(),
+                justification: "Massa própria = peso próprio / g, a mesma fonte do caso estático de peso próprio; natureza peso próprio pelo próprio registro de carga.".into(),
+            },
+        });
     }
     if modal.nodal_masses.len() > MAX_MODAL_NODAL_MASSES {
         issues.push(issue(

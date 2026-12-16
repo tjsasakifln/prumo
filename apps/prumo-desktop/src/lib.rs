@@ -1053,9 +1053,18 @@ fn modal_options(request: &prumo_ui::analysis::ModalRequest) -> prumo_app::Modal
             prumo_solver::MassMatrixKind::Consistent
         },
         segments_per_member: request.segments_per_member,
-        max_iterations: prumo_app::analysis::DEFAULT_MODAL_ITERATIONS,
+        max_iterations: request.max_iterations,
         material_density: request.material_density,
-        nodal_masses: Vec::new(),
+        nodal_masses: request
+            .nodal_masses
+            .iter()
+            .map(|n| prumo_app::ModalNodalMass {
+                node_id: n.node_id,
+                translational_kg: [n.kg; 3],
+                rotational_kg_m2: [0.0; 3],
+                origin: origin(&n.source, &n.justification),
+            })
+            .collect(),
         actions_as_mass: request
             .actions
             .as_ref()
@@ -1067,6 +1076,7 @@ fn modal_options(request: &prumo_ui::analysis::ModalRequest) -> prumo_app::Modal
                 },
                 factor: actions.factor,
                 origin: origin(&actions.source, &actions.justification),
+                excludes_self_weight: actions.excludes_self_weight,
             }),
         participation: prumo_solver::ParticipationCriterion {
             directions: [

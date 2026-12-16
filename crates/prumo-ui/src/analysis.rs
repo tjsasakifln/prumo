@@ -40,6 +40,9 @@ pub struct ModalRequest {
     pub modes: u32,
     pub lumped: bool,
     pub segments_per_member: u32,
+    pub max_iterations: u32,
+    /// Massas nodais isotrópicas em translação: (nó, kg, fonte, justificativa).
+    pub nodal_masses: Vec<NodalMassRequest>,
     /// Massa própria pela densidade do material.
     pub material_density: bool,
     /// Direções do critério de participação (X, Y, Z).
@@ -52,9 +55,19 @@ pub struct ModalRequest {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct NodalMassRequest {
+    pub node_id: uuid::Uuid,
+    pub kg: f64,
+    pub source: String,
+    pub justification: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct ActionsMassRequest {
     pub nature: &'static str,
     pub factor: f64,
+    /// Declaração de que as ações não contêm peso próprio.
+    pub excludes_self_weight: bool,
     pub source: String,
     pub justification: String,
 }
@@ -140,6 +153,12 @@ pub struct AnalysisPanel {
     pub modal_factor: String,
     pub modal_actions_source: String,
     pub modal_actions_justification: String,
+    pub modal_excludes_self_weight: bool,
+    pub modal_iterations: String,
+    /// Massas nodais: "nó: kg; nó: kg".
+    pub modal_nodal: String,
+    pub modal_nodal_source: String,
+    pub modal_nodal_justification: String,
     /// Peso próprio automático pela densidade do material.
     pub self_weight: bool,
     /// Sobrecarga uniforme (kPa) nas lajes analíticas horizontais (normal
@@ -253,7 +272,7 @@ impl AnalysisPanel {
                 );
             }
             let second_order = self.second_order_controls(ui);
-            let modal = self.modal_controls(ui);
+            let modal = self.modal_controls(ui, project);
             if !self.message.is_empty() {
                 ui.colored_label(Color32::LIGHT_RED, &self.message);
             }
@@ -585,7 +604,11 @@ impl AnalysisPanel {
 
 impl AnalysisPanel {
     /// Controles da análise modal; `Err` quando um texto é inválido.
-    fn modal_controls(&mut self, ui: &mut egui::Ui) -> Result<Option<ModalRequest>, ()> {
+    fn modal_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        project: &Project,
+    ) -> Result<Option<ModalRequest>, ()> {
         ui.label(RichText::new("Modos próprios e participação modal").strong());
         ui.checkbox(&mut self.modal, "Calcular modos próprios");
         if !self.modal {
@@ -606,10 +629,32 @@ impl AnalysisPanel {
             ui.text_edit_singleline(&mut self.modal_segments)
                 .labelled_by(label.id);
         });
+        ui.horizontal(|ui| {
+            let label = ui.label("Iterações (vazio = 300)");
+            ui.text_edit_singleline(&mut self.modal_iterations)
+                .labelled_by(label.id);
+        });
         ui.checkbox(
             &mut self.modal_without_density,
-            "Sem massa própria pela densidade do material",
+            "Sem massa própria (peso próprio dos materiais / g)",
         );
+        ui.horizontal(|ui| {
+            let label = ui.label("Massas nodais (nó: kg, separadas por ponto e vírgula)");
+            ui.text_edit_singleline(&mut self.modal_nodal)
+                .labelled_by(label.id);
+        });
+        if !self.modal_nodal.trim().is_empty() {
+            ui.horizontal(|ui| {
+                let label = ui.label("Origem das massas nodais");
+                ui.text_edit_singleline(&mut self.modal_nodal_source)
+                    .labelled_by(label.id);
+            });
+            ui.horizontal(|ui| {
+                let label = ui.label("Justificativa das massas nodais");
+                ui.text_edit_singleline(&mut self.modal_nodal_justification)
+                    .labelled_by(label.id);
+            });
+        }
         ui.horizontal(|ui| {
             ui.label("Ações nodais como massa");
             for (value, label) in ACTIONS_MASS_CHOICES {
@@ -632,6 +677,10 @@ impl AnalysisPanel {
                 ui.text_edit_singleline(&mut self.modal_actions_justification)
                     .labelled_by(label.id);
             });
+            ui.checkbox(
+                &mut self.modal_excludes_self_weight,
+                "Declaro que as ações não contêm peso próprio",
+            );
         }
         ui.horizontal(|ui| {
             ui.label("Critério de participação nas direções");
@@ -662,6 +711,16 @@ impl AnalysisPanel {
                 .filter(|r| r.is_finite() && *r > 0.0 && *r <= 1.0)
         };
         let modes = parse_count(&self.modal_modes, 6, 100);
+        let iterations = parse_count(&self.modal_iterations, 300, 1000);
+        let nodal = nodal_masses(
+            project,
+            &self.modal_nodal,
+            self.modal_nodal_source.trim(),
+            self.modal_nodal_justification.trim(),
+        );
+        if let Err(message) = &nodal {
+            ui.colored_label(Color32::LIGHT_RED, message);
+        }
         let segments = parse_count(&self.modal_segments, 4, 200);
         let minimum_ratio = ratio(&self.modal_ratio);
         let actions = match self.modal_actions {
@@ -680,6 +739,7 @@ impl AnalysisPanel {
                         Ok(Some(ActionsMassRequest {
                             nature,
                             factor,
+                            excludes_self_weight: self.modal_excludes_self_weight,
                             source: self.modal_actions_source.trim().to_owned(),
                             justification: self.modal_actions_justification.trim().to_owned(),
                         }))
@@ -688,16 +748,24 @@ impl AnalysisPanel {
                 }
             }
         };
-        match (modes, segments, minimum_ratio, actions) {
-            (Ok(modes), Ok(segments_per_member), Some(minimum_ratio), Ok(actions))
-                if self.modal_directions.iter().any(|d| *d)
-                    && !self.modal_source.trim().is_empty()
-                    && !self.modal_justification.trim().is_empty() =>
+        match (modes, segments, minimum_ratio, actions, iterations, nodal) {
+            (
+                Ok(modes),
+                Ok(segments_per_member),
+                Some(minimum_ratio),
+                Ok(actions),
+                Ok(max_iterations),
+                Ok(nodal_masses),
+            ) if self.modal_directions.iter().any(|d| *d)
+                && !self.modal_source.trim().is_empty()
+                && !self.modal_justification.trim().is_empty() =>
             {
                 Ok(Some(ModalRequest {
                     modes,
                     lumped: self.modal_lumped,
                     segments_per_member,
+                    max_iterations,
+                    nodal_masses,
                     material_density: !self.modal_without_density,
                     directions: self.modal_directions,
                     minimum_ratio,
@@ -797,11 +865,34 @@ fn show_modal(ui: &mut egui::Ui, project: &Project, result: &Value) {
     ));
     ui.collapsing("Origens de massa", |ui| {
         for source in mass["sources"].as_array().into_iter().flatten() {
+            let mut detail = Vec::new();
+            if let Some(nature) = source["nature"].as_str() {
+                detail.push(format!(
+                    "natureza {}",
+                    match nature {
+                        "self_weight" => "peso próprio",
+                        "permanent" => "permanente",
+                        "variable" => "variável",
+                        other => other,
+                    }
+                ));
+            }
+            if let Some(factor) = number(&source["factor"]) {
+                detail.push(format!("fator {factor}"));
+            }
+            if let Some(density) = number(&source["density_kg_per_m3"]) {
+                detail.push(format!("densidade {density} kg/m³"));
+            }
             ui.label(format!(
-                "{} ({}, {}): {} kg | fonte: {} | {}",
+                "{} ({}, {}{}): {} kg | fonte: {} | {}",
                 source["id"].as_str().unwrap_or(""),
                 source["kind"].as_str().unwrap_or(""),
                 source["target"].as_str().unwrap_or(""),
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {}", detail.join(", "))
+                },
                 triple(&source["mass_kg"]),
                 source["source"].as_str().unwrap_or(""),
                 source["justification"].as_str().unwrap_or("")
@@ -1189,6 +1280,45 @@ fn show_ledger(ui: &mut egui::Ui, project: &Project, ledger: &Value, current: bo
 }
 
 /// Resolve os nomes digitados para identidades de nós analíticos.
+/// Massas nodais do painel: "nó: kg; nó: kg", com origem obrigatória.
+fn nodal_masses(
+    project: &Project,
+    text: &str,
+    source: &str,
+    justification: &str,
+) -> Result<Vec<NodalMassRequest>, String> {
+    let mut out = Vec::new();
+    for item in text.split(';').map(str::trim).filter(|t| !t.is_empty()) {
+        let (name, kg) = item
+            .split_once(':')
+            .ok_or_else(|| format!("Massa nodal '{item}': use nó: kg."))?;
+        let name = name.trim();
+        let node = project
+            .model
+            .analytical_nodes
+            .iter()
+            .find(|node| node.name == name)
+            .ok_or_else(|| format!("Nó '{name}' não encontrado para a massa nodal."))?;
+        let kg = kg
+            .trim()
+            .replace(',', ".")
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .ok_or_else(|| format!("Massa nodal '{item}': informe kg positivo."))?;
+        if source.is_empty() || justification.is_empty() {
+            return Err("Massas nodais exigem origem e justificativa.".into());
+        }
+        out.push(NodalMassRequest {
+            node_id: node.id,
+            kg,
+            source: source.to_owned(),
+            justification: justification.to_owned(),
+        });
+    }
+    Ok(out)
+}
+
 fn condensed_nodes(project: &Project, text: &str) -> Result<Vec<uuid::Uuid>, String> {
     let mut ids = Vec::new();
     for name in text.split(',').map(str::trim).filter(|n| !n.is_empty()) {

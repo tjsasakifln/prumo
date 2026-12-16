@@ -179,8 +179,6 @@ pub(crate) struct SurfaceTranslation {
     pub summaries: Vec<SurfaceMeshSummary>,
     /// Raio fixo das regiões singulares, igual em todos os níveis de refinamento.
     pub singular_radius_m: Option<f64>,
-    /// Material de cada casca, na ordem de `shells` (massa própria, PRU-028).
-    pub shell_materials: Vec<Uuid>,
 }
 
 fn issue(code: &str, message: impl Into<String>, ids: &[Uuid]) -> TranslationIssue {
@@ -241,7 +239,6 @@ pub(crate) fn translate_surfaces(
         links: Vec::new(),
         summaries: Vec::new(),
         singular_radius_m: None,
-        shell_materials: Vec::new(),
     };
     // Opções recusadas: nenhuma malha é gerada.
     if !validate_options(mesh_options, &mut Vec::new()) {
@@ -585,7 +582,6 @@ pub(crate) fn translate_surfaces(
                 .collect(),
         });
         for (k, quad) in m.quads.iter().enumerate() {
-            out.shell_materials.push(material.id);
             out.shells.push(solver::Shell {
                 id: format!("{}:e{k}", region.id),
                 region: region.id.to_string(),
