@@ -89,6 +89,12 @@ pub struct LinearAnalysisOptions {
     /// análise modal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modal: Option<ModalOptions>,
+    /// Ações transferidas aos elementos (PRU-025). Vazio: só ações nodais.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::loads::LoadModelOptions::is_empty"
+    )]
+    pub loads: crate::loads::LoadModelOptions,
 }
 
 /// Limite de massas nodais adicionais por análise (o mesmo do esquema MCP).
@@ -211,6 +217,7 @@ impl Default for LinearAnalysisOptions {
             second_order: None,
             member_states: Vec::new(),
             modal: None,
+            loads: crate::loads::LoadModelOptions::default(),
         }
     }
 }
@@ -232,6 +239,11 @@ pub struct Translation {
     pub issues: Vec<TranslationIssue>,
     /// Malhas geradas para as superfícies analíticas.
     pub surfaces: Vec<crate::shells::SurfaceMeshSummary>,
+    /// Avisos que não impedem o cálculo (por exemplo, nó de barra sobre uma
+    /// casca sem ligação declarada).
+    pub warnings: Vec<TranslationIssue>,
+    /// Ações distribuídas e a sua origem (PRU-025).
+    pub(crate) loads: Option<crate::loads::LoadPlan>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -253,8 +265,28 @@ pub struct LinearAnalysisReport {
     pub record_id: Option<Uuid>,
     pub recorded_revision: Option<u64>,
     pub record_note: Option<String>,
+    /// Avisos da tradução que não impedem o cálculo (PRU-025).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub translation_warnings: Vec<TranslationIssue>,
+    /// Livro de balanço de cargas (PRU-025).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_balance: Option<crate::ledger::LoadBalanceReport>,
     /// Sempre falso: análise linear não libera dimensionamento nem emissão.
     pub engineering_release: bool,
+}
+
+/// Livro de balanço com o estado do cálculo de origem.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LastLoadBalance {
+    pub ledger: crate::ledger::LoadBalanceReport,
+    /// Estado do motor no cálculo de origem.
+    pub status: String,
+    /// Falso quando o modelo mudou depois do cálculo: o livro não vale mais.
+    pub current: bool,
+    pub project_revision: u64,
+    pub analysed_revision: u64,
+    pub result_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -350,10 +382,26 @@ fn validate_request_limits(options: &LinearAnalysisOptions, issues: &mut Vec<Tra
     }
 }
 
-/// Como [`translate`], consultando o cancelamento durante a geração de malha.
+/// Como [`translate`], consultando o cancelamento durante a geração de malha
+/// e a tradução das cargas.
 pub fn translate_with_cancel(
     project: &Project,
     options: &LinearAnalysisOptions,
+    cancel: &AtomicBool,
+) -> Result<Translation, AppError> {
+    translate_with_resolved_loads(project, options, Vec::new(), cancel)
+}
+
+/// Ponto de entrada para ações já resolvidas por quem chama (contrato da
+/// PRU-031): cada [`crate::loads::ResolvedLoad`] traz a resultante declarada
+/// e as cargas do motor; passa pela mesma conferência declarada contra
+/// distribuída ([`crate::loads::DISTRIBUTION_TOLERANCE`]), pelos casos por
+/// identificador e pelo livro, junto com as ações nodais do modelo e as do
+/// pedido.
+pub fn translate_with_resolved_loads(
+    project: &Project,
+    options: &LinearAnalysisOptions,
+    extra: Vec<crate::loads::ResolvedLoad>,
     cancel: &AtomicBool,
 ) -> Result<Translation, AppError> {
     let mut issues = Vec::new();
@@ -674,17 +722,45 @@ pub fn translate_with_cancel(
         });
     }
 
-    let mut loads = Vec::new();
+    // Ações nodais do modelo: entram como ações resolvidas, pelo mesmo
+    // caminho de conferência e do livro que as ações do pedido (PRU-025).
+    let positions: BTreeMap<String, [f64; 3]> =
+        nodes.iter().map(|n| (n.id.clone(), n.position_m)).collect();
+    let mut resolved = Vec::new();
     for action in &project.model.actions {
         sources.insert(key(SourceKind::Action, action.id));
         let (force_n, moment_nm) =
             force_and_couple_in_engineering(project, action).map_err(invalid_input)?;
-        loads.push(solver::Load::Nodal {
-            node: action.application_node_id.to_string(),
-            force_n,
-            moment_nm,
+        let node = action.application_node_id.to_string();
+        let p = positions.get(&node).copied().unwrap_or([0.0; 3]);
+        let mut record = crate::loads::new_record(
+            action.id.to_string(),
+            ACTIONS_CASE_ID,
+            "acao_nodal",
+            action.name.clone(),
+            "no",
+            Some(action.application_node_id),
+        );
+        record.source_ids = vec![action.id];
+        record.declared_force_n = force_n;
+        record.declared_moment_nm = [
+            p[1] * force_n[2] - p[2] * force_n[1] + moment_nm[0],
+            p[2] * force_n[0] - p[0] * force_n[2] + moment_nm[1],
+            p[0] * force_n[1] - p[1] * force_n[0] + moment_nm[2],
+        ];
+        resolved.push(crate::loads::ResolvedLoad {
+            record,
+            loads: vec![(
+                solver::Load::Nodal {
+                    node: node.clone(),
+                    force_n,
+                    moment_nm,
+                },
+                crate::loads::Target::Node(node),
+            )],
         });
     }
+    resolved.extend(extra);
     nodes.extend(surface_translation.nodes);
     coupling.rigid_links.extend(surface_translation.links);
     let modal = options.modal.as_ref().map(|modal| {
@@ -705,7 +781,7 @@ pub fn translate_with_cancel(
         modal,
         ..Default::default()
     };
-    let input = solver::AnalysisInput {
+    let mut input = solver::AnalysisInput {
         schema_version: solver::SCHEMA_VERSION,
         units: solver::UNITS.into(),
         label: format!("{}@{}", project.id, project.revision),
@@ -714,17 +790,39 @@ pub fn translate_with_cancel(
         supports,
         load_cases: vec![solver::LoadCase {
             id: ACTIONS_CASE_ID.into(),
-            loads,
+            loads: Vec::new(),
         }],
         settings,
         shells: surface_translation.shells,
         coupling,
     };
+    // PRU-025 com PRU-026: o rastreio isola uma ação num caso próprio e o
+    // livro segue o caminho linear das forças; em segunda ordem o caso
+    // isolado não se superpõe ao total. Recusa explícita.
+    if options.second_order.is_some() && !options.loads.trace.is_empty() {
+        issues.push(issue(
+            "load_trace_requires_linear_analysis",
+            "O rastreio de ações (trace) só é calculado na análise linear; retire o rastreio ou a opção second_order.",
+            &[],
+        ));
+    }
+    let plan = crate::loads::translate_loads(
+        project,
+        &options.loads,
+        resolved,
+        &mut input,
+        &surface_translation.meshes,
+        &mut sources,
+        &mut issues,
+        cancel,
+    )?;
     Ok(Translation {
         input,
         sources,
         issues,
         surfaces: surface_translation.summaries,
+        warnings: plan.warnings.clone(),
+        loads: Some(plan),
     })
 }
 
@@ -1096,7 +1194,11 @@ pub(crate) fn summary(
     result: &solver::AnalysisResult,
     result_sha256: &str,
     input: &solver::AnalysisInput,
+    ledger: Option<&crate::ledger::LoadBalanceReport>,
 ) -> InspectionPayload {
+    let ledger_sha256 = ledger
+        .and_then(|l| serde_json::to_vec(l).ok())
+        .map(|bytes| hash_bytes(&bytes));
     let solved = result.status == solver::AnalysisStatus::Solved;
     InspectionPayload::LinearAnalysis {
         result_sha256: result_sha256.into(),
@@ -1126,6 +1228,12 @@ pub(crate) fn summary(
         shell_elements: input.shells.len(),
         second_order: second_order_summary(result, input).map(Box::new),
         modal: modal_summary(result, input).map(Box::new),
+        load_balance: ledger.zip(ledger_sha256).map(|(l, sha256)| {
+            Box::new(prumo_domain::dependencies::LoadBalanceStamp {
+                status: l.status.clone(),
+                sha256,
+            })
+        }),
     }
 }
 
@@ -1284,6 +1392,8 @@ impl ProjectService {
             record_id: None,
             recorded_revision: None,
             record_note: None,
+            translation_warnings: translation.warnings.clone(),
+            load_balance: None,
             engineering_release: false,
         };
         if !translation.issues.is_empty() {
@@ -1299,8 +1409,19 @@ impl ProjectService {
         let result = run_worker(&worker, &translation.input, cancel, self.solver_limits)?;
         let result_sha256 = hash_bytes(&serde_json::to_vec(&result)?);
         report.status = status_name(result.status);
+        // Livro antes do registro: o resumo persistido guarda o seu estado e
+        // o seu hash.
+        report.load_balance = translation
+            .loads
+            .as_ref()
+            .map(|plan| crate::ledger::build(&translation.input, plan, Some(&result)));
         if self.grant.allows(AccessScope::Model) && self.access == AccessMode::ReadWrite {
-            let payload = summary(&result, &result_sha256, &translation.input);
+            let payload = summary(
+                &result,
+                &result_sha256,
+                &translation.input,
+                report.load_balance.as_ref(),
+            );
             let title = match translation.input.settings.nonlinear.as_ref() {
                 Some(s) => format!(
                     "Análise de segunda ordem ({}) {}",
@@ -1384,6 +1505,26 @@ impl ProjectService {
             current,
             project_revision: project.revision,
         }))
+    }
+
+    /// Livro de balanço de cargas do último cálculo desta sessão, com a
+    /// indicação de atualidade (PRU-025).
+    pub fn last_load_balance(&self) -> Result<Option<LastLoadBalance>, AppError> {
+        let Some(last) = self.last_linear_analysis()? else {
+            return Ok(None);
+        };
+        Ok(last
+            .report
+            .load_balance
+            .clone()
+            .map(|ledger| LastLoadBalance {
+                ledger,
+                status: last.report.status.clone(),
+                current: last.current,
+                project_revision: last.project_revision,
+                analysed_revision: last.report.project_revision,
+                result_sha256: last.report.result_sha256.clone(),
+            }))
     }
 
     fn store_last(&self, report: &LinearAnalysisReport) {
