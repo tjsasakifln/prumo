@@ -509,6 +509,15 @@ fn changing_the_law_invalidates_only_the_nonlinear_result() {
     let directory = tempfile::tempdir().unwrap();
     let service = service(&directory);
     let ids = build(&service);
+    let unused = Uuid::new_v4();
+    mechanics(
+        &service,
+        MechanicsEdit::PutConstitutiveLaw {
+            id: unused,
+            law: steel(400.0e6),
+        },
+    )
+    .unwrap();
     let linear = service
         .run_linear_analysis(
             service.read().unwrap().revision,
@@ -556,16 +565,9 @@ fn changing_the_law_invalidates_only_the_nonlinear_result() {
     );
 
     // B4: lei declarada e não usada fica fora do pedido e das fontes; mudá-la
-    // não torna o resultado obsoleto.
-    let unused = Uuid::new_v4();
-    mechanics(
-        &service,
-        MechanicsEdit::PutConstitutiveLaw {
-            id: unused,
-            law: steel(400.0e6),
-        },
-    )
-    .unwrap();
+    // não torna o resultado obsoleto. (Acrescentar ou retirar qualquer
+    // hipótese muda a pertença do projeto e invalida todos os resultados; por
+    // isso a lei foi criada antes dos cálculos.)
     let report = run(&service, options(vec![path("p", 1.0)]));
     assert_eq!(report.status, "solved", "{report:#?}");
     let record = report.record_id.unwrap();
