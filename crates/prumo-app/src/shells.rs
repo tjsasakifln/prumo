@@ -150,7 +150,28 @@ pub struct SurfaceMeshSummary {
     pub outline_quads_local_m: Vec<[[f64; 2]; 4]>,
 }
 
+/// Malha de uma superfície, no plano local, para a distribuição de cargas
+/// (PRU-025): nós (u, v), nomes dos nós no motor, quadriláteros e cascas.
+#[derive(Clone, Debug)]
+pub(crate) struct SurfaceMesh {
+    pub object_id: Uuid,
+    pub name: String,
+    pub frame: surfaces::SurfaceFrame,
+    pub thickness_m: f64,
+    pub outline: Vec<[f64; 2]>,
+    pub openings: Vec<Vec<[f64; 2]>>,
+    pub net_area_m2: f64,
+    pub local: Vec<[f64; 2]>,
+    pub names: Vec<String>,
+    pub quads: Vec<[usize; 4]>,
+    pub shell_ids: Vec<String>,
+    /// Peças de apoio declaradas e o nó analítico compartilhado.
+    pub supports: Vec<(Uuid, Uuid)>,
+}
+
 pub(crate) struct SurfaceTranslation {
+    /// Malhas geradas, na ordem das cascas.
+    pub meshes: Vec<SurfaceMesh>,
     pub nodes: Vec<solver::Node>,
     pub shells: Vec<solver::Shell>,
     /// Vínculos rígidos da ligação pela seção, explícitos no contrato do motor.
@@ -212,6 +233,7 @@ pub(crate) fn translate_surfaces(
 ) -> Result<SurfaceTranslation, AppError> {
     let mesh_options = &options.surfaces;
     let mut out = SurfaceTranslation {
+        meshes: Vec::new(),
         nodes: Vec::new(),
         shells: Vec::new(),
         links: Vec::new(),
@@ -235,6 +257,11 @@ pub(crate) fn translate_surfaces(
         let Some(region) = &record.region else {
             continue;
         };
+        // PRU-025: superfície declarada como distribuidora por área
+        // tributária não vira casca; suas cargas vão às vigas de borda.
+        if options.loads.tributary_surfaces.contains(&object.id) {
+            continue;
+        }
         sources.extend(surfaces::object_sources(project, object.id).map_err(invalid_input)?);
         let spec = &record.surface;
         let ids = [object.id, region.id];
@@ -531,6 +558,29 @@ pub(crate) fn translate_surfaces(
             });
         }
         let normal = spec.frame.normal();
+        out.meshes.push(SurfaceMesh {
+            object_id: object.id,
+            name: spec.name.clone(),
+            frame: spec.frame.clone(),
+            thickness_m: spec.thickness_m,
+            outline: spec.outline.iter().map(|p| [p.x_m, p.y_m]).collect(),
+            openings: spec
+                .openings
+                .iter()
+                .map(|o| o.outline.iter().map(|p| [p.x_m, p.y_m]).collect())
+                .collect(),
+            net_area_m2: preview.net_area_m2,
+            local: m.nodes.clone(),
+            names: names.clone(),
+            quads: m.quads.clone(),
+            shell_ids: (0..m.quads.len())
+                .map(|k| format!("{}:e{k}", region.id))
+                .collect(),
+            supports: shared
+                .iter()
+                .map(|s| (s.support_object_id, s.analytical_node_id))
+                .collect(),
+        });
         for (k, quad) in m.quads.iter().enumerate() {
             out.shells.push(solver::Shell {
                 id: format!("{}:e{k}", region.id),
@@ -1228,7 +1278,8 @@ impl ProjectService {
                 .last()
                 .and_then(|l| l.result_sha256.clone())
                 .unwrap_or_default();
-            let mut payload = crate::analysis::summary(finest, &result_sha256, &translation.input);
+            let mut payload =
+                crate::analysis::summary(finest, &result_sha256, &translation.input, None);
             // O registro carrega o estado do estudo (convergido ou não), não o
             // `solved` do nível mais fino.
             if let InspectionPayload::LinearAnalysis { status, .. } = &mut payload {

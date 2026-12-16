@@ -394,11 +394,14 @@ fn verify(
         }
         // The declared equilibrium is not trusted: recompute it here. A
         // nonlinear result is checked in its analysed configuration (PRU-026).
-        // The physically nonlinear replay (PRU-027) runs below for every
-        // status.
+        // The checks follow the client's own input, never the answer: a
+        // response whose nonlinear report does not match the input was
+        // refused above. The physically nonlinear replay (PRU-027) runs
+        // below for every status.
+        let linear = input.settings.nonlinear.is_none() && input.physical.is_none();
         if input.settings.nonlinear.is_some() {
             crate::nonlinear::geometric::recheck(input, result)
-        } else if input.physical.is_none() {
+        } else if linear {
             crate::analysis::recheck_equilibrium(input, result)
         } else {
             Ok(())
@@ -414,10 +417,11 @@ fn verify(
             WorkerError::Protocol(format!("Relatório de vínculos não confere: {e}."))
         })?;
         // Element residual K·u − F with reactions and constraint forces, and
-        // the strain energy, recomputed without factorization. The elastic
-        // K does not describe a nonlinear state: that residual is replayed
-        // from the declared laws by `nonlinear::recheck` below.
-        if input.physical.is_none() {
+        // the strain energy, recomputed without factorization, for linear
+        // answers only: the elastic K does not describe a nonlinear state
+        // (second order is checked by `nonlinear::geometric::recheck`, the
+        // physical analysis by the replay below).
+        if linear {
             crate::analysis::recheck_residual(input, result).map_err(|e| {
                 WorkerError::Protocol(format!("Resíduo recalculado no cliente não confere: {e}."))
             })?;
@@ -429,6 +433,17 @@ fn verify(
                 "Recuperação de esforços das cascas não confere: {e}."
             ))
         })?;
+        // PRU-025: equilíbrio de cada nó e de cada grupo de vínculos a partir
+        // dos deslocamentos devolvidos, e esforços de extremidade das barras
+        // recalculados; o livro de balanço usa essas forças.
+        // The force flow is linear (K·u in the initial geometry): it applies
+        // to linear answers only; the ledger is not published for second
+        // order nor for the physical nonlinear analysis.
+        if linear {
+            crate::load_flow::recheck_load_flow(input, result).map_err(|e| {
+                WorkerError::Protocol(format!("Fluxo de forças do resultado não confere: {e}."))
+            })?;
+        }
     }
     // Nonlinear analysis (PRU-027): every converged step is replayed from
     // the input, also when the analysis did not converge, so a declared
@@ -448,4 +463,153 @@ fn verify(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    //! Selection of the client checks by the client's own input (PRU-025
+    //! with PRU-026): the elastic residual K·u − F and the force flow apply to
+    //! linear answers, the nonlinear recheck to second-order answers, and an
+    //! answer labelled otherwise is refused.
+    use super::*;
+    use crate::contract::*;
+    use crate::nonlinear::contract::*;
+
+    fn input(nonlinear: Option<NonlinearSettings>) -> AnalysisInput {
+        let props = SectionProperties {
+            area_m2: 0.01,
+            iy_m4: 8.0e-6,
+            iz_m4: 8.0e-6,
+            torsion_j_m4: 1.4e-5,
+            shear_area_y_m2: None,
+            shear_area_z_m2: None,
+            depth_y_m: None,
+            depth_z_m: None,
+        };
+        AnalysisInput {
+            schema_version: SCHEMA_VERSION,
+            units: UNITS.into(),
+            label: "coluna".into(),
+            nodes: vec![
+                Node {
+                    id: "A".into(),
+                    position_m: [0.0; 3],
+                },
+                Node {
+                    id: "B".into(),
+                    position_m: [0.0, 0.0, 4.0],
+                },
+            ],
+            members: vec![Member {
+                id: "c".into(),
+                start_node: "A".into(),
+                end_node: "B".into(),
+                local_y: [0.0, 1.0, 0.0],
+                behavior: MemberBehavior::Frame,
+                formulation: Formulation::EulerBernoulli,
+                formulation_justification: None,
+                torsion: TorsionModel::SaintVenant,
+                material: MaterialProperties {
+                    elastic_modulus_pa: 200.0e9,
+                    shear_modulus_pa: 80.0e9,
+                    thermal_expansion_per_k: None,
+                },
+                section: SectionDefinition::Constant { properties: props },
+                releases: [[EndCondition::Continuous; 6]; 2],
+                offsets_m: [[0.0; 3]; 2],
+            }],
+            supports: vec![Support {
+                node: "A".into(),
+                axes: None,
+                conditions: [SupportCondition::Fixed; 6],
+            }],
+            load_cases: vec![LoadCase {
+                id: "P".into(),
+                loads: vec![Load::Nodal {
+                    node: "B".into(),
+                    force_n: [1000.0, 0.0, -100_000.0],
+                    moment_nm: [0.0; 3],
+                }],
+            }],
+            settings: SolverSettings {
+                nonlinear,
+                ..Default::default()
+            },
+            shells: Vec::new(),
+            coupling: Default::default(),
+            physical: None,
+        }
+    }
+
+    fn check(
+        response: &WorkerResponse,
+        hash: &str,
+        input: &AnalysisInput,
+    ) -> Result<(), WorkerError> {
+        verify(
+            response,
+            "r",
+            hash,
+            input,
+            &AtomicBool::new(false),
+            Duration::from_secs(60),
+        )
+    }
+
+    fn pdelta() -> NonlinearSettings {
+        // One sub-element: no interior node, so the elastic residual of the
+        // linear analysis would be computable (and wrong) for this answer.
+        NonlinearSettings {
+            formulation: GeometricFormulation::PDelta,
+            segments_per_member: 1,
+            ..Default::default()
+        }
+    }
+
+    fn response(result: AnalysisResult) -> WorkerResponse {
+        WorkerResponse {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: "r".into(),
+            worker: WORKER_NAME.into(),
+            worker_version: "0".into(),
+            result,
+        }
+    }
+
+    #[test]
+    fn second_order_answer_is_checked_by_the_nonlinear_recheck_only() {
+        let nl = input(Some(pdelta()));
+        assert_eq!(crate::analysis::interior_nodes(&nl), 0);
+        let result = crate::analysis::analyse(&nl);
+        assert_eq!(result.status, AnalysisStatus::Solved);
+        // The linear residual does not hold for a P-Δ answer...
+        assert!(crate::analysis::recheck_residual(&nl, &result).is_err());
+        // ...and the client does not apply it: the answer is accepted.
+        let hash = input_sha256(&nl);
+        check(&response(result.clone()), &hash, &nl).unwrap();
+        // A tampered second-order answer is still refused.
+        let mut tampered = result;
+        tampered.cases[0].members[0].end_forces_local[0][0] *= 0.5;
+        assert!(check(&response(tampered), &hash, &nl).is_err());
+    }
+
+    #[test]
+    fn linear_input_never_escapes_the_elastic_checks_by_a_nonlinear_label() {
+        let linear = input(None);
+        let hash = input_sha256(&linear);
+        let mut result = crate::analysis::analyse(&linear);
+        check(&response(result.clone()), &hash, &linear).unwrap();
+        // Same linear input answered with a nonlinear report attached.
+        result.nonlinear = crate::analysis::analyse(&input(Some(pdelta()))).nonlinear;
+        let error = check(&response(result), &hash, &linear).unwrap_err();
+        assert!(
+            matches!(&error, WorkerError::Protocol(m) if m.contains("Relatório não linear")),
+            "{error:?}"
+        );
+        // A P-Δ answer (with its report and nonlinear settings) to the linear
+        // input is refused as well.
+        let mut answer = crate::analysis::analyse(&input(Some(pdelta())));
+        answer.input_sha256 = hash.clone();
+        assert!(check(&response(answer), &hash, &linear).is_err());
+    }
 }

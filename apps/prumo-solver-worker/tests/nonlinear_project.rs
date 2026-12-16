@@ -732,7 +732,19 @@ fn domain_refuses_incomplete_hypotheses_and_linear_refuses_nonlinear_springs() {
             .any(|i| i.code == "nonlinear_spring_requires_nonlinear_analysis")
     );
     // A análise não linear usa a mola: P·L³/3EI em série com a mola.
+    // O livro de balanço (PRU-025) não é produzido nem trocado por ela.
+    let ledger_before = service.last_load_balance().unwrap().map(|l| l.ledger);
     let report = run(&service, options(vec![path("p", 0.5)]));
+    assert!(
+        serde_json::to_value(&report)
+            .unwrap()
+            .get("load_balance")
+            .is_none()
+    );
+    assert_eq!(
+        service.last_load_balance().unwrap().map(|l| l.ledger),
+        ledger_before
+    );
     assert_eq!(report.status, "solved", "{report:#?}");
     let p = 0.5 * ACTION_KN * 1.0e3;
     let k_beam = 3.0 * E * layered_inertia() / LENGTH.powi(3);
@@ -741,6 +753,22 @@ fn domain_refuses_incomplete_hypotheses_and_linear_refuses_nonlinear_springs() {
     assert!(
         (tip - expected).abs() <= ELASTIC_TOL * expected.abs(),
         "{tip} != {expected}"
+    );
+
+    // Ações transferidas da PRU-025 recusadas com código, antes de traduzir.
+    let mut transferred = options(vec![path("p", 1.0)]);
+    transferred.base.loads.trace = vec![ids.action.to_string()];
+    let error = service
+        .run_nonlinear_analysis(
+            service.read().unwrap().revision,
+            transferred,
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), "invalid_input");
+    assert!(
+        format!("{error:?}").contains(prumo_app::nonlinear::NONLINEAR_LOAD_MODEL_REFUSAL),
+        "{error:?}"
     );
 
     // Limites conferidos no servidor antes de traduzir.

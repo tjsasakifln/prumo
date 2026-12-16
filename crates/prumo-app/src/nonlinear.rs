@@ -151,6 +151,9 @@ fn label(text: &str) -> bool {
 
 /// Limites conferidos no servidor antes de qualquer tradução ou alocação,
 /// qualquer que seja o cliente (interface, CLI ou MCP).
+/// Código da recusa de `base.loads` (PRU-025) na análise física.
+pub const NONLINEAR_LOAD_MODEL_REFUSAL: &str = "nonlinear_load_model_unsupported";
+
 pub fn check_options(options: &NonlinearAnalysisOptions) -> Result<(), AppError> {
     let refuse = |m: String| Err(AppError::InvalidInput(m));
     if options.paths.is_empty() && options.section_studies.is_empty() {
@@ -179,6 +182,21 @@ pub fn check_options(options: &NonlinearAnalysisOptions) -> Result<(), AppError>
             "{}: a análise não linear física não aceita a opção de segunda ordem; o motor combinado ainda não foi qualificado.",
             solver::nonlinear::COMBINED_REFUSAL
         ));
+    }
+    // Ações transferidas da PRU-025 (peso próprio, cargas de área, linha,
+    // parede, rastreio) não são qualificadas na análise física: só as ações
+    // nodais do modelo, um caso por ação.
+    if !options.base.loads.is_empty() {
+        return refuse(format!(
+            "{NONLINEAR_LOAD_MODEL_REFUSAL}: a análise não linear física usa só as ações nodais do modelo; retire `base.loads` (ações transferidas e rastreio da PRU-025)."
+        ));
+    }
+    // Estados de barra da PRU-026 (tirante, escora, cabo) pertencem ao
+    // conjunto ativo da segunda ordem, que não se combina com as leis.
+    if !options.base.member_states.is_empty() {
+        return refuse(
+            "nonlinear_member_requires_pru_026: estados de barra (tirante, escora, cabo) são hipóteses do conjunto ativo da segunda ordem; a análise física usa leis declaradas por fibras ou molas.".into(),
+        );
     }
     let stages: usize = options.paths.iter().map(|p| p.stages.len()).sum();
     if stages > MAX_STAGES {
@@ -250,7 +268,7 @@ pub fn translate_nonlinear(
     cancel: &AtomicBool,
 ) -> Result<NonlinearTranslation, AppError> {
     check_options(options)?;
-    let base = translate_base(project, &options.base, cancel)?;
+    let base = translate_base(project, &options.base, Vec::new(), cancel)?;
     let mut input = base.input;
     let mut sources = base.sources;
     let mut issues = base.issues;

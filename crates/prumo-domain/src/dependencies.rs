@@ -131,6 +131,10 @@ pub enum InspectionPayload {
         /// Second-order option of the run (PRU-026); absent for a linear run.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         second_order: Option<Box<SecondOrderSummary>>,
+        /// Load balance ledger state and SHA-256 of its JSON (PRU-025); absent
+        /// in older summaries and in mesh studies.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        load_balance: Option<Box<LoadBalanceStamp>>,
     },
     /// Summary of a physically nonlinear analysis (PRU-027), with its own
     /// method, controls and hypotheses: never shown as a linear analysis.
@@ -253,6 +257,16 @@ impl SecondOrderSummary {
     }
 }
 
+/// Load balance ledger stamp kept in a linear analysis summary (PRU-025).
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoadBalanceStamp {
+    /// `closed`, `not_closed`, `no_load` or `not_available`.
+    pub status: String,
+    /// SHA-256 of the ledger JSON returned with the analysis report.
+    pub sha256: String,
+}
+
 impl InspectionPayload {
     fn validate(&self) -> Result<(), DomainError> {
         let length = match self {
@@ -307,12 +321,21 @@ impl InspectionPayload {
                 condition_estimate,
                 shell_elements,
                 second_order,
+                load_balance,
             } => {
                 validate_hash(result_sha256)?;
                 if let Some(second_order) = second_order {
                     second_order.validate()?;
                 }
                 validate_hash(input_sha256)?;
+                if let Some(stamp) = load_balance {
+                    validate_hash(&stamp.sha256)?;
+                    if !["closed", "not_closed", "no_load", "not_available"]
+                        .contains(&stamp.status.as_str())
+                    {
+                        return Err(invalid("Estado do livro de balanço inválido."));
+                    }
+                }
                 validate_name(engine)?;
                 validate_name(engine_version)?;
                 if ![

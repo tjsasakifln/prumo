@@ -254,6 +254,74 @@ async fn second_order_through_mcp_matches_closed_form_and_the_ui_service() {
         "{refused}"
     );
 
+    // PRU-025 com PRU-026: ações transferidas resolvidas em P-Δ (peso
+    // próprio e carga pontual na barra) sem livro de balanço publicado, e
+    // rastreio recusado com código.
+    let member = host.read().unwrap().model.analytical_members[0].id;
+    let loads = json!({"self_weight":{},
+        "point_loads":[{"id":"equipamento","case_id":"equipamentos","target":{"member":{"member_id":member,"distance_m":2.0}},"force_n":[0.0,0.0,-5000.0]}]});
+    let revision = host.read().unwrap().revision;
+    let with_loads = call(
+        &client,
+        "prumo.analysis.run",
+        json!({"expected_revision":revision,"loads":loads,"second_order":{"formulation":"p_delta","segments_per_member":8}}),
+    )
+    .await;
+    assert_eq!(with_loads["status"], "solved", "{with_loads}");
+    let cases: Vec<&str> = with_loads["result"]["nonlinear"]["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["case"].as_str().unwrap())
+        .collect();
+    assert_eq!(cases, ["acoes", "peso_proprio", "equipamentos"]);
+    let ledger = &with_loads["load_balance"];
+    assert_eq!(ledger["status"], "not_available", "{ledger}");
+    assert!(ledger["cases"].as_array().unwrap().is_empty());
+    // Mesmo pedido em análise linear: o livro fecha. Cada caso é resolvido
+    // a partir do estado sem tensão: o caso "acoes" (compressão 0,5 Pcr e
+    // carga lateral) é amplificado; o peso próprio, sem compressão no seu
+    // caso, quase não muda (nada se superpõe entre casos).
+    let revision = host.read().unwrap().revision;
+    let linear = call(
+        &client,
+        "prumo.analysis.run",
+        json!({"expected_revision":revision,"loads":loads}),
+    )
+    .await;
+    assert_eq!(linear["load_balance"]["status"], "closed", "{linear}");
+    let tip_case = |report: &Value, case: usize| {
+        report["result"]["cases"][case]["displacements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["node"] == tip.to_string())
+            .unwrap()["translation_m"][2]
+            .as_f64()
+            .unwrap()
+    };
+    // Caso "acoes" em P-Δ: a mesma solução fechada do início (8 subelementos).
+    let b = tip_case(&with_loads, 0);
+    assert!((-b - exact).abs() <= 1.0e-3 * exact, "{b} {exact}");
+    let (a, b) = (tip_case(&linear, 1), tip_case(&with_loads, 1));
+    assert!((b - a).abs() <= 1.0e-3 * a.abs(), "{a} {b}");
+    let revision = host.read().unwrap().revision;
+    let traced = call(
+        &client,
+        "prumo.analysis.run",
+        json!({"expected_revision":revision,"loads":{"trace":["equipamento"],"point_loads":loads["point_loads"]},
+            "second_order":{"formulation":"p_delta"}}),
+    )
+    .await;
+    assert_eq!(traced["status"], "refused_by_translation", "{traced}");
+    assert!(
+        traced["translation_issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["code"] == "load_trace_requires_linear_analysis")
+    );
+
     // Acima da carga crítica: instável, sem resultado aceito.
     add_axial(&host, tip, 0.6 * pcr);
     let revision = host.read().unwrap().revision;

@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Prumo structural engine: linear statics (PRU-021 to PRU-024), geometric
+//! Prumo structural engine: linear statics (PRU-021 to PRU-025), geometric
 //! second order, stability and state-dependent members (PRU-026) and
 //! physical nonlinearity (PRU-027).
 //!
@@ -19,6 +19,7 @@ pub mod coupling;
 pub mod element;
 pub mod geometric;
 pub mod grillage;
+pub mod load_flow;
 pub mod mesh;
 pub mod nonlinear;
 pub mod process;
