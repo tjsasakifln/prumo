@@ -1003,6 +1003,14 @@ pub fn recheck_bounded(
     cancel: &AtomicBool,
     deadline: Option<std::time::Instant>,
 ) -> Result<(), RecheckFailure> {
+    // An interruption already due is reported before any work, so the
+    // answer never depends on how fast the watcher thread starts.
+    if cancel.load(Ordering::Acquire) {
+        return Err(RecheckFailure::Cancelled);
+    }
+    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return Err(RecheckFailure::Timeout);
+    }
     let stop = AtomicBool::new(false);
     let done = AtomicBool::new(false);
     let outcome = std::thread::scope(|scope| {

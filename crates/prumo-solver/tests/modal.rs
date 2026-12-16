@@ -1205,9 +1205,15 @@ fn split_multiplicity_below_the_cluster_tolerance_is_refused() {
         let s = r.sturm.as_mut().unwrap();
         s.modes_returned = 1;
         s.negative_pivots = 1;
-        s.shift_rad2_per_s2 = r.modes[0].eigenvalue_rad2_per_s2 * (1.0 + CLUSTER_TOLERANCE);
+        // The declared shift is the one the client recomputes, so only the
+        // count at σ = λ·(1 + CLUSTER_TOLERANCE) can find the omitted mode.
+        s.shift_rad2_per_s2 = prumo_solver::modal::sturm_shift(r.modes[0].eigenvalue_rad2_per_s2);
+        assert!(
+            (s.shift_rad2_per_s2 / r.modes[0].eigenvalue_rad2_per_s2 - 1.0)
+                >= CLUSTER_TOLERANCE * 0.999
+        );
         let error = prumo_solver::modal::recheck(&model, &bad).unwrap_err();
-        assert!(error.contains("Sturm"), "g = {g}: {error}");
+        assert!(error.contains("contagem de Sturm"), "g = {g}: {error}");
     }
 }
 
@@ -1264,6 +1270,23 @@ fn client_check_is_cancelled_timed_and_bounded() {
     assert_eq!(
         recheck_bounded(&model, &good, &AtomicBool::new(false), None),
         Ok(())
+    );
+    // Interrupted during the work, not before: a larger check (measured
+    // first, so the precondition is explicit) with a deadline of 2 ms.
+    let mut big = simply_supported(200, MassMatrixKind::Consistent, 8.33e-6);
+    big.settings.modal.as_mut().unwrap().modes = 40;
+    let good = run(&big);
+    let start = std::time::Instant::now();
+    assert_eq!(
+        recheck_bounded(&big, &good, &AtomicBool::new(false), None),
+        Ok(())
+    );
+    let full = start.elapsed();
+    assert!(full > std::time::Duration::from_millis(40), "{full:?}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2);
+    assert_eq!(
+        recheck_bounded(&big, &good, &AtomicBool::new(false), Some(deadline)),
+        Err(RecheckFailure::Timeout)
     );
 }
 
@@ -1369,6 +1392,32 @@ fn point_loads_become_masses_at_the_sub_element_nodes() {
     let expected = q * L / 2.0 / STANDARD_GRAVITY_M_PER_S2;
     assert!(rel(ledger.total_kg[2], expected) < EXACT);
     assert!(rel(ledger.assembled_kg[2], expected) < EXACT);
+    // Distribution, not only the total: massless beam, 2 sub-elements, the
+    // trapezoid lumped at the nodes of each sub-element gives the midspan
+    // mass L/2·(0 + 2·q/2)/6 + L/2·(2·q/2 + q)/6 = q·L/4 (over g), and
+    // ω² = 48EI/(L³·m) exactly; a uniform average would spread it.
+    let mut model = simply_supported(2, MassMatrixKind::Consistent, i);
+    model.load_cases.push(case(
+        "trapezio",
+        vec![Load::Distributed {
+            member: "b".into(),
+            frame: LoadFrame::Global,
+            start_n_per_m: [0.0, 0.0, 0.0],
+            end_n_per_m: [0.0, 0.0, -q],
+        }],
+    ));
+    let s = model.settings.modal.as_mut().unwrap();
+    s.modes = 1;
+    s.mass.density.clear();
+    s.mass.load_cases = vec![load_mass("t", "trapezio", LoadMassNature::Permanent, 1.0)];
+    let result = run(&model);
+    let m = q * L / 4.0 / STANDARD_GRAVITY_M_PER_S2;
+    assert!(
+        rel(
+            modes(&result)[0].eigenvalue_rad2_per_s2,
+            48.0 * E * i / (L.powi(3) * m)
+        ) < EXACT
+    );
     // A point deduction larger than the local mass is refused.
     let mut model = simply_supported(4, MassMatrixKind::Consistent, i);
     model.load_cases.push(case(
