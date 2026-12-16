@@ -236,15 +236,47 @@ pub fn run_worker(
     let output = outcome?;
     let response: WorkerResponse =
         serde_json::from_slice(&output).map_err(|e| WorkerError::Protocol(e.to_string()))?;
-    verify(&response, &request.request_id, &expected_hash, input)?;
+    verify_bounded(
+        &response,
+        &request.request_id,
+        &expected_hash,
+        input,
+        cancel,
+        started + limits.timeout,
+        limits.timeout,
+    )?;
     Ok(response.result)
 }
 
+/// [`verify_bounded`] without cancellation and with a generous deadline,
+/// for the unit tests of the protocol checks.
+#[cfg(test)]
 fn verify(
     response: &WorkerResponse,
     request_id: &str,
     expected_hash: &str,
     input: &AnalysisInput,
+) -> Result<(), WorkerError> {
+    let timeout = Duration::from_secs(600);
+    verify_bounded(
+        response,
+        request_id,
+        expected_hash,
+        input,
+        &AtomicBool::new(false),
+        Instant::now() + timeout,
+        timeout,
+    )
+}
+
+fn verify_bounded(
+    response: &WorkerResponse,
+    request_id: &str,
+    expected_hash: &str,
+    input: &AnalysisInput,
+    cancel: &AtomicBool,
+    deadline: Instant,
+    timeout: Duration,
 ) -> Result<(), WorkerError> {
     let result = &response.result;
     let mismatch = |what: &str| Err(WorkerError::Protocol(format!("{what} não coincide.")));
@@ -297,8 +329,15 @@ fn verify(
     // Modal answer (PRU-028): the ledger, the assembly, every residual,
     // Rayleigh quotient, M-orthonormality, participation and a Sturm count
     // are recomputed here; a blocked answer must carry no value.
-    crate::modal::recheck(input, result)
-        .map_err(|e| WorkerError::Protocol(format!("Análise modal não confere: {e}.")))?;
+    // Under the caller's cancellation and the same deadline as the worker.
+    crate::modal::recheck_bounded(input, result, cancel, Some(deadline)).map_err(|e| match e {
+        crate::modal::RecheckFailure::Cancelled => WorkerError::Cancelled,
+        crate::modal::RecheckFailure::Timeout => WorkerError::Timeout(timeout),
+        crate::modal::RecheckFailure::Memory(m) => WorkerError::LimitExceeded(m),
+        crate::modal::RecheckFailure::Mismatch(m) => {
+            WorkerError::Protocol(format!("Análise modal não confere: {m}."))
+        }
+    })?;
     if result.status == AnalysisStatus::Solved {
         // Every node and member of the input appears exactly once, and
         // reactions only name input nodes.

@@ -16,7 +16,7 @@
 //! compare it with rᵀMr of the assembled matrix.
 use crate::analysis::{Discrete, diagnostic, error_member, error_node};
 use crate::contract::*;
-use crate::element::{AssembledBar, Kind};
+use crate::element::{AssembledBar, Kind, SpanLoad};
 use crate::modal_contract::*;
 use crate::shell::{GAUSS_2X2, ShellElement, jacobian, shape};
 use nalgebra::{DMatrix, Matrix3, Vector3};
@@ -87,7 +87,24 @@ pub fn bar_local_mass(
 
 /// Mass of an assembled bar over its two nodes (12 × 12, global axes).
 pub fn bar_mass(bar: &AssembledBar, mu: f64, polar: f64, matrix: MassMatrixKind) -> DMatrix<f64> {
-    let local = bar_local_mass(mu, polar, bar.bar.length, bar.bar.kind, matrix);
+    bar_mass_with_lumps(bar, mu, polar, matrix, [0.0; 2])
+}
+
+/// [`bar_mass`] plus translational masses `lumps` (kg) at the two flexible
+/// ends of the segment, isotropic, carried to the nodes by the same Γ·T.
+pub fn bar_mass_with_lumps(
+    bar: &AssembledBar,
+    mu: f64,
+    polar: f64,
+    matrix: MassMatrixKind,
+    lumps: [f64; 2],
+) -> DMatrix<f64> {
+    let mut local = bar_local_mass(mu, polar, bar.bar.length, bar.bar.kind, matrix);
+    for (end, m) in lumps.iter().enumerate() {
+        for k in 0..3 {
+            local[(6 * end + k, 6 * end + k)] += m;
+        }
+    }
     let gamma = bar.bar.static_shape(&bar.condensed);
     let t = DMatrix::from_column_slice(12, 12, bar.transformation.as_slice());
     let shaped = &gamma * &t;
@@ -150,6 +167,34 @@ fn id_ok(id: &str) -> bool {
         && !id.chars().any(char::is_control)
 }
 
+/// Every nonlinear feature present in the input: geometric second order
+/// (PRU-026), state-dependent members, unilateral supports and, when the
+/// input carries it, physical nonlinearity (PRU-027). The modal analysis is
+/// refused while any is present, with one code
+/// (`modal_nonlinear_analysis_present`); a new kind of nonlinearity is added
+/// here.
+pub fn nonlinear_features(input: &AnalysisInput) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if input.settings.nonlinear.is_some() {
+        out.push("segunda ordem geométrica");
+    }
+    if input
+        .members
+        .iter()
+        .any(|m| !matches!(m.behavior, MemberBehavior::Frame | MemberBehavior::Truss))
+    {
+        out.push("barras dependentes do estado");
+    }
+    if input.supports.iter().any(|s| {
+        s.conditions
+            .iter()
+            .any(|c| matches!(c, SupportCondition::Unilateral { .. }))
+    }) {
+        out.push("apoios unilaterais");
+    }
+    out
+}
+
 /// Checks of the modal settings and of the mass sources, before any assembly.
 pub fn validate_modal(input: &AnalysisInput, s: &ModalSettings) -> Vec<Diagnostic> {
     let mut out = Vec::new();
@@ -169,8 +214,9 @@ pub fn validate_modal(input: &AnalysisInput, s: &ModalSettings) -> Vec<Diagnosti
     {
         out.push(err("invalid_participation_criterion", "Critério de participação: informe direções sem repetição, razão mínima em (0, 1] e a fonte e a justificativa do critério; o Prumo não fornece valor normativo.".into()));
     }
-    if input.settings.nonlinear.is_some() {
-        out.push(err("modal_with_nonlinear_not_supported", "A análise modal parte da rigidez elástica linear; não é combinada com a segunda ordem (PRU-026) nesta etapa. Pedido recusado em vez de ignorar uma das opções.".into()));
+    let nonlinear = nonlinear_features(input);
+    if !nonlinear.is_empty() {
+        out.push(err("modal_nonlinear_analysis_present", format!("A análise modal parte da rigidez elástica linear e não é combinada com nenhuma análise não linear ({}). Pedido recusado em vez de ignorar uma das opções.", nonlinear.join(", "))));
     }
     if !input.coupling.substructures.is_empty() {
         out.push(err("modal_substructures_not_supported", "A condensação estática de subsistemas não é exata para a massa (seria a redução de Guyan); a análise modal com subsistemas é recusada.".into()));
@@ -319,6 +365,7 @@ pub fn validate_modal(input: &AnalysisInput, s: &ModalSettings) -> Vec<Diagnosti
             ));
             continue;
         };
+        let before = out.len();
         for load in &case.loads {
             if let Some(message) = gravity_load_problem(load) {
                 let code = if message.1 {
@@ -335,14 +382,19 @@ pub fn validate_modal(input: &AnalysisInput, s: &ModalSettings) -> Vec<Diagnosti
                 ));
             }
         }
+        if out.len() == before && case_weight(input, case) == 0.0 {
+            out.push(diagnostic(Severity::Warning, "mass_case_without_weight", format!("Fonte de massa '{}': o caso '{}' não tem peso vertical; nenhuma massa vem dele.", c.id, c.case)));
+        }
     }
     out
 }
 
 /// Why a load cannot become mass: (message, true when it would give a
-/// negative mass).
+/// negative mass). Upward line and point loads are deductions (PRU-025):
+/// accepted here and paired with the positive mass of the same sub-element
+/// at assembly, where a net negative mass is refused.
 fn gravity_load_problem(load: &Load) -> Option<(String, bool)> {
-    let downward = |v: &[f64; 3]| v[0] == 0.0 && v[1] == 0.0 && v[2] <= 0.0;
+    let vertical = |v: &[f64; 3]| v[0] == 0.0 && v[1] == 0.0;
     match load {
         Load::Nodal {
             node,
@@ -355,22 +407,24 @@ fn gravity_load_problem(load: &Load) -> Option<(String, bool)> {
                     true,
                 ));
             }
-            (!downward(force_n) || moment_nm.iter().any(|v| *v != 0.0)).then(|| (format!("a ação no nó '{node}' tem componente horizontal ou binário; só forças verticais descendentes (−Z) viram massa."), false))
+            (!vertical(force_n) || moment_nm.iter().any(|v| *v != 0.0)).then(|| (format!("a ação no nó '{node}' tem componente horizontal ou binário; só forças verticais descendentes (−Z) viram massa."), false))
         }
         Load::Distributed {
             member,
             frame,
             start_n_per_m,
             end_n_per_m,
-        } => {
-            if start_n_per_m[2] > 0.0 || end_n_per_m[2] > 0.0 {
-                return Some((
-                    format!("carga ascendente na barra '{member}' daria massa negativa."),
-                    true,
-                ));
-            }
-            (*frame != LoadFrame::Global || start_n_per_m != end_n_per_m || !downward(start_n_per_m)).then(|| (format!("a carga na barra '{member}' precisa ser uniforme, em eixos globais e só vertical descendente (−Z) para virar massa."), false))
-        }
+        } => (*frame != LoadFrame::Global || !vertical(start_n_per_m) || !vertical(end_n_per_m)).then(|| (format!("a carga na barra '{member}' precisa estar em eixos globais e ser só vertical (−Z para massa, +Z para dedução) para virar massa."), false)),
+        Load::Point {
+            member,
+            frame,
+            force_n,
+            moment_nm,
+            ..
+        } => (*frame != LoadFrame::Global
+            || !vertical(force_n)
+            || moment_nm.iter().any(|v| *v != 0.0))
+        .then(|| (format!("a carga concentrada na barra '{member}' precisa estar em eixos globais, ser só vertical e sem binário para virar massa nos nós do subelemento."), false)),
         Load::ShellTraction { shell, traction_pa } => {
             if traction_pa[2] > 0.0 {
                 return Some((
@@ -378,14 +432,8 @@ fn gravity_load_problem(load: &Load) -> Option<(String, bool)> {
                     true,
                 ));
             }
-            (!downward(traction_pa)).then(|| (format!("a tração na casca '{shell}' tem componente horizontal; só a vertical descendente (−Z) vira massa."), false))
+            (!vertical(traction_pa)).then(|| (format!("a tração na casca '{shell}' tem componente horizontal; só a vertical descendente (−Z) vira massa."), false))
         }
-        Load::Point { member, .. } => Some((
-            format!(
-                "carga concentrada na barra '{member}' não é convertida em massa nesta etapa; declare uma massa nodal."
-            ),
-            false,
-        )),
         Load::Thermal { member, .. } | Load::ImposedStrain { member, .. } => Some((
             format!("ação térmica ou deformação imposta na barra '{member}' não é peso."),
             false,
@@ -394,6 +442,49 @@ fn gravity_load_problem(load: &Load) -> Option<(String, bool)> {
             Some((format!("recalque no nó '{node}' não é peso."), false))
         }
     }
+}
+
+/// Weight (N, downward positive) of a load case converted to mass, from the
+/// input alone: nodal forces, line loads over the flexible length, point
+/// loads and shell tractions over the element area.
+fn case_weight(input: &AnalysisInput, case: &LoadCase) -> f64 {
+    let nodes: BTreeMap<&str, [f64; 3]> = input
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.position_m))
+        .collect();
+    let members: BTreeMap<&str, &Member> =
+        input.members.iter().map(|m| (m.id.as_str(), m)).collect();
+    let shells: BTreeMap<&str, &Shell> = input.shells.iter().map(|m| (m.id.as_str(), m)).collect();
+    let at = |n: &str| Vector3::from(nodes.get(n).copied().unwrap_or([0.0; 3]));
+    let flexible = |m: &Member| {
+        let a = at(&m.start_node) + Vector3::from(m.offsets_m[0]);
+        let b = at(&m.end_node) + Vector3::from(m.offsets_m[1]);
+        (b - a).norm()
+    };
+    case.loads
+        .iter()
+        .map(|load| match load {
+            Load::Nodal { force_n, .. } => -force_n[2],
+            Load::Distributed {
+                member,
+                start_n_per_m,
+                end_n_per_m,
+                ..
+            } => {
+                -0.5 * (start_n_per_m[2] + end_n_per_m[2])
+                    * members.get(member.as_str()).map_or(0.0, |m| flexible(m))
+            }
+            Load::Point { force_n, .. } => -force_n[2],
+            Load::ShellTraction { shell, traction_pa } => {
+                -traction_pa[2]
+                    * shells.get(shell.as_str()).map_or(0.0, |sh| {
+                        quad_area(&sh.nodes.clone().map(|n| at(&n).into()))
+                    })
+            }
+            _ => 0.0,
+        })
+        .sum()
 }
 
 /// Ledger of the mass sources from the input alone. Assumes a validated input.
@@ -406,7 +497,7 @@ pub fn ledger(input: &AnalysisInput, s: &ModalSettings) -> Vec<MassSourceReport>
     let members: BTreeMap<&str, &Member> =
         input.members.iter().map(|m| (m.id.as_str(), m)).collect();
     let shells: BTreeMap<&str, &Shell> = input.shells.iter().map(|m| (m.id.as_str(), m)).collect();
-    let segments = crate::nonlinear::min_segments(input);
+    let segments = crate::analysis::discretization_segments(input);
     let member_length = |m: &Member| {
         let a = Vector3::from(nodes[m.start_node.as_str()]) + Vector3::from(m.offsets_m[0]);
         let b = Vector3::from(nodes[m.end_node.as_str()]) + Vector3::from(m.offsets_m[1]);
@@ -434,6 +525,9 @@ pub fn ledger(input: &AnalysisInput, s: &ModalSettings) -> Vec<MassSourceReport>
                 rotational_kg_m2: rot,
                 source: origin.source.clone(),
                 justification: origin.justification.clone(),
+                density_kg_per_m3: None,
+                nature: None,
+                factor: None,
             }
         };
     let mut out = Vec::new();
@@ -449,7 +543,9 @@ pub fn ledger(input: &AnalysisInput, s: &ModalSettings) -> Vec<MassSourceReport>
             MassTarget::Member(m) => format!("member:{m}"),
             MassTarget::Shell(m) => format!("shell:{m}"),
         };
-        out.push(report(&d.id, "density", target, mass, [0.0; 3], &d.origin));
+        let mut r = report(&d.id, "density", target, mass, [0.0; 3], &d.origin);
+        r.density_kg_per_m3 = Some(d.density_kg_per_m3);
+        out.push(r);
     }
     for n in &s.mass.nodal {
         let mut r = report(
@@ -464,40 +560,22 @@ pub fn ledger(input: &AnalysisInput, s: &ModalSettings) -> Vec<MassSourceReport>
         out.push(r);
     }
     for c in &s.mass.load_cases {
-        let case = input.load_cases.iter().find(|x| x.id == c.case);
-        let weight: f64 = case
-            .map(|case| {
-                case.loads
-                    .iter()
-                    .map(|load| match load {
-                        Load::Nodal { force_n, .. } => -force_n[2],
-                        Load::Distributed {
-                            member,
-                            start_n_per_m,
-                            ..
-                        } => {
-                            -start_n_per_m[2]
-                                * members
-                                    .get(member.as_str())
-                                    .map_or(0.0, |m| member_length(m))
-                        }
-                        Load::ShellTraction { shell, traction_pa } => {
-                            -traction_pa[2]
-                                * shells.get(shell.as_str()).map_or(0.0, |sh| shell_area(sh))
-                        }
-                        _ => 0.0,
-                    })
-                    .sum()
-            })
-            .unwrap_or(0.0);
-        out.push(report(
+        let weight = input
+            .load_cases
+            .iter()
+            .find(|x| x.id == c.case)
+            .map_or(0.0, |case| case_weight(input, case));
+        let mut r = report(
             &c.id,
             "load_case",
             format!("case:{}", c.case),
             gravity_mass(weight, c.factor),
             [0.0; 3],
             &c.origin,
-        ));
+        );
+        r.nature = Some(c.nature);
+        r.factor = Some(c.factor);
+        out.push(r);
     }
     out
 }
@@ -539,28 +617,23 @@ pub(crate) fn blocks(
             MassTarget::Shell(m) => shell_rho.insert(m.as_str(), d.density_kg_per_m3),
         };
     }
-    // Uniform line and area masses from the load cases converted to mass.
-    let mut member_line: BTreeMap<&str, f64> = BTreeMap::new();
+    // Load cases converted to mass: shell tractions and nodal forces by
+    // element and node; line and point loads per sub-element from the span
+    // loads of the assembly (the same split as the static solution).
     let mut shell_area_mass: BTreeMap<&str, f64> = BTreeMap::new();
     let mut nodal_load_mass: BTreeMap<usize, f64> = BTreeMap::new();
+    let mut span_cases: Vec<(usize, f64)> = Vec::new();
     for c in &s.mass.load_cases {
-        let Some(case) = input.load_cases.iter().find(|x| x.id == c.case) else {
+        let Some(index) = input.load_cases.iter().position(|x| x.id == c.case) else {
             continue;
         };
-        for load in &case.loads {
+        span_cases.push((index, c.factor));
+        for load in &input.load_cases[index].loads {
             match load {
                 Load::Nodal { node, force_n, .. } => {
                     *nodal_load_mass
                         .entry(node_index[node.as_str()])
                         .or_insert(0.0) += gravity_mass(-force_n[2], c.factor);
-                }
-                Load::Distributed {
-                    member,
-                    start_n_per_m,
-                    ..
-                } => {
-                    *member_line.entry(member.as_str()).or_insert(0.0) +=
-                        gravity_mass(-start_n_per_m[2], c.factor);
                 }
                 Load::ShellTraction { shell, traction_pa } => {
                     *shell_area_mass.entry(shell.as_str()).or_insert(0.0) +=
@@ -570,19 +643,67 @@ pub(crate) fn blocks(
             }
         }
     }
+    let mut refused = false;
     for bar in &model.elements {
         let label = bar.bar.label.as_str();
         let rho = member_rho.get(label).copied().unwrap_or(0.0);
-        let line = member_line.get(label).copied().unwrap_or(0.0);
         let p = &bar.bar.props;
-        let mu = rho * p.area + line;
-        if mu == 0.0 {
+        let length = bar.bar.length;
+        // Uniform part (kg/m) and end lumps (kg) of the converted cases.
+        let mut uniform = 0.0;
+        let mut lumps = [0.0_f64; 2];
+        for (index, factor) in &span_cases {
+            for load in bar.bar.loads.get(*index).into_iter().flatten() {
+                // Vertical component in global axes of a local vector.
+                let down = |v: &Vector3<f64>| {
+                    gravity_mass(-(bar.bar.rotation.transpose() * v)[2], *factor)
+                };
+                match load {
+                    SpanLoad::Linear { w0, w1 } => {
+                        let (m0, m1) = (down(w0), down(w1));
+                        if (m0 - m1).abs() <= 1.0e-12 * m0.abs().max(m1.abs()) {
+                            uniform += 0.5 * (m0 + m1);
+                        } else {
+                            // Statically equivalent end masses of the trapezoid.
+                            lumps[0] += length * (2.0 * m0 + m1) / 6.0;
+                            lumps[1] += length * (m0 + 2.0 * m1) / 6.0;
+                        }
+                    }
+                    SpanLoad::Point { at, force, .. } => {
+                        let m = down(force);
+                        let t = (at / length).clamp(0.0, 1.0);
+                        lumps[0] += m * (1.0 - t);
+                        lumps[1] += m * t;
+                    }
+                    SpanLoad::Strain { .. } => {}
+                }
+            }
+        }
+        let mu = rho * p.area + uniform;
+        if mu == 0.0 && lumps == [0.0; 2] {
             continue;
         }
         let polar = rho * (p.iy + p.iz);
+        let block = bar_mass_with_lumps(bar, mu.max(0.0), polar, matrix, lumps);
+        // A deduction (upward line or point load) is accepted only paired
+        // with the positive mass of the same sub-element: net mass per
+        // length not negative and the sub-element block semidefinite.
+        let negative = mu < 0.0 || lumps.iter().any(|m| *m < 0.0);
+        if negative {
+            let scale = block.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+            let least = nalgebra::SymmetricEigen::new(block.clone())
+                .eigenvalues
+                .iter()
+                .fold(f64::INFINITY, |m, v| m.min(*v));
+            if mu < 0.0 || least < -1.0e-12 * scale {
+                refused = true;
+                diagnostics.push(error_member("negative_mass", label, format!("Barra '{label}': a dedução convertida em massa (carga ascendente) é maior que a massa positiva do mesmo subelemento (massa linear líquida {mu:.6e} kg/m, menor autovalor do bloco {least:.3e}); a massa líquida seria negativa. Nada foi calculado.")));
+                continue;
+            }
+        }
         out.push(MassBlock {
             nodes: bar.bar.nodes.to_vec(),
-            matrix: bar_mass(bar, mu, polar, matrix),
+            matrix: block,
         });
     }
     for shell in &model.shells {
@@ -597,7 +718,6 @@ pub(crate) fn blocks(
             matrix: shell_mass(shell, areal, matrix),
         });
     }
-    let mut refused = false;
     let mut nodal = |node: usize, diag: [f64; 6], id: &str, out: &mut Vec<MassBlock>| {
         for (dof, value) in diag.iter().enumerate() {
             if *value != 0.0 && !dof_active[node][dof] {

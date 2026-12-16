@@ -263,6 +263,14 @@ pub struct MassSourceReport {
     pub rotational_kg_m2: [f64; 3],
     pub source: String,
     pub justification: String,
+    /// Density of a `density` source (kg/m³).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub density_kg_per_m3: Option<f64>,
+    /// Nature and factor of a `load_case` source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nature: Option<LoadMassNature>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub factor: Option<f64>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

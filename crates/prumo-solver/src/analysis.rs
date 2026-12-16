@@ -141,11 +141,19 @@ pub(crate) struct AssemblyCapture {
 /// Validates and assembles the stiffness and mass of the free equations
 /// exactly as the analysis does, without factorizing (PRU-028 client).
 pub fn modal_system(input: &AnalysisInput) -> Result<crate::modal::ModalSystem, String> {
+    modal_system_with_cancel(input, &AtomicBool::new(false))
+}
+
+/// [`modal_system`] with cancellation, under the memory limits of the input.
+pub fn modal_system_with_cancel(
+    input: &AnalysisInput,
+    cancel: &AtomicBool,
+) -> Result<crate::modal::ModalSystem, String> {
     let mut assembly = AssemblyCapture {
         only: true,
         modal: None,
     };
-    let result = run(input, &AtomicBool::new(false), &mut None, &mut assembly);
+    let result = run(input, cancel, &mut None, &mut assembly);
     assembly.modal.ok_or_else(|| {
         let codes: Vec<&str> = result
             .diagnostics
@@ -292,7 +300,7 @@ fn flexible_ends(
 
 /// Interior nodes created by discretising variable sections (Σ subdivisions − 1).
 pub fn interior_nodes(input: &AnalysisInput) -> usize {
-    let min_segments = crate::nonlinear::min_segments(input);
+    let min_segments = discretization_segments(input);
     input
         .members
         .iter()
@@ -301,6 +309,14 @@ pub fn interior_nodes(input: &AnalysisInput) -> usize {
 }
 
 /// Sub-elements of a member: the variable-section subdivision, and at least
+/// Minimum sub-elements per frame member of this input, the same for the
+/// static, nonlinear and modal assemblies and for the mass ledger. Stable
+/// entry point: the nonlinear settings that also set it may move (PRU-027),
+/// callers outside the nonlinear module use only this function.
+pub fn discretization_segments(input: &AnalysisInput) -> u32 {
+    crate::nonlinear::min_segments(input)
+}
+
 /// `min_segments` for frame members (P-δ). Axial-only bars are not divided.
 pub(crate) fn segment_count(member: &Member, min_segments: u32) -> u32 {
     let own = match &member.section {
@@ -987,7 +1003,7 @@ pub(crate) fn discretize<'a>(
     input: &'a AnalysisInput,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<Discrete<'a>> {
-    let min_segments = crate::nonlinear::min_segments(input);
+    let min_segments = discretization_segments(input);
     let index: BTreeMap<&str, usize> = input
         .nodes
         .iter()

@@ -994,7 +994,7 @@ fn unsupported_combinations_are_refused_explicitly() {
     refuse(model, "modal_end_spring_not_supported");
     let mut model = base();
     model.settings.nonlinear = Some(NonlinearSettings::default());
-    refuse(model, "modal_with_nonlinear_not_supported");
+    refuse(model, "modal_nonlinear_analysis_present");
     let mut model = base();
     model.settings.modal.as_mut().unwrap().modes = MAX_MODAL_MODES + 1;
     refuse(model, "invalid_modal_settings");
@@ -1161,4 +1161,280 @@ fn modal_analysis_alone_needs_no_load_case_and_static_cases_still_run() {
     model.settings.modal = None;
     let result = analyse(&model);
     assert!(result.modal.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Corrections after the independent review (PRU-028).
+
+/// A3: cantilever with a tip mass only, Iy = Iz·(1 + g): two bending
+/// eigenvalues 3EI/(L³m) with relative separation g below the cluster
+/// tolerance. The engine returns both (one cluster); an answer that drops
+/// the second one is refused by the Sturm count at λ·(1 + CLUSTER_TOLERANCE)
+/// for every g (the former shift λ·(1 + 1e-7) accepted g = 5e-7 and 9e-7).
+#[test]
+fn split_multiplicity_below_the_cluster_tolerance_is_refused() {
+    let iz = 1.0e-5;
+    for g in [2.0e-7, 5.0e-7, 9.0e-7] {
+        let mut model = cantilever(iz * (1.0 + g), iz);
+        model.members[0].section = SectionDefinition::Constant {
+            properties: props(AREA, iz * (1.0 + g), iz, 1.0e-5),
+        };
+        let model = modal_input(
+            model,
+            settings(
+                1,
+                MassMatrixKind::Lumped,
+                1,
+                MassModel {
+                    nodal: vec![nodal_mass("ponta", "B", [1.0e3; 3], [0.0; 3])],
+                    ..Default::default()
+                },
+            ),
+        );
+        let good = run(&model);
+        let modes = modes(&good);
+        assert_eq!(modes.len(), 2, "g = {g}");
+        assert_eq!(modes[0].multiplicity, 2);
+        let exact = 3.0 * E * iz / L.powi(3) / 1.0e3;
+        assert!(rel(modes[0].eigenvalue_rad2_per_s2, exact) < EXACT);
+        assert!(rel(modes[1].eigenvalue_rad2_per_s2, exact * (1.0 + g)) < EXACT);
+        let mut bad = good.clone();
+        let r = bad.modal.as_mut().unwrap();
+        r.modes.truncate(1);
+        r.modes[0].multiplicity = 1;
+        let s = r.sturm.as_mut().unwrap();
+        s.modes_returned = 1;
+        s.negative_pivots = 1;
+        s.shift_rad2_per_s2 = r.modes[0].eigenvalue_rad2_per_s2 * (1.0 + CLUSTER_TOLERANCE);
+        let error = prumo_solver::modal::recheck(&model, &bad).unwrap_err();
+        assert!(error.contains("Sturm"), "g = {g}: {error}");
+    }
+}
+
+/// M1: participation ratio, declared residual and Sturm shift are compared
+/// with the recomputed values, not only by presence or bound.
+#[test]
+fn client_compares_ratio_residual_and_sturm_shift() {
+    let model = simply_supported(8, MassMatrixKind::Consistent, 8.33e-6);
+    let good = run(&model);
+    let check = |change: &dyn Fn(&mut ModalReport)| {
+        let mut bad = good.clone();
+        change(bad.modal.as_mut().unwrap());
+        prumo_solver::modal::recheck(&model, &bad)
+    };
+    let error = check(&|r| {
+        let p = &mut r.participation[0];
+        p.ratio = p.ratio.map(|v| v + 0.01);
+    })
+    .unwrap_err();
+    assert!(error.contains("participação"), "{error}");
+    // Still below the residual tolerance, but not the residual of the mode.
+    let error = check(&|r| r.modes[0].relative_residual = 5.0e-7).unwrap_err();
+    assert!(error.contains("recalculada"), "{error}");
+    let error = check(&|r| r.sturm.as_mut().unwrap().shift_rad2_per_s2 *= 1.01).unwrap_err();
+    assert!(error.contains("Sturm"), "{error}");
+}
+
+/// M2: the client check honours cancellation, the deadline and the memory
+/// budget of the input before allocating the shapes and the factorization.
+#[test]
+fn client_check_is_cancelled_timed_and_bounded() {
+    use prumo_solver::modal::{RecheckFailure, recheck_bounded, working_memory};
+    use std::sync::atomic::AtomicBool;
+    let model = simply_supported(16, MassMatrixKind::Consistent, 8.33e-6);
+    let good = run(&model);
+    assert_eq!(
+        recheck_bounded(&model, &good, &AtomicBool::new(true), None),
+        Err(RecheckFailure::Cancelled)
+    );
+    let past = std::time::Instant::now();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    assert_eq!(
+        recheck_bounded(&model, &good, &AtomicBool::new(false), Some(past)),
+        Err(RecheckFailure::Timeout)
+    );
+    let system = prumo_solver::analysis::modal_system(&model).unwrap();
+    let need = working_memory(&system, good.modal.as_ref().unwrap().modes.len());
+    let mut tight = model.clone();
+    tight.settings.max_memory_bytes = need - 1;
+    match recheck_bounded(&tight, &good, &AtomicBool::new(false), None) {
+        Err(RecheckFailure::Memory(m)) => assert!(m.contains("bytes"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        recheck_bounded(&model, &good, &AtomicBool::new(false), None),
+        Ok(())
+    );
+}
+
+/// A2: self weight with a deduction (PRU-025): a downward uniform load q and
+/// an upward deduction q/4 on the same bar give the mass of 0.75·q/g, the
+/// same modes as a density 0.75·ρ; a deduction larger than the weight of
+/// the bar is refused, never a negative mass.
+#[test]
+fn deductions_are_paired_with_the_weight_of_the_same_bar() {
+    let i = 8.33e-6;
+    let q = RHO * AREA * STANDARD_GRAVITY_M_PER_S2;
+    let with_case = |deduction: f64| {
+        let mut model = simply_supported(8, MassMatrixKind::Consistent, i);
+        let line = |w: f64| Load::Distributed {
+            member: "b".into(),
+            frame: LoadFrame::Global,
+            start_n_per_m: [0.0, 0.0, w],
+            end_n_per_m: [0.0, 0.0, w],
+        };
+        model
+            .load_cases
+            .push(case("pp", vec![line(-q), line(deduction * q)]));
+        let s = model.settings.modal.as_mut().unwrap();
+        s.mass.density.clear();
+        s.mass.load_cases = vec![load_mass("pp", "pp", LoadMassNature::SelfWeight, 1.0)];
+        model
+    };
+    let reference = {
+        let mut model = simply_supported(8, MassMatrixKind::Consistent, i);
+        model.settings.modal.as_mut().unwrap().mass.density[0].density_kg_per_m3 = 0.75 * RHO;
+        run(&model)
+    };
+    let result = run(&with_case(0.25));
+    let (a, b) = (modes(&result), modes(&reference));
+    for (x, y) in a.iter().zip(b) {
+        assert!(rel(x.eigenvalue_rad2_per_s2, y.eigenvalue_rad2_per_s2) < EXACT);
+    }
+    let ledger = result.modal.as_ref().unwrap().mass.as_ref().unwrap();
+    assert!(rel(ledger.total_kg[2], 0.75 * RHO * AREA * L) < EXACT);
+    assert_eq!(ledger.sources[0].nature, Some(LoadMassNature::SelfWeight));
+    let refused = analyse(&with_case(1.5));
+    assert_ne!(refused.status, AnalysisStatus::Solved);
+    assert!(
+        codes(&refused).contains(&"negative_mass".to_string()),
+        "{:?}",
+        codes(&refused)
+    );
+    assert!(refused.modal.as_ref().unwrap().modes.is_empty());
+}
+
+/// A2: point and trapezoidal loads become masses at the nodes of their
+/// sub-element. A massless simply supported beam with a point weight W at
+/// midspan: ω² = 48EI/(L³·W/g) (exact, the cubic flexibility is exact).
+#[test]
+fn point_loads_become_masses_at_the_sub_element_nodes() {
+    let i = 8.33e-6;
+    let w = 9.80665e3;
+    let mut model = simply_supported(2, MassMatrixKind::Consistent, i);
+    model.load_cases.push(case(
+        "equipamento",
+        vec![Load::Point {
+            member: "b".into(),
+            frame: LoadFrame::Global,
+            fraction: 0.5,
+            force_n: [0.0, 0.0, -w],
+            moment_nm: [0.0; 3],
+        }],
+    ));
+    let s = model.settings.modal.as_mut().unwrap();
+    s.modes = 1;
+    s.mass.density.clear();
+    s.mass.load_cases = vec![load_mass(
+        "equipamento",
+        "equipamento",
+        LoadMassNature::Permanent,
+        1.0,
+    )];
+    let result = run(&model);
+    let m = w / STANDARD_GRAVITY_M_PER_S2;
+    assert!(
+        rel(
+            modes(&result)[0].eigenvalue_rad2_per_s2,
+            48.0 * E * i / (L.powi(3) * m)
+        ) < EXACT
+    );
+    // Trapezoidal line load 0 → q: total mass q·L/(2g), assembled equal.
+    let mut model = simply_supported(4, MassMatrixKind::Lumped, i);
+    let q = 1.0e4;
+    model.load_cases.push(case(
+        "trapezio",
+        vec![Load::Distributed {
+            member: "b".into(),
+            frame: LoadFrame::Global,
+            start_n_per_m: [0.0, 0.0, 0.0],
+            end_n_per_m: [0.0, 0.0, -q],
+        }],
+    ));
+    let s = model.settings.modal.as_mut().unwrap();
+    s.mass.density.clear();
+    s.mass.load_cases = vec![load_mass("t", "trapezio", LoadMassNature::Permanent, 1.0)];
+    let result = run(&model);
+    let ledger = result.modal.as_ref().unwrap().mass.as_ref().unwrap();
+    let expected = q * L / 2.0 / STANDARD_GRAVITY_M_PER_S2;
+    assert!(rel(ledger.total_kg[2], expected) < EXACT);
+    assert!(rel(ledger.assembled_kg[2], expected) < EXACT);
+    // A point deduction larger than the local mass is refused.
+    let mut model = simply_supported(4, MassMatrixKind::Consistent, i);
+    model.load_cases.push(case(
+        "pp",
+        vec![Load::Point {
+            member: "b".into(),
+            frame: LoadFrame::Global,
+            fraction: 0.5,
+            force_n: [0.0, 0.0, 10.0 * RHO * AREA * L * STANDARD_GRAVITY_M_PER_S2],
+            moment_nm: [0.0; 3],
+        }],
+    ));
+    let s = model.settings.modal.as_mut().unwrap();
+    s.mass.density.clear();
+    s.mass.load_cases = vec![load_mass("pp", "pp", LoadMassNature::SelfWeight, 1.0)];
+    let refused = analyse(&model);
+    assert!(
+        codes(&refused).contains(&"negative_mass".to_string()),
+        "{:?}",
+        codes(&refused)
+    );
+}
+
+/// A mass case without vertical weight is a warning with its own code.
+#[test]
+fn a_mass_case_without_weight_is_a_warning() {
+    let mut model = simply_supported(4, MassMatrixKind::Consistent, 8.33e-6);
+    model.load_cases.push(case("vazio", vec![]));
+    model
+        .settings
+        .modal
+        .as_mut()
+        .unwrap()
+        .mass
+        .load_cases
+        .push(load_mass("v", "vazio", LoadMassNature::Variable, 0.3));
+    let result = run(&model);
+    let d = result
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "mass_case_without_weight")
+        .expect("aviso");
+    assert_eq!(d.severity, Severity::Warning);
+    assert_eq!(result.status, AnalysisStatus::Solved);
+}
+
+/// Etapa 3: any nonlinear feature refuses the modal analysis with one code.
+#[test]
+fn any_nonlinear_feature_refuses_the_modal_analysis() {
+    let mut model = simply_supported(4, MassMatrixKind::Consistent, 8.33e-6);
+    model.members[0].behavior = MemberBehavior::TensionOnly;
+    let result = analyse(&model);
+    assert!(
+        codes(&result).contains(&"modal_nonlinear_analysis_present".to_string()),
+        "{:?}",
+        codes(&result)
+    );
+    assert!(result.modal.as_ref().unwrap().modes.is_empty());
+    let mut model = simply_supported(4, MassMatrixKind::Consistent, 8.33e-6);
+    model.supports[1].conditions[2] = SupportCondition::Unilateral {
+        prevents_positive: false,
+    };
+    let result = analyse(&model);
+    assert!(
+        codes(&result).contains(&"modal_nonlinear_analysis_present".to_string()),
+        "{:?}",
+        codes(&result)
+    );
 }

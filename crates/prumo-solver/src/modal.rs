@@ -282,6 +282,14 @@ pub fn sturm_count(system: &ModalSystem, sigma: f64, cancel: &AtomicBool) -> Opt
     None
 }
 
+/// Shift of the Sturm check: an eigenvalue within the cluster tolerance of
+/// the last mode returned belongs to its cluster and must have been
+/// returned, so the count is taken at λ_last·(1 + CLUSTER_TOLERANCE), in the
+/// engine and in the client alike.
+pub fn sturm_shift(last: f64) -> f64 {
+    last * (1.0 + CLUSTER_TOLERANCE)
+}
+
 /// Bytes of the subspace iteration and of the Sturm factorization.
 pub fn working_memory(system: &ModalSystem, p: usize) -> u64 {
     let n = system.free as u64;
@@ -776,7 +784,7 @@ pub fn solve(
             return (r, AnalysisStatus::NotConverged);
         }
         let last = pairs.last().map_or(0.0, |(l, _)| *l);
-        let Some((shift, count)) = sturm_count(system, last * (1.0 + STURM_MARGIN), cancel) else {
+        let Some((shift, count)) = sturm_count(system, sturm_shift(last), cancel) else {
             if cancel.load(Ordering::Acquire) {
                 return (report(ModalState::Cancelled), AnalysisStatus::Cancelled);
             }
@@ -938,11 +946,102 @@ fn report_diagnostics(
     }
 }
 
+/// Declared and recomputed residuals agree: the shape crosses the wire and
+/// the node frames, so the floor is a thousandth of the residual tolerance.
+fn residual_close(declared: f64, recomputed: f64) -> bool {
+    declared.is_finite()
+        && (declared - recomputed).abs() <= (1.0e-3 * RESIDUAL_TOLERANCE).max(1.0e-2 * recomputed)
+}
+
+/// Why the client check stopped.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RecheckFailure {
+    /// The answer does not agree with the input.
+    Mismatch(String),
+    Cancelled,
+    Timeout,
+    /// The recheck would need more memory than the input allows.
+    Memory(String),
+}
+
+impl std::fmt::Display for RecheckFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Mismatch(m) => f.write_str(m),
+            Self::Cancelled => f.write_str("reconferência modal cancelada"),
+            Self::Timeout => f.write_str("reconferência modal acima do prazo"),
+            Self::Memory(m) => f.write_str(m),
+        }
+    }
+}
+
+impl From<String> for RecheckFailure {
+    fn from(value: String) -> Self {
+        Self::Mismatch(value)
+    }
+}
+
+impl From<&str> for RecheckFailure {
+    fn from(value: &str) -> Self {
+        Self::Mismatch(value.into())
+    }
+}
+
+/// [`recheck_bounded`] without cancellation or deadline (tests and tools);
+/// the memory budget of the input still applies.
+pub fn recheck(input: &AnalysisInput, result: &AnalysisResult) -> Result<(), String> {
+    recheck_bounded(input, result, &AtomicBool::new(false), None).map_err(|e| e.to_string())
+}
+
+/// Client check with the caller's cancellation and deadline: a watcher
+/// thread raises a local stop flag that the assembly and the Sturm
+/// factorization read; the working memory is checked against the input's
+/// budget before the shapes and the factorization are allocated.
+pub fn recheck_bounded(
+    input: &AnalysisInput,
+    result: &AnalysisResult,
+    cancel: &AtomicBool,
+    deadline: Option<std::time::Instant>,
+) -> Result<(), RecheckFailure> {
+    let stop = AtomicBool::new(false);
+    let done = AtomicBool::new(false);
+    let outcome = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Acquire) {
+                if cancel.load(Ordering::Acquire)
+                    || deadline.is_some_and(|d| std::time::Instant::now() >= d)
+                {
+                    stop.store(true, Ordering::Release);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        });
+        let outcome = recheck_inner(input, result, &stop);
+        done.store(true, Ordering::Release);
+        outcome
+    });
+    match outcome {
+        Err(RecheckFailure::Mismatch(_)) | Ok(()) if stop.load(Ordering::Acquire) => {
+            if cancel.load(Ordering::Acquire) {
+                Err(RecheckFailure::Cancelled)
+            } else {
+                Err(RecheckFailure::Timeout)
+            }
+        }
+        other => other,
+    }
+}
+
 /// Client check of a modal answer, from the input and the returned report
 /// only (PRU-028): the ledger and the assembly are recomputed, and every
 /// mode is checked by its residual, Rayleigh quotient, M-orthonormality,
 /// participation and by a Sturm count.
-pub fn recheck(input: &AnalysisInput, result: &AnalysisResult) -> Result<(), String> {
+fn recheck_inner(
+    input: &AnalysisInput,
+    result: &AnalysisResult,
+    stop: &AtomicBool,
+) -> Result<(), RecheckFailure> {
     let settings = input.settings.modal.as_ref();
     let Some(report) = result.modal.as_ref() else {
         return match settings {
@@ -979,7 +1078,16 @@ pub fn recheck(input: &AnalysisInput, result: &AnalysisResult) -> Result<(), Str
     if report.state != ModalState::Converged {
         return Err("análise resolvida sem modos convergidos".into());
     }
-    let system = crate::analysis::modal_system(input)?;
+    let system = crate::analysis::modal_system_with_cancel(input, stop)?;
+    // Shapes of every returned mode and the Sturm factorization, before
+    // anything of that size is allocated.
+    let budget = input.settings.max_memory_bytes;
+    let needed = working_memory(&system, report.modes.len().max(1));
+    if needed > budget {
+        return Err(RecheckFailure::Memory(format!(
+            "a reconferência modal exigiria cerca de {needed} bytes, acima do limite de {budget} bytes"
+        )));
+    }
     // Mass ledger from the input, and the assembly against it.
     let ledger = report.mass.as_ref().ok_or("razão de massas ausente")?;
     let sources = mass::ledger(input, settings);
@@ -1022,16 +1130,13 @@ pub fn recheck(input: &AnalysisInput, result: &AnalysisResult) -> Result<(), Str
     let with_mass = system.free - system.massless_free;
     let wanted = (settings.modes as usize).min(with_mass);
     if modes.len() < wanted || modes.is_empty() {
-        return Err(format!(
-            "{} modos devolvidos para {wanted} esperados",
-            modes.len()
-        ));
+        return Err(format!("{} modos devolvidos para {wanted} esperados", modes.len()).into());
     }
     let mut pairs = Vec::with_capacity(modes.len());
     for (k, mode) in modes.iter().enumerate() {
         let lambda = mode.eigenvalue_rad2_per_s2;
         if mode.index as usize != k + 1 || !(lambda.is_finite() && lambda > 0.0) {
-            return Err(format!("modo {}: numeração ou autovalor inválido", k + 1));
+            return Err(format!("modo {}: numeração ou autovalor inválido", k + 1).into());
         }
         let phi = system
             .vector(&mode.shape)
@@ -1045,14 +1150,16 @@ pub fn recheck(input: &AnalysisInput, result: &AnalysisResult) -> Result<(), Str
             return Err(format!(
                 "modo {}: ω² declarado {lambda:e} difere do quociente de Rayleigh {rayleigh:e}",
                 k + 1
-            ));
+            )
+            .into());
         }
         let residual = relative_residual(&system, &phi, lambda);
         if !(residual <= RESIDUAL_TOLERANCE && mode.relative_residual <= RESIDUAL_TOLERANCE) {
             return Err(format!(
                 "modo {}: resíduo {residual:e} acima de {RESIDUAL_TOLERANCE:e}",
                 k + 1
-            ));
+            )
+            .into());
         }
         pairs.push((lambda, phi));
     }
@@ -1071,7 +1178,7 @@ pub fn recheck(input: &AnalysisInput, result: &AnalysisResult) -> Result<(), Str
     }
     let worst = orthogonality_error(&system, &pairs);
     if worst > ORTHOGONALITY_TOLERANCE {
-        return Err(format!("ortonormalidade em M com erro {worst:e}"));
+        return Err(format!("ortonormalidade em M com erro {worst:e}").into());
     }
     // Derived quantities recomputed and compared exactly (same arithmetic).
     let expected = describe_modes(&system, &pairs);
@@ -1095,11 +1202,13 @@ pub fn recheck(input: &AnalysisInput, result: &AnalysisResult) -> Result<(), Str
             || !close3(&a.cumulative_ratio, &b.cumulative_ratio, 1.0)
             || a.dominant_node != b.dominant_node
             || (a.dominant_share - b.dominant_share).abs() > 1.0e-9
+            || !residual_close(a.relative_residual, b.relative_residual)
         {
             return Err(format!(
                 "modo {}: frequência, multiplicidade ou participação recalculada não confere",
                 a.index
-            ));
+            )
+            .into());
         }
     }
     for d in 0..3 {
@@ -1124,7 +1233,11 @@ pub fn recheck(input: &AnalysisInput, result: &AnalysisResult) -> Result<(), Str
                     b.cumulative_effective_mass_kg,
                     a.mobilized_mass_kg,
                 )
-                || a.ratio.is_some() != b.ratio.is_some()
+                || match (a.ratio, b.ratio) {
+                    (Some(x), Some(y)) => (x - y).abs() > 1.0e-9,
+                    (None, None) => false,
+                    _ => true,
+                }
         })
         || report.participation_criterion_met != table.iter().all(|p| p.met)
     {
@@ -1132,23 +1245,23 @@ pub fn recheck(input: &AnalysisInput, result: &AnalysisResult) -> Result<(), Str
     }
     // No mode below the last one was omitted.
     let last = pairs.last().map_or(0.0, |(l, _)| *l);
-    let (shift, count) = sturm_count(
-        &system,
-        last * (1.0 + STURM_MARGIN),
-        &AtomicBool::new(false),
-    )
-    .ok_or("contagem de Sturm indeterminada")?;
+    let (shift, count) = sturm_count(&system, sturm_shift(last), stop)
+        .ok_or("contagem de Sturm indeterminada ou interrompida")?;
     if count != pairs.len() {
         return Err(format!(
             "contagem de Sturm {count} abaixo de {shift:e} rad²/s² para {} modos devolvidos: modo omitido",
             pairs.len()
-        ));
+        ).into());
     }
     let sturm = report
         .sturm
         .as_ref()
         .ok_or("conferência de Sturm ausente")?;
-    if !sturm.passed || sturm.modes_returned != pairs.len() || sturm.negative_pivots != pairs.len()
+    if !sturm.passed
+        || sturm.modes_returned != pairs.len()
+        || sturm.negative_pivots != pairs.len()
+        || !(sturm.shift_rad2_per_s2.is_finite()
+            && (sturm.shift_rad2_per_s2 - shift).abs() <= 1.0e-12 * shift.abs())
     {
         return Err("conferência de Sturm declarada não confere".into());
     }
