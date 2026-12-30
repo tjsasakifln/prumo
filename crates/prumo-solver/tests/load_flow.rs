@@ -323,3 +323,87 @@ fn subdivided_bar_with_a_free_end_is_accepted_and_tampering_is_not() {
         }
     }
 }
+
+/// Recalque de estrutura isostática: ela acompanha o apoio sem esforço e o
+/// que sobra é arredondamento de K·u. A resposta é aceita, também com seção
+/// subdividida, e 1 N a mais numa reação continua recusado.
+#[test]
+fn settlement_of_a_determinate_bar_is_accepted_and_tampering_is_not() {
+    use SupportCondition::{Fixed as F, Free as O};
+    let properties = SectionProperties {
+        area_m2: 0.1,
+        iy_m4: 2.0833e-3,
+        iz_m4: 3.3333e-4,
+        torsion_j_m4: 1.0e-3,
+        shear_area_y_m2: None,
+        shear_area_z_m2: None,
+        depth_y_m: None,
+        depth_z_m: None,
+    };
+    for section in [
+        SectionDefinition::Constant { properties },
+        SectionDefinition::Variable {
+            stations: [0.0, 1.0]
+                .map(|fraction| SectionStation {
+                    fraction,
+                    properties,
+                })
+                .to_vec(),
+            interpolation: Interpolation::Linear,
+            subdivisions: 4,
+        },
+    ] {
+        let mut input = plate(1.0, 1.0, 1, 1);
+        input.shells.clear();
+        input.nodes = [("a", 0.0), ("b", 8.0)]
+            .map(|(id, x)| Node {
+                id: id.into(),
+                position_m: [x, 0.0, 0.0],
+            })
+            .to_vec();
+        input.supports = [("a", [F, F, F, F, O, O]), ("b", [O, F, F, O, O, O])]
+            .map(|(node, conditions)| Support {
+                node: node.into(),
+                axes: None,
+                conditions,
+            })
+            .to_vec();
+        input.members = vec![Member {
+            id: "m".into(),
+            start_node: "a".into(),
+            end_node: "b".into(),
+            local_y: [0.0, 1.0, 0.0],
+            behavior: MemberBehavior::Frame,
+            formulation: Formulation::EulerBernoulli,
+            formulation_justification: None,
+            torsion: TorsionModel::SaintVenant,
+            material: MaterialProperties {
+                elastic_modulus_pa: E,
+                shear_modulus_pa: 12.5e9,
+                thermal_expansion_per_k: None,
+            },
+            section,
+            releases: [[EndCondition::Continuous; 6]; 2],
+            offsets_m: [[0.0; 3]; 2],
+        }];
+        input.load_cases[0].loads = vec![Load::SupportDisplacement {
+            node: "b".into(),
+            dof: 2,
+            value: -0.012,
+        }];
+        let result = analyse(&input);
+        assert!(result.solved(), "{:#?}", result.diagnostics);
+        let case = &result.cases[0];
+        assert!(
+            case.reactions
+                .iter()
+                .all(|r| r.force_n.iter().all(|f| f.abs() < 1.0e-6))
+        );
+        let turn = case.displacements[0].rotation_rad.unwrap()[1];
+        assert!((turn - 0.012 / 8.0).abs() < 1.0e-12, "{turn}");
+        load_flow::recheck_load_flow(&input, &result).unwrap();
+        let mut tampered = result.clone();
+        tampered.cases[0].reactions[1].force_n[2] += 1.0;
+        assert!(load_flow::recheck_load_flow(&input, &tampered).is_err());
+    }
+}

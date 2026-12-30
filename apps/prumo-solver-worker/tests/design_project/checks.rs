@@ -1281,16 +1281,7 @@ fn cantilever_t_beam_with_shear_and_torsion_changes_the_governing_combination() 
         [-0.4, 0.5],
         [-0.15, 0.5]
     ]);
-    // Seção T por valores: A, I e J calculados à mão no modelo.
-    let (a1, a2) = (0.15, 0.08);
-    let zc = (a1 * 0.25 + a2 * 0.55) / (a1 + a2);
-    let iy = 0.3 * 0.125 / 12.0
-        + a1 * (0.25 - zc) * (0.25 - zc)
-        + 0.8 * 0.001 / 12.0
-        + a2 * (0.55 - zc) * (0.55 - zc);
-    let iz = 0.5 * 0.027 / 12.0 + 0.1 * 0.512 / 12.0;
-    let _ = (iy, iz, &t);
-    let shape = json!({"kind":"rectangle","width_m":0.3,"height_m":0.6});
+    let shape = json!({"kind":"polygon","section":{"exterior_m":t,"holes_m":[]}});
     edit(
         &host,
         json!({"edit":"put_catalog_entry","entry":{"id":section,"revision":1,"name":"Seção","source":{"publisher":"Prumo ensaio","reference":"Dimensões","edition":"1","revision":"1","data_license":"Dado original","original_record":null},"applicability":[],"customization":null,"payload":{"kind":"section","shape":shape}}}),
@@ -1343,11 +1334,13 @@ fn cantilever_t_beam_with_shear_and_torsion_changes_the_governing_combination() 
     );
     let concrete = put(&host, "concrete", concrete_input(30.0e6));
     let bars = json!([
-        rebar(0.05, 0.55, 0.025),
-        rebar(0.15, 0.55, 0.025),
-        rebar(0.25, 0.55, 0.025),
-        rebar(0.05, 0.05, 0.016),
-        rebar(0.25, 0.05, 0.016)
+        rebar(-0.35, 0.55, 0.016),
+        rebar(-0.1, 0.55, 0.025),
+        rebar(0.0, 0.55, 0.025),
+        rebar(0.1, 0.55, 0.025),
+        rebar(0.35, 0.55, 0.016),
+        rebar(-0.1, 0.05, 0.016),
+        rebar(0.1, 0.05, 0.016)
     ]);
     let value = |torsion: Option<Value>, spacing: f64| {
         let mut v = beam_check(
@@ -1355,7 +1348,8 @@ fn cantilever_t_beam_with_shear_and_torsion_changes_the_governing_combination() 
             rule,
             json!([{"name":"balanço","member_id":m,"start_m":0.0,"end_m":3.0,"bars":bars,"stirrups":{"diameter_m":0.01,"legs":2,"spacing_m":spacing}}]),
         );
-        v["outline_m"] = outline(0.3, 0.6);
+        v["outline_m"] = t.clone();
+        v["effective_flange_m"] = c(0.8);
         v["web_width_m"] = json!(0.3);
         if let Some(t) = torsion {
             v["torsion"] = t;
