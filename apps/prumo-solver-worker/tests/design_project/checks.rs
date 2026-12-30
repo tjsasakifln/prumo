@@ -1401,6 +1401,27 @@ fn cantilever_t_beam_with_shear_and_torsion_changes_the_governing_combination() 
     let v = find(&r, "flexão com força normal");
     assert!(v.state == CheckState::Satisfies || v.state == CheckState::DoesNotSatisfy);
     close(v.demand.unwrap(), 270.0e3, 1e-6);
+    // Só a fachada: a treliça da torção pede tração longitudinal na flexão.
+    let alone = put_rule(
+        &host,
+        "fachada",
+        "ultimate_normal",
+        1.0,
+        &[("occupancy", 0.0, 0.0), ("variable_equipment", 1.0, 0.5)],
+        None,
+    );
+    let mut only = value(Some(equilibrium), 0.1);
+    only["rule_id"] = json!(alone);
+    basis(&host, json!({"operation":"put_check","id":id,"check":{"name":"Balanço","kind":{"concrete_beam":only}}})).unwrap();
+    let r = one(&host, slender(), id);
+    let Some(CheckDetail::Concrete(d)) = &r.detail else {
+        panic!("{r:#?}")
+    };
+    close(
+        d.sections[0].capacity.demand.n,
+        24.0e3 * 1.4 / (2.0 * 0.1),
+        1e-6,
+    );
 }
 
 fn column_check(concrete: Uuid, rule: Uuid, member: Uuid, le: f64, sections: Value) -> Value {
@@ -1668,6 +1689,9 @@ fn low_axial_force_and_locked_in_forces_are_kept() {
     close(total, 60.0e3, 0.01);
     close(with.start_nm[0], plain.start_nm[0] + locked[0].my, 1e-9);
     assert!(plain.start_nm[0].hypot(plain.start_nm[1]) < 0.9 * 60.0e3);
+    // A força normal também é a da sequência: só o 1 kN do topo.
+    assert!((plain.axial_n - 1.0e3).abs() > 500.0);
+    close(with.axial_n, 1.0e3, 0.05);
 }
 
 fn explore(host: &ProjectService, q: Value) -> ResultsView {
@@ -1748,6 +1772,12 @@ fn exploration_recovers_concurrent_forces_and_never_mixes_combinations() {
     // À mão: 1,4·4 + 1,5·6 kN/m; a tração acompanhante entra ou não junto.
     let q = 1.4 * 4.0e3 + 1.5 * 6.0e3;
     close(e.value.value, -q * SPAN * SPAN / 8.0, TOL);
+    let at = o.rules[0]
+        .combinations
+        .iter()
+        .position(|c| c.id == g.combination)
+        .unwrap();
+    assert!(at > 0 && v.source_label.ends_with(&o.rules[0].expressions[at]));
     let cut = v.cut.as_ref().unwrap();
     assert_eq!(cut.concurrent, e.value.concurrent);
     assert_eq!(v.diagrams.len(), 1);

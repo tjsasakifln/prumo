@@ -193,6 +193,19 @@ O motor recusa ainda barras só tração, só compressão e cabos (`nonlinear_me
 - Túnel: formato `prumo-tunel-1`, com cabeçalho `# chave: valor` (escalas de protótipo sobre modelo, eixos, unidades, autoria e resultante média do relatório em escala real) e colunas `time,<canal>.fx` a `<canal>.mz`.
 - Sismo: massa declarada dos pavimentos até 5 % da massa modal, critério do Prumo. Método fora dos limites declarados é recusado.
 
+## Verificações (PRU-036 a PRU-045)
+
+`put_check` grava uma verificação e o pedido `checks` executa todas ou as escolhidas. Cada linha do resultado traz elemento, combinação, solicitação, limite, unidade, aproveitamento, método, item e um destes estados: calculado e atende, calculado e não atende, não calculado, dados incompletos, não aplicável com justificativa, fora do domínio ou não convergiu. Resultado desatualizado é marcado no relatório. Uma verificação impedida não devolve valor.
+
+- Cada combinação leva N, Vy, Vz, T, My e Mz juntos. Com `base.second_order`, cada uma é resolvida do início em segunda ordem; a vibração usa `base.modal`.
+- A verificação de estabilidade de uma regra decide se vigas e pilares podem usar a primeira ordem dessa regra e com que majoração. Pilar entre nós sem essa verificação e sem segunda ordem direta fica com dados incompletos.
+- `restraint` do pilar evita contar o mesmo efeito duas vezes. `between_nodes` exige o efeito global na análise e comprimento de até a barra; `fixed_at_start` e `fixed_at_end` exigem primeira ordem e comprimento de ao menos o dobro.
+- A seção de concreto verificada precisa ser a do modelo, com diferença de até 2 % em área e inércias.
+- No incêndio, a carga `fire` leva a temperatura às combinações excepcionais. A resistência a quente não é calculada.
+- `explore_results` mostra o último resultado da sessão sem recalcular e diz por que a emissão continua bloqueada.
+
+A conferência de equilíbrio inclui na escala as parcelas de K·u que se cancelam. Sem isso, o recalque de uma estrutura isostática, que não gera esforço, era recusado por arredondamento. As tolerâncias não mudaram e 1 N adulterado continua recusado.
+
 ## Limites conhecidos
 
 - `prumo.analysis.run` continua restrita ao caso `acoes` e às cargas do pedido; ações persistidas, térmicas e combinações usam `prumo.design.run`.
