@@ -1,2 +1,3 @@
-# Arquivos de terceiros: os bytes originais fazem parte da evidência.
-crates/prumo-domain/fixtures/ifc/real/*.ifc -text
+# Fixtures IFC sem conversão de fim de linha: os bytes dos arquivos de terceiros
+# fazem parte da evidência e os testes adulteram os textos por trechos exatos.
+crates/prumo-domain/fixtures/ifc/**/*.ifc -text
