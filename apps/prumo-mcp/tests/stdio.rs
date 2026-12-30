@@ -145,6 +145,7 @@ fn assert_default_tool_catalog(value: &Value, writable: bool) {
         "prumo.catalogue.read",
         "prumo.components.list",
         "prumo.components.qualify",
+        "prumo.design.inspect",
         "prumo.geometry.audit",
         "prumo.geometry.face",
         "prumo.model.history",
