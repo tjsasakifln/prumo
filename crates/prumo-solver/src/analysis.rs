@@ -2010,9 +2010,18 @@ fn solve(
         // Reactions at prescribed dofs: R = K u − F (node frame), springs: −k u.
         let mut reaction_frame = vec![[0.0; 6]; node_count];
         let mut has_reaction = vec![false; node_count];
+        // Forces that hold an imposed displacement before the structure
+        // follows it: on a determinate structure they cancel to round-off.
+        let mut held = vec![0.0; total];
         {
             let mut kv = vec![0.0; total];
             for (r, c, v) in full.entries() {
+                if c >= free {
+                    held[r] += (v * imposed[c - free]).abs();
+                }
+                if r >= free && r != c {
+                    held[c] += (v * imposed[r - free]).abs();
+                }
                 if r >= free || c >= free {
                     kv[r] += v * displacement[c];
                     if r != c {
@@ -2159,12 +2168,13 @@ fn solve(
             continue;
         }
         // Scale of the equivalent nodal actions (includes self-equilibrated
-        // thermal and imposed-strain actions, whose resultant is zero).
+        // thermal and imposed-strain actions, whose resultant is zero) and of
+        // the forces cancelled by a settlement.
         let mut equivalent = [0.0; 2];
         for node_slots in &slots {
             for (dof, slot) in node_slots.iter().enumerate() {
                 if let Some(g) = global_index(*slot) {
-                    equivalent[dof / 3] += load_ext[g].abs();
+                    equivalent[dof / 3] += load_ext[g].abs() + held.get(g).copied().unwrap_or(0.0);
                 }
             }
         }

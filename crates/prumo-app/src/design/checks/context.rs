@@ -95,12 +95,10 @@ impl Response {
             members: members
                 .iter()
                 .map(|m| {
-                    let stations = m.stations.iter().map(|s| {
-                        (
-                            s.x_m,
-                            [s.n_n, s.vy_n, s.vz_n, s.t_nm, s.my_nm, s.mz_nm],
-                        )
-                    });
+                    let stations = m
+                        .stations
+                        .iter()
+                        .map(|s| (s.x_m, [s.n_n, s.vy_n, s.vz_n, s.t_nm, s.my_nm, s.mz_nm]));
                     (m.member.clone(), stations.collect())
                 })
                 .collect(),
@@ -213,20 +211,24 @@ pub(super) fn bars(project: &Project, input: &solver::AnalysisInput) -> BTreeMap
         .iter()
         .map(|n| (n.id.as_str(), n.position_m))
         .collect();
-    let families: BTreeMap<String, StructuralMaterial> = project
-        .model
-        .analytical_members
+    let mut families: BTreeMap<String, StructuralMaterial> = BTreeMap::new();
+    for record in project
+        .objects
         .iter()
-        .filter_map(|m| {
-            let family = project
-                .model
-                .materials
-                .iter()
-                .find(|x| x.id == m.material_id)?
-                .family;
-            Some((m.id.to_string(), structural(family)))
-        })
-        .collect();
+        .filter_map(|o| prumo_domain::framing::metadata(o).ok().flatten())
+    {
+        let family = project
+            .model
+            .materials
+            .iter()
+            .find(|m| m.id == record.input.material_id)
+            .map(|m| structural(m.family));
+        for id in &record.member_ids {
+            if let Some(f) = family {
+                families.insert(id.to_string(), f);
+            }
+        }
+    }
     input
         .members
         .iter()
@@ -314,7 +316,10 @@ impl Context<'_> {
     pub fn rule(&self, id: Uuid) -> Step<&CombinationRule> {
         match self.state.rules.iter().find(|r| r.id == id) {
             Some(r) => Ok(&r.spec),
-            None => stop(CheckState::IncompleteData, format!("Regra {id} inexistente.")),
+            None => stop(
+                CheckState::IncompleteData,
+                format!("Regra {id} inexistente."),
+            ),
         }
     }
     /// A regra precisa ser do tipo que a verificação aceita.

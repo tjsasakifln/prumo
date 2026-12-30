@@ -1,11 +1,12 @@
-//! Bases de cálculo (PRU-030 a PRU-035) no serviço comum da interface, da CLI
-//! e do MCP: ações cadastradas, combinações, etapas construtivas, vento e
-//! sismo.
+//! Bases de cálculo (PRU-030 a PRU-045) no serviço comum da interface, da CLI
+//! e do MCP: ações cadastradas, combinações, etapas construtivas, vento,
+//! sismo e verificações.
 //!
 //! Todas as análises passam por [`ProjectService::run_design`]: mesma
 //! conferência de escopo e revisão, mesmo processo isolado, mesmo registro no
 //! grafo de dependências. Recusas trazem código e nenhum resultado parcial.
 mod actions;
+mod checks;
 mod combine;
 mod lateral;
 mod staged;
@@ -15,6 +16,7 @@ use crate::{
     AccessMode, AccessScope, AppError, LinearAnalysisOptions, ProjectService, invalid_input,
 };
 pub use actions::{ActionSummary, WindLevelForce, WindPreview, WindPreviewCase};
+pub use checks::*;
 pub use combine::{
     CombinationOptions, CombinationOutcome, Enumeration, Governing, MemberEnvelope, NodeEnvelope,
     RuleOutcome,
@@ -46,6 +48,7 @@ pub enum DesignKind {
     Gust,
     Tunnel,
     Seismic,
+    Checks,
 }
 
 impl DesignKind {
@@ -56,6 +59,7 @@ impl DesignKind {
             Self::Gust => "gust",
             Self::Tunnel => "tunnel",
             Self::Seismic => "seismic",
+            Self::Checks => "checks",
         }
     }
     fn title(self) -> &'static str {
@@ -65,6 +69,7 @@ impl DesignKind {
             Self::Gust => "Resposta a rajadas",
             Self::Tunnel => "Dados de túnel de vento",
             Self::Seismic => "Ação sísmica",
+            Self::Checks => "Verificações",
         }
     }
 }
@@ -77,6 +82,7 @@ pub enum DesignRequest {
     Gust(Box<GustOptions>),
     Tunnel(Box<TunnelOptions>),
     Seismic(Box<SeismicOptions>),
+    Checks(Box<CheckOptions>),
 }
 
 impl DesignRequest {
@@ -87,6 +93,7 @@ impl DesignRequest {
             Self::Gust(_) => DesignKind::Gust,
             Self::Tunnel(_) => DesignKind::Tunnel,
             Self::Seismic(_) => DesignKind::Seismic,
+            Self::Checks(_) => DesignKind::Checks,
         }
     }
 }
@@ -99,6 +106,7 @@ pub enum DesignOutcome {
     Gust(Box<prumo_mechanics::gust::GustResponse>),
     Tunnel(Box<TunnelOutcome>),
     Seismic(Box<SeismicOutcome>),
+    Checks(Box<CheckOutcome>),
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -297,6 +305,7 @@ impl ProjectService {
             DesignRequest::Gust(o) => lateral::run_gust(&project, o, &solve, cancel)?,
             DesignRequest::Tunnel(o) => lateral::run_tunnel(&project, o, &solve, cancel)?,
             DesignRequest::Seismic(o) => lateral::run_seismic(&project, o, &solve, cancel)?,
+            DesignRequest::Checks(o) => checks::run(&project, o, &solve, cancel)?,
         };
         let mut report = DesignReport {
             kind,

@@ -121,6 +121,10 @@ pub enum LoadPattern {
         uniform_k: f64,
         gradient_y_k_per_m: f64,
         gradient_z_k_per_m: f64,
+        /// Strain per kelvin, covered by the origin of the action. Without it
+        /// the engine refuses the load.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expansion_per_k: Option<f64>,
     },
     /// Imposed shrinkage or other strain without a time law.
     MemberStrain {
@@ -523,8 +527,12 @@ fn pattern_error(load: &LoadPattern, state: &DesignBasis, known: &Known) -> Resu
             uniform_k,
             gradient_y_k_per_m,
             gradient_z_k_per_m,
+            expansion_per_k,
         } => {
             exists(&known.members, *member_id, "barra")?;
+            if expansion_per_k.is_some_and(|a| !(0.0..=1.0e-3).contains(&a)) {
+                return Err("dilatação térmica de 0 a 0,001 por kelvin".into());
+            }
             finite(&[*uniform_k, *gradient_y_k_per_m, *gradient_z_k_per_m])
         }
         MemberStrain {

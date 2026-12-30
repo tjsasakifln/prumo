@@ -270,6 +270,8 @@ pub struct FireInput {
     /// Local axis along the depth of `slab`.
     pub axis: SectionAxis,
     pub slab: Slab,
+    /// Strain per kelvin of the exposed members.
+    pub thermal_expansion_per_k: Coefficient,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hot_properties: Vec<HotProperty>,
     /// Exceptional rule and, for comparison, the normal one.
@@ -770,6 +772,10 @@ impl CheckInput {
                     "regra",
                 )?;
                 none(c.slab.error().map(|e| e.message))?;
+                none(
+                    c.thermal_expansion_per_k
+                        .error("dilatação térmica", 0.0, 1.0e-3),
+                )?;
                 none(
                     c.required_time_min
                         .as_ref()

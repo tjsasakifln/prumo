@@ -660,7 +660,12 @@ impl<'a> Section<'a> {
     }
 
     /// Resistance with axial force `n` in one bending direction.
-    fn at_axial(&self, angle: f64, n: f64, scale: f64) -> (Forces, StrainPlane, FailureMode, usize) {
+    fn at_axial(
+        &self,
+        angle: f64,
+        n: f64,
+        scale: f64,
+    ) -> (Forces, StrainPlane, FailureMode, usize) {
         let tolerance = SECTION_TOLERANCE * scale;
         let value = |t: f64| self.internal(&self.ultimate(angle, t).0).n - n;
         // The axial force falls along `t`; breakpoints split the smooth parts.
@@ -680,9 +685,17 @@ impl<'a> Section<'a> {
         }
         let mut found = if fa.abs() <= tolerance { a } else { b };
         let mut side = 0;
-        while count < MAX_ITERATIONS && fa.abs() > tolerance && fb.abs() > tolerance && b - a > 1.0e-15 {
+        while count < MAX_ITERATIONS
+            && fa.abs() > tolerance
+            && fb.abs() > tolerance
+            && b - a > 1.0e-15
+        {
             // Every fourth step halves the interval: it always converges.
-            let m = if count % 4 == 0 { (a + b) / 2.0 } else { (a * fb - b * fa) / (fb - fa) };
+            let m = if count % 4 == 0 {
+                (a + b) / 2.0
+            } else {
+                (a * fb - b * fa) / (fb - fa)
+            };
             let f = value(m);
             count += 1;
             found = m;
