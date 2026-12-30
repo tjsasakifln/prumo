@@ -369,7 +369,7 @@ impl GustDefinition {
 /// Davenport peak factor of a Gaussian process with mean rate `rate` (Hz).
 pub fn peak_factor(rate: f64, duration: f64) -> f64 {
     let a = (2.0 * (rate * duration).max(std::f64::consts::E).ln()).sqrt();
-    a + 0.577_215_664_901_532_9 / a
+    a + std::f64::consts::EULER_GAMMA / a
 }
 
 #[cfg(test)]

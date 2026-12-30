@@ -378,19 +378,19 @@ impl WindDefinition {
         if !text(&self.name, 200) {
             return bad("informe o nome".into());
         }
-        for e in [
-            self.basic_speed
-                .error("velocidade básica (m/s)", 0.1, 150.0),
-            self.air_density_kg_per_m3
-                .error("massa específica do ar (kg/m³)", 0.5, 2.0),
-        ]
-        .into_iter()
-        .flatten()
-        .chain(
-            self.factors
-                .iter()
-                .filter_map(|f| f.coefficient.error(&f.name, 0.01, 10.0)),
-        ) {
+        let error = self
+            .basic_speed
+            .error("velocidade básica (m/s)", 0.1, 150.0)
+            .or_else(|| {
+                self.air_density_kg_per_m3
+                    .error("massa específica do ar (kg/m³)", 0.5, 2.0)
+            })
+            .or_else(|| {
+                self.factors
+                    .iter()
+                    .find_map(|f| f.coefficient.error(&f.name, 0.01, 10.0))
+            });
+        if let Some(e) = error {
             return bad(e);
         }
         if self.factors.iter().any(|f| !text(&f.name, 200)) {

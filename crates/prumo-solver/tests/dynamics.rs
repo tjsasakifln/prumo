@@ -80,6 +80,7 @@ fn history(excitation: Excitation, signal: Signal, step_s: f64, duration_s: f64)
         id: "h".into(),
         excitation,
         signal,
+        simultaneous: vec![],
         step_s,
         duration_s,
         monitor: vec!["topo".into()],
@@ -535,4 +536,75 @@ fn altered_answers_are_refused_by_the_client() {
     let mut missing = honest.clone();
     missing.dynamic = None;
     assert!(check(&missing).is_err());
+}
+
+/// Forças medidas em dois pontos agem juntas: a resposta conjunta é a soma
+/// das respostas isoladas em cada instante, e casos repetidos são recusados.
+#[test]
+fn simultaneous_histories_add_at_every_instant() {
+    let mut data = mast(INERTIA);
+    data.load_cases.push(case(
+        "outro",
+        vec![nodal("topo", [200.0, 900.0, 0.0], [0.0; 3])],
+    ));
+    let period = 2.0 * PI * (MASS * L.powi(3) / (3.0 * E * INERTIA)).sqrt();
+    let step = period / 40.0;
+    let first = Signal::Points {
+        points: vec![[0.0, 0.0], [10.0 * step, 1.0], [30.0 * step, -0.5]],
+    };
+    let second = Signal::Harmonic {
+        amplitude: 0.7,
+        angular_frequency_rad_per_s: 3.0 / period,
+        phase_rad: 0.4,
+    };
+    let load = |c: &str| Excitation::LoadCase { case: c.into() };
+    let request = |id: &str, e, s, simultaneous| HistoryRequest {
+        id: id.into(),
+        simultaneous,
+        monitor: vec!["topo".into()],
+        ..history(e, s, step, 120.0 * step)
+    };
+    let both = vec![CaseSignal {
+        case: "outro".into(),
+        signal: second.clone(),
+    }];
+    data.settings.dynamic = Some(DynamicSettings {
+        damping: Damping::Uniform {
+            ratio: 0.03,
+            origin: origin(),
+        },
+        spectra: vec![],
+        histories: vec![
+            request("a", load("vento"), first.clone(), vec![]),
+            request("b", load("outro"), second.clone(), vec![]),
+            request("juntas", load("vento"), first.clone(), both.clone()),
+        ],
+    });
+    let report = analyse(&data).dynamic.unwrap();
+    let [a, b, c] = [0, 1, 2].map(|k| &report.histories[k].monitored[0]);
+    let mut largest = 0.0_f64;
+    for k in 0..a.displacement.len() {
+        for d in 0..2 {
+            let sum = a.displacement[k][d] + b.displacement[k][d];
+            largest = largest.max(sum.abs());
+            assert!((c.displacement[k][d] - sum).abs() < 1e-9 * 0.1);
+            let sum = a.acceleration[k][d] + b.acceleration[k][d];
+            assert!((c.acceleration[k][d] - sum).abs() < 1e-9 * 10.0);
+        }
+    }
+    assert!(largest > 1e-4);
+    let repeated = CaseSignal {
+        case: "vento".into(),
+        signal: second,
+    };
+    data.settings.dynamic.as_mut().unwrap().histories =
+        vec![request("r", load("vento"), first, vec![repeated])];
+    let refused = analyse(&data);
+    assert!(refused.dynamic.is_none());
+    assert!(
+        refused
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "history_case_repeated")
+    );
 }

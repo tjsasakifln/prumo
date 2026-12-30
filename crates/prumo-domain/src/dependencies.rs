@@ -36,6 +36,9 @@ pub enum SourceKind {
     Layout,
     AnalyticalRegion,
     MechanicalHypothesis,
+    /// Declared actions, rules, stages, wind and seismic data (PRU-030 to
+    /// PRU-035); under the identity of the project, their scope and order.
+    DesignBasis,
     ParametricSet,
     ReviewAcknowledgement,
     DrawingReference,

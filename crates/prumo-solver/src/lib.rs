@@ -42,8 +42,8 @@ pub use analysis::{
 pub use contract::*;
 pub use coupling::*;
 pub use dynamics::{
-    Damping, DirectionSpectrum, DirectionalCombination, DynamicReport, DynamicSettings, Excitation,
-    HistoryRequest, ModalCombination, Signal, SpectrumRequest,
+    CaseSignal, Damping, DirectionSpectrum, DirectionalCombination, DynamicReport, DynamicSettings,
+    Excitation, HistoryRequest, ModalCombination, Signal, SpectrumRequest,
 };
 pub use modal_contract::*;
 pub use nonlinear::contract::*;

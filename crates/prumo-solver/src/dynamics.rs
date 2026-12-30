@@ -136,10 +136,22 @@ pub enum Signal {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct CaseSignal {
+    pub case: String,
+    pub signal: Signal,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct HistoryRequest {
     pub id: String,
     pub excitation: Excitation,
     pub signal: Signal,
+    /// Other load cases acting at the same time, each with its own signal
+    /// (correlated loads, such as measured wind forces). Only with a load case
+    /// excitation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub simultaneous: Vec<CaseSignal>,
     pub step_s: f64,
     pub duration_s: f64,
     /// Nodes whose whole history is returned.
@@ -207,7 +219,7 @@ impl UnitResponse {
             .copied()
             .collect()
     }
-    fn from_flat(&self, values: &[f64]) -> Self {
+    fn unflatten(&self, values: &[f64]) -> Self {
         let mut rows = values
             .chunks(6)
             .map(|c| std::array::from_fn::<f64, 6, _>(|k| c[k]));
@@ -246,6 +258,8 @@ pub struct SpectrumResult {
     pub directional_combination: DirectionalCombination,
     /// Largest probable absolute values, component by component.
     pub envelope: UnitResponse,
+    /// Combined sum of the reactions along X, Y, Z (N).
+    pub base_force_n: [f64; 3],
     /// Always false: the values have no sign, do not occur at the same time
     /// and must not be combined as concurrent forces.
     pub concurrent: bool,
@@ -455,7 +469,49 @@ fn validate_history(input: &AnalysisInput, r: &HistoryRequest) -> Result<(), Dyn
             format!("Histórico '{}': a duração não é múltipla do passo.", r.id),
         );
     }
-    match &r.signal {
+    validate_signal(r, &r.signal)?;
+    if let Excitation::LoadCase { case } = &r.excitation {
+        validate_case(input, r, case)?;
+        let mut cases = std::collections::BTreeSet::from([case]);
+        for other in &r.simultaneous {
+            validate_signal(r, &other.signal)?;
+            validate_case(input, r, &other.case)?;
+            if !cases.insert(&other.case) {
+                return refused(
+                    "history_case_repeated",
+                    format!("Histórico '{}': caso '{}' repetido.", r.id, other.case),
+                );
+            }
+        }
+    } else if !r.simultaneous.is_empty() {
+        return refused(
+            "history_simultaneous_requires_load_case",
+            format!(
+                "Histórico '{}': sinais simultâneos só com excitação por caso de carga.",
+                r.id
+            ),
+        );
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    if let Some(node) = r
+        .monitor
+        .iter()
+        .find(|n| !input.nodes.iter().any(|m| m.id == **n) || !seen.insert(*n))
+    {
+        return refused(
+            "monitored_node_invalid",
+            format!(
+                "Histórico '{}': nó acompanhado '{node}' inexistente ou repetido.",
+                r.id
+            ),
+        );
+    }
+    Ok(())
+}
+
+fn validate_signal(r: &HistoryRequest, signal: &Signal) -> Result<(), DynamicError> {
+    let positive = |v: f64| v.is_finite() && v > 0.0;
+    match signal {
         Signal::Points { points } => {
             if points.len() < 2
                 || points.len() > MAX_SIGNAL_POINTS
@@ -502,34 +558,26 @@ fn validate_history(input: &AnalysisInput, r: &HistoryRequest) -> Result<(), Dyn
             }
         }
     }
-    if let Excitation::LoadCase { case } = &r.excitation {
-        let Some(case) = input.load_cases.iter().find(|c| c.id == *case) else {
-            return refused(
-                "history_case_unknown",
-                format!("Histórico '{}': o caso '{case}' não existe.", r.id),
-            );
-        };
-        if case.loads.is_empty() || !case.loads.iter().all(|l| matches!(l, Load::Nodal { .. })) {
-            return refused(
-                "history_case_requires_nodal_loads",
-                format!(
-                    "Histórico '{}': o caso '{}' precisa ter só forças e binários nodais; carga no vão, térmica ou recalque variando no tempo não são recuperados por modos.",
-                    r.id, case.id
-                ),
-            );
-        }
-    }
-    let mut seen = std::collections::BTreeSet::new();
-    if let Some(node) = r
-        .monitor
-        .iter()
-        .find(|n| !input.nodes.iter().any(|m| m.id == **n) || !seen.insert(*n))
-    {
+    Ok(())
+}
+
+fn validate_case(
+    input: &AnalysisInput,
+    r: &HistoryRequest,
+    case: &str,
+) -> Result<(), DynamicError> {
+    let Some(case) = input.load_cases.iter().find(|c| c.id == case) else {
         return refused(
-            "monitored_node_invalid",
+            "history_case_unknown",
+            format!("Histórico '{}': o caso '{case}' não existe.", r.id),
+        );
+    };
+    if case.loads.is_empty() || !case.loads.iter().all(|l| matches!(l, Load::Nodal { .. })) {
+        return refused(
+            "history_case_requires_nodal_loads",
             format!(
-                "Histórico '{}': nó acompanhado '{node}' inexistente ou repetido.",
-                r.id
+                "Histórico '{}': o caso '{}' precisa ter só forças e binários nodais; carga no vão, térmica ou recalque variando no tempo não são recuperados por modos.",
+                r.id, case.id
             ),
         );
     }
@@ -678,18 +726,24 @@ pub fn solve(
     }
     let mut histories = Vec::new();
     for r in &s.histories {
-        let case = match &r.excitation {
-            Excitation::LoadCase { case } => input.load_cases.iter().position(|c| c.id == *case),
-            Excitation::BaseAcceleration { .. } => None,
+        let cases: Vec<(&str, &Signal)> = match &r.excitation {
+            Excitation::LoadCase { case } => std::iter::once((case.as_str(), &r.signal))
+                .chain(r.simultaneous.iter().map(|o| (o.case.as_str(), &o.signal)))
+                .collect(),
+            Excitation::BaseAcceleration { .. } => vec![],
         };
-        let load = case.map(|c| {
-            let projections: Vec<f64> = modes
-                .iter()
-                .map(|m| modal_load(&input.load_cases[c], m))
-                .collect();
-            (&statics[c], projections)
-        });
-        histories.push(history(input, r, modes, &ratios, &units, load, cancel)?);
+        let loads = cases
+            .into_iter()
+            .filter_map(|(case, signal)| {
+                let c = input.load_cases.iter().position(|x| x.id == case)?;
+                let projections = modes
+                    .iter()
+                    .map(|m| modal_load(&input.load_cases[c], m))
+                    .collect();
+                Some((&statics[c], signal, projections))
+            })
+            .collect();
+        histories.push(history(input, r, modes, &ratios, &units, loads, cancel)?);
     }
     Ok(DynamicReport {
         method: METHOD.into(),
@@ -728,8 +782,16 @@ fn spectrum(
             ),
         );
     }
-    let flat: Vec<Vec<f64>> = units.iter().map(UnitResponse::flat).collect();
-    let size = units.first().map_or(0, UnitResponse::components);
+    // The three sums of reactions follow the components of the response.
+    let flat: Vec<Vec<f64>> = units
+        .iter()
+        .map(|u| {
+            let mut v = u.flat();
+            v.extend((0..3).map(|d| u.reactions.iter().map(|r| r[d]).sum::<f64>()));
+            v
+        })
+        .collect();
+    let size = units.first().map_or(0, UnitResponse::components) + 3;
     let mut table = Vec::new();
     let mut by_direction = Vec::new();
     for s in &r.spectra {
@@ -801,12 +863,13 @@ fn spectrum(
         directional_combination: r.directional_combination,
         envelope: units
             .first()
-            .map(|u| u.from_flat(&envelope))
+            .map(|u| u.unflatten(&envelope[..size - 3]))
             .unwrap_or(UnitResponse {
                 displacements: vec![],
                 reactions: vec![],
                 member_ends: vec![],
             }),
+        base_force_n: std::array::from_fn(|d| envelope[size - 3 + d]),
         concurrent: false,
     })
 }
@@ -843,7 +906,7 @@ fn history(
     modes: &[ModalMode],
     ratios: &[f64],
     units: &[UnitResponse],
-    load: Option<(&CaseResult, Vec<f64>)>,
+    loads: Vec<(&CaseResult, &Signal, Vec<f64>)>,
     cancel: &AtomicBool,
 ) -> Result<HistoryResult, DynamicError> {
     let steps = (r.duration_s / r.step_s).round() as usize;
@@ -851,12 +914,14 @@ fn history(
         .iter()
         .map(|m| m.period_s)
         .fold(f64::INFINITY, f64::min);
-    if let Signal::Harmonic {
-        angular_frequency_rad_per_s,
-        ..
-    } = r.signal
-    {
-        shortest = shortest.min(2.0 * std::f64::consts::PI / angular_frequency_rad_per_s);
+    for signal in std::iter::once(&r.signal).chain(r.simultaneous.iter().map(|o| &o.signal)) {
+        if let Signal::Harmonic {
+            angular_frequency_rad_per_s,
+            ..
+        } = signal
+        {
+            shortest = shortest.min(2.0 * std::f64::consts::PI / angular_frequency_rad_per_s);
+        }
     }
     if r.step_s > shortest / STEPS_PER_PERIOD * (1.0 + GRID_TOLERANCE) {
         return refused(
@@ -870,7 +935,7 @@ fn history(
         );
     }
     let size = units.first().map_or(0, UnitResponse::components);
-    let products = steps as u64 * modes.len() as u64 * size as u64;
+    let products = steps as u64 * (modes.len() + loads.len()) as u64 * size as u64;
     if products > MAX_HISTORY_PRODUCTS {
         return refused(
             "history_size_limit",
@@ -881,34 +946,40 @@ fn history(
         );
     }
     let flat: Vec<Vec<f64>> = units.iter().map(UnitResponse::flat).collect();
-    let signal = signal_values(&r.signal, r.step_s, steps);
-    let (direction, participation): (Option<usize>, Vec<f64>) = match (&r.excitation, &load) {
-        (Excitation::BaseAcceleration { direction }, _) => (
-            Some(direction.index()),
-            modes
-                .iter()
-                .map(|m| -m.participation_factor[direction.index()])
-                .collect(),
-        ),
-        (_, Some((_, p))) => (None, p.clone()),
-        _ => (None, vec![0.0; modes.len()]),
+    let direction = match &r.excitation {
+        Excitation::BaseAcceleration { direction } => Some(direction.index()),
+        Excitation::LoadCase { .. } => None,
+    };
+    // Each drive: signal, modal forces per unit of signal and the static
+    // correction, the static response minus its projection on the modes.
+    let drives: Vec<(Vec<f64>, Vec<f64>, Option<Vec<f64>>)> = match direction {
+        Some(d) => vec![(
+            signal_values(&r.signal, r.step_s, steps),
+            modes.iter().map(|m| -m.participation_factor[d]).collect(),
+            None,
+        )],
+        None => loads
+            .into_iter()
+            .map(|(case, signal, p)| {
+                let mut rest = UnitResponse::from_case(case).flat();
+                for ((m, unit), p) in modes.iter().zip(&flat).zip(&p) {
+                    let q = p / m.eigenvalue_rad2_per_s2;
+                    for (v, u) in rest.iter_mut().zip(unit) {
+                        *v -= q * u;
+                    }
+                }
+                (signal_values(signal, r.step_s, steps), p, Some(rest))
+            })
+            .collect(),
+    };
+    let modal_force = |mode: usize, step: usize| -> f64 {
+        drives.iter().map(|(s, p, _)| p[mode] * s[step]).sum()
     };
     let oscillators: Vec<Oscillator> = modes
         .iter()
         .zip(ratios)
         .map(|(m, x)| Oscillator::new(m.angular_frequency_rad_per_s, *x, r.step_s))
         .collect();
-    // Static correction: static response minus its projection on the modes.
-    let residual: Option<Vec<f64>> = load.map(|(case, p)| {
-        let mut rest = UnitResponse::from_case(case).flat();
-        for ((m, unit), p) in modes.iter().zip(&flat).zip(&p) {
-            let q = p / m.eigenvalue_rad2_per_s2;
-            for (v, u) in rest.iter_mut().zip(unit) {
-                *v -= q * u;
-            }
-        }
-        rest
-    });
     let node_count = units.first().map_or(0, |u| u.displacements.len());
     let reaction_count = units.first().map_or(0, |u| u.reactions.len());
     let members_at = 6 * (node_count + reaction_count);
@@ -934,23 +1005,21 @@ fn history(
     let mut largest = vec![Extreme::default(); size - members_at];
     let mut concurrent = vec![[[0.0; 6]; 2]; size - members_at];
     let mut base_force = [Extreme::default(); 3];
-    for (k, &value) in signal.iter().enumerate() {
+    for k in 0..=steps {
         if k % 64 == 0 && cancel.load(Ordering::Acquire) {
             return Err(DynamicError::Cancelled);
         }
         if k > 0 {
-            for ((q, o), g) in state.iter_mut().zip(&oscillators).zip(&participation) {
-                *q = o.advance(*q, g * signal[k - 1], g * value);
+            for (m, (q, o)) in state.iter_mut().zip(&oscillators).enumerate() {
+                *q = o.advance(*q, modal_force(m, k - 1), modal_force(m, k));
             }
         }
         let time_s = k as f64 * r.step_s;
-        match &residual {
-            Some(rest) => {
-                for (x, s) in response.iter_mut().zip(rest) {
-                    *x = s * value;
-                }
+        response.fill(0.0);
+        for (signal, _, rest) in &drives {
+            for (x, s) in response.iter_mut().zip(rest.iter().flatten()) {
+                *x += s * signal[k];
             }
-            None => response.fill(0.0),
         }
         for (q, unit) in state.iter().zip(&flat) {
             for (x, u) in response.iter_mut().zip(unit) {
@@ -989,11 +1058,16 @@ fn history(
                 let relative: f64 = state
                     .iter()
                     .zip(&oscillators)
-                    .zip(&participation)
                     .zip(&flat)
-                    .map(|(((q, o), g), u)| o.acceleration(*q, g * value) * u[6 * node + j])
+                    .enumerate()
+                    .map(|(m, ((q, o), u))| o.acceleration(*q, modal_force(m, k)) * u[6 * node + j])
                     .sum();
-                relative + if direction == Some(j) { value } else { 0.0 }
+                relative
+                    + if direction == Some(j) {
+                        drives[0].0[k]
+                    } else {
+                        0.0
+                    }
             }));
         }
     }
@@ -1002,7 +1076,7 @@ fn history(
         step_s: r.step_s,
         steps,
         duration_s: r.duration_s,
-        static_correction: residual.is_some(),
+        static_correction: direction.is_none(),
         nodes: input
             .nodes
             .iter()
