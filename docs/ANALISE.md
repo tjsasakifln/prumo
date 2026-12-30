@@ -175,13 +175,31 @@ O motor recusa ainda barras só tração, só compressão e cabos (`nonlinear_me
 - Limites verificados antes de alocar: modos, iterações, subelementos, fontes de massa, memória do subespaço e da transformação dos vínculos; cancelamento consultado na iteração e na contagem de Sturm.
 - O cliente do processo isolado reconstrói K e M a partir da entrada e, para cada modo devolvido, confere quociente de Rayleigh, resíduo, ordem, multiplicidade, ortonormalidade em M, frequência, período, participação e massa efetiva recalculadas, soma das massas efetivas não acima da mobilizada, tabela de participação, livro-razão contra as massas declaradas e a contagem de Sturm; compara os valores declarados de razão de participação, resíduo relativo e deslocamento de Sturm com os recalculados, não só sua presença. A reconferência respeita o cancelamento, o prazo e o orçamento de memória do processo (conferido antes de alocar). Um estado bloqueado com valores é recusado. Usa o mesmo código de montagem do motor: não é implementação independente.
 
+## Resposta dinâmica (PRU-029)
+
+- Campo `dynamic` da análise, junto de `modal`: amortecimento com origem, espectros e históricos. Sem o critério de participação atendido não há resposta.
+- Espectro linear entre pontos e nunca extrapolado. SRSS é recusado quando a razão de frequências passa de 0,9. O envelope não tem sinal nem simultaneidade.
+- Histórico com passo de até um décimo do menor período. Casos de carga têm correção estática e podem agir juntos, cada um com o seu sinal (`simultaneous`).
+- No serviço, o caso aceito em `prumo.analysis.run` é `acoes`.
+
+## Bases de cálculo (PRU-030 a PRU-035)
+
+- Dados gravados no projeto por `edit_design_basis`, em SI e nos eixos de engenharia. **O Prumo não fornece coeficiente, mapa ou limite normativo**: cada valor traz norma, edição, item, condição e quem informou.
+- `prumo.design.run` e o painel "Bases de cálculo" usam `ProjectService::run_design`. As cargas vêm das ações cadastradas; em `base.loads` só `tributary_surfaces` é aceito.
+- Ações: um caso por ação, até 60. Bloqueiam: `action_not_confirmed`, `action_without_loads`, `required_action_missing`, `self_weight_duplicated`, `self_weight_manual_and_automatic`, `nodal_action_unassigned`, `nodal_action_duplicated` e `wind_actions_not_exclusive`.
+- Combinações: enumeração completa até 20 000 por regra ou busca otimizada, com os mesmos extremos em resposta linear. Em segunda ordem, até 60 combinações por regra, cada uma resolvida do início.
+- Etapas: até 64 etapas e 400 incrementos. Fluência J(t, t′) = 1/E(t′) + φ∞·β(t′)·g(t − t′)/E_ref. Cascas, segunda ordem e contato são recusados.
+- Vento: V(z) = V0·fatores·perfil(z), q = ½ρV², pressão líquida q·(Cpe − Cpi) contra a normal externa. O perfil não é extrapolado.
+- Túnel: formato `prumo-tunel-1`, com cabeçalho `# chave: valor` (escalas de protótipo sobre modelo, eixos, unidades, autoria e resultante média do relatório em escala real) e colunas `time,<canal>.fx` a `<canal>.mz`.
+- Sismo: massa declarada dos pavimentos até 5 % da massa modal, critério do Prumo. Método fora dos limites declarados é recusado.
+
 ## Limites conhecidos
 
-- Combinações e ações térmicas do modelo ainda não são traduzidas, embora o motor as aceite pelo contrato. Os casos de ação persistidos chegam com a PRU-031.
+- `prumo.analysis.run` continua restrita ao caso `acoes` e às cargas do pedido; ações persistidas, térmicas e combinações usam `prumo.design.run`.
 - Área tributária só em lajes convexas sem aberturas com todas as bordas apoiadas; lajes em L ou com aberturas devem ser modeladas como casca. Peso próprio de barra de seção variável é recusado. A região do nó entre barras (viga-pilar, viga-viga) só é excluída quando há trecho rígido declarado; sem ele o volume comum entre barras é contado por ambas.
-- Sem resposta dinâmica no tempo ou espectral (só modos próprios, PRU-028), sem empenamento. Segunda ordem geométrica só para barras, sem vínculos multiponto nem cascas, sem flexo-torção e sem controle por comprimento de arco (PRU-026); sem livro de balanço na configuração deformada. A não linearidade física (PRU-027) cobre barras por fibras e molas sob ações nodais; cascas, vínculos multiponto, ações transferidas da PRU-025 e leis normativas transcritas não estão disponíveis nela.
+- Resposta dinâmica só linear, sobre os modos (PRU-029). Sem empenamento. Segunda ordem geométrica só para barras, sem vínculos multiponto nem cascas, sem flexo-torção e sem controle por comprimento de arco (PRU-026); sem livro de balanço na configuração deformada. A não linearidade física (PRU-027) cobre barras por fibras e molas sob ações nodais; cascas, vínculos multiponto, ações transferidas da PRU-025 e leis normativas transcritas não estão disponíveis nela.
 - As não linearidades geométrica e física ainda não são combinadas: uma entrada com as duas é recusada com `combined_nonlinearity_not_qualified`.
 - Cascas: a ligação pilar-laje por um único nó continua o padrão e é singular (rotação sob momento concentrado). A ligação pela seção (PRU-024) é opcional e explícita; os cantos da região rígida continuam pontos singulares, e momentos junto à face do pilar não são valores de dimensionamento.
-- Diafragma rígido só no plano XY global; o centro de massa informado não acompanha transformações do modelo; padrões e cópias não copiam diafragmas e equações. As ações de superfície entram pela interface `loads` (PRU-025), ainda não persistidas no domínio; regiões de espessura, lajes nervuradas e bordas apoiadas em vigas são recusadas com código. A recuperação SPR no contorno não foi implementada; o momento de borda engastada converge devagar (ver evidências).
+- Diafragma rígido só no plano XY global; o centro de massa informado não acompanha transformações do modelo; padrões e cópias não copiam diafragmas e equações. As ações de superfície entram pela interface `loads` (PRU-025) ou pelas bases de cálculo (PRU-031); regiões de espessura, lajes nervuradas e bordas apoiadas em vigas são recusadas com código. A recuperação SPR no contorno não foi implementada; o momento de borda engastada converge devagar (ver evidências).
 - O resultado completo não é persistido no projeto; apenas o resumo com hash.
 - Contraprovas automatizadas não substituem revisão por profissional habilitado.
