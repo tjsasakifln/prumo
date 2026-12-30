@@ -243,6 +243,26 @@ pub fn source_index_unchecked(
     let mut metadata_extensions = project.extensions.clone();
     metadata_extensions.remove(crate::catalogue::CATALOGUE_KEY);
     metadata_extensions.remove(crate::layout::LAYOUT_KEY);
+    metadata_extensions.remove(crate::mechanics::MECHANICS_KEY);
+    metadata_extensions.remove(crate::patterns::PATTERNS_KEY);
+    metadata_extensions.remove(crate::review::REVIEW_KEY);
+    for (id, value) in crate::patterns::active_values(project)? {
+        add(&mut index, SourceKind::ParametricSet, id, &value)?;
+    }
+    for (id, value) in crate::review::active_values(project)? {
+        add(&mut index, SourceKind::ReviewAcknowledgement, id, &value)?;
+    }
+    metadata_extensions.remove(crate::references::REFERENCES_KEY);
+    for (id, value) in crate::references::active_values(project)? {
+        add(&mut index, SourceKind::DrawingReference, id, &value)?;
+    }
+    metadata_extensions.remove(crate::ifc_import::IFC_KEY);
+    for (id, value) in crate::ifc_import::active_values(project)? {
+        add(&mut index, SourceKind::IfcReference, id, &value)?;
+    }
+    for (id, value) in crate::mechanics::active_values(project)? {
+        add(&mut index, SourceKind::MechanicalHypothesis, id, &value)?;
+    }
     for (id, value) in crate::layout::active_values(project)? {
         add(&mut index, SourceKind::Layout, id, &value)?;
     }
@@ -332,6 +352,24 @@ pub fn source_index_unchecked(
     let layout_ids: Vec<_> = crate::layout::active_values(project)?.into_keys().collect();
     if !layout_ids.is_empty() {
         membership.insert("layout", layout_ids);
+    }
+    let mechanics_ids: Vec<_> = crate::mechanics::active_values(project)?
+        .into_keys()
+        .collect();
+    if !mechanics_ids.is_empty() {
+        membership.insert("mechanics", mechanics_ids);
+    }
+    let reference_ids: Vec<_> = crate::references::active_values(project)?
+        .into_keys()
+        .collect();
+    if !reference_ids.is_empty() {
+        membership.insert("references", reference_ids);
+    }
+    let ifc_ids: Vec<_> = crate::ifc_import::active_values(project)?
+        .into_keys()
+        .collect();
+    if !ifc_ids.is_empty() {
+        membership.insert("ifc_references", ifc_ids);
     }
     let region_ids: Vec<_> = crate::surfaces::analytical_region_ids(project)?
         .into_iter()

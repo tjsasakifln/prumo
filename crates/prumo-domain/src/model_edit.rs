@@ -108,6 +108,11 @@ fn active_values(project: &Project) -> Result<BTreeMap<Uuid, serde_json::Value>,
     values.extend(crate::layout::active_values(project)?);
     values.extend(crate::surfaces::active_values(project)?);
     values.extend(crate::assemblies::active_values(project)?);
+    values.extend(crate::mechanics::active_values(project)?);
+    values.extend(crate::patterns::active_values(project)?);
+    values.extend(crate::review::active_values(project)?);
+    values.extend(crate::references::active_values(project)?);
+    values.extend(crate::ifc_import::active_values(project)?);
     for (id, versions) in crate::catalogue::project_catalogue(project)?.entries {
         if let Some(version) = versions.last() {
             values.insert(
@@ -176,6 +181,21 @@ fn edit_inner(
         }
         ModelEdit::EditAssemblies { command } => {
             crate::assemblies::apply(project, command, actor, revision)?;
+        }
+        ModelEdit::EditMechanics { command } => {
+            crate::mechanics::apply(project, command, actor, revision)?;
+        }
+        ModelEdit::EditPatterns { command } => {
+            crate::patterns::apply(project, command, actor, revision)?;
+        }
+        ModelEdit::EditReview { command } => {
+            crate::review::apply(project, command, actor, revision)?;
+        }
+        ModelEdit::EditReferences { command } => {
+            crate::references::apply(project, command, actor, revision)?;
+        }
+        ModelEdit::EditIfc { command } => {
+            crate::ifc_import::apply(project, command, actor, revision)?;
         }
         ModelEdit::PutCatalogEntry { entry } => {
             crate::catalogue::put_entry(project, entry, actor, revision)?;
@@ -664,7 +684,7 @@ fn transform_loads(
             action.couple = Moment3::from_si(array(rotation * Vector3::from(action.couple.si())))?;
         }
     }
-    Ok(())
+    crate::mechanics::transform(project, nodes, rotation)
 }
 
 fn move_selected(

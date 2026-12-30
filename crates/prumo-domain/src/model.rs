@@ -178,6 +178,21 @@ pub enum ModelEdit {
     EditAssemblies {
         command: crate::assemblies::AssemblyEdit,
     },
+    EditMechanics {
+        command: crate::mechanics::MechanicsEdit,
+    },
+    EditPatterns {
+        command: crate::patterns::PatternEdit,
+    },
+    EditReview {
+        command: crate::review::ReviewEdit,
+    },
+    EditReferences {
+        command: crate::references::ReferenceEdit,
+    },
+    EditIfc {
+        command: crate::ifc_import::IfcEdit,
+    },
     PutCatalogEntry {
         entry: crate::catalogue::CatalogEntry,
     },

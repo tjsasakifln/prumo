@@ -83,6 +83,16 @@ impl TraceView {
                         ui.label(format!("{physical_objects} peças, {visual_objects} somente visuais, {analytical_members} barras, {materials} materiais e {actions} ações."));
                         ui.label(format!("{networks} redes, {connections} conexões explícitas. Comprimento total: {total_length_m:.6} m."));
                     }
+                    InspectionPayload::LinearAnalysis {status,engine,engine_version,load_cases,nodes,members,free_dofs,diagnostics,max_equilibrium_error,condition_estimate,result_sha256,..}=>{
+                        ui.label(format!("Análise linear ({status}) por {engine} {engine_version}: {nodes} nós, {members} barras, {free_dofs} graus livres, {load_cases} caso(s), {diagnostics} diagnóstico(s)."));
+                        ui.label(format!("Equilíbrio relativo: {} | condicionamento: {}",max_equilibrium_error.map_or_else(||"não aplicável".into(),|e|format!("{e:.2e}")),condition_estimate.map_or_else(||"não calculado".into(),|c|format!("{c:.3e}"))));
+                        ui.small(format!("Resultado SHA-256 {result_sha256}. Sem dimensionamento nem liberação de engenharia."));
+                    }
+                    InspectionPayload::PhysicalNonlinearAnalysis(summary)=>{
+                        ui.label(format!("Análise não linear física ({}) por {} {}: {} caminho(s), {} etapa(s), {} estudo(s) de seção, {} graus livres.",summary.status,summary.engine,summary.engine_version,summary.paths,summary.stages,summary.section_studies,summary.free_dofs));
+                        ui.label(format!("Tolerâncias: força {:.1e}, deslocamento {:.1e}, energia {:.1e}. {}",summary.force_tolerance,summary.displacement_tolerance,summary.energy_tolerance,if summary.path_dependent {"Depende do caminho de carga."} else {"Sem dependência de caminho."}));
+                        ui.small(format!("Hipóteses SHA-256 {} | resultado SHA-256 {}. Sem dimensionamento nem liberação de engenharia.",summary.hypotheses_sha256,summary.result_sha256));
+                    }
                     InspectionPayload::ExternalEvidence {artifact_sha256,media_type}=>{ui.label(format!("Referência externa: {media_type}, SHA-256 {artifact_sha256}"));}
                 }
                 ui.small(format!("Produtor: {} | entrada da revisão {} | resultado {}",result.producer,result.input_revision,result.id));

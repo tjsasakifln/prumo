@@ -4,12 +4,30 @@
 
 pub use prumo_domain::Command;
 pub mod access;
+pub mod analysis;
 mod authoring;
-pub use authoring::WebViewExport;
+mod deductions;
+pub mod ledger;
+pub mod loads;
+pub mod shells;
+pub use authoring::{WebViewExport, read_regular_host_file, reference_import_from_host_file};
 mod modeling;
+pub mod nonlinear;
+pub use nonlinear::{
+    ActionFactor, LastNonlinearAnalysis, NonlinearAnalysisOptions, NonlinearAnalysisReport,
+    PathRequest, SectionStudyRequest, StageControlRequest, StageRequest,
+};
 mod storage;
 mod transactions;
 pub use access::{AccessScope, ProjectGrant, ScopedModelView};
+pub use analysis::{
+    ActionsAsMass, LastLinearAnalysis, LinearAnalysisOptions, LinearAnalysisReport,
+    MAX_MEMBER_STATES, MemberStateBehavior, MemberStateHypothesis, ModalNodalMass, ModalOptions,
+    SubstructureRequest, Translation, TranslationIssue,
+};
+pub use shells::{
+    MeshStudyReport, SectionLinkSummary, SupportConnection, SurfaceMeshOptions, SurfaceMeshSummary,
+};
 #[cfg(test)]
 mod storage_fault_tests;
 use prumo_domain::canonical::ModelSnapshot;
@@ -51,6 +69,11 @@ pub struct ProjectService {
     project_binding: Arc<OnceLock<Uuid>>,
     write_basis: Option<(Uuid, String)>,
     view_state: Arc<Mutex<prumo_domain::view::ViewState>>,
+    solver_worker: Option<PathBuf>,
+    solver_limits: prumo_solver::process::WorkerLimits,
+    last_analysis: Arc<Mutex<Option<analysis::LinearAnalysisReport>>>,
+    last_nonlinear: Arc<Mutex<Option<nonlinear::NonlinearAnalysisReport>>>,
+    last_study: Arc<Mutex<Option<shells::MeshStudyReport>>>,
     #[cfg(test)]
     fault: Option<storage::SavePhase>,
 }
@@ -164,6 +187,11 @@ impl ProjectService {
             project_binding: Arc::new(OnceLock::new()),
             write_basis: None,
             view_state: Arc::new(Mutex::new(prumo_domain::view::ViewState::default())),
+            solver_worker: None,
+            solver_limits: prumo_solver::process::WorkerLimits::default(),
+            last_analysis: Arc::new(Mutex::new(None)),
+            last_nonlinear: Arc::new(Mutex::new(None)),
+            last_study: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             fault: None,
         })
@@ -556,6 +584,8 @@ pub enum AppError {
     RecoveryRequired,
     #[error("{0}")]
     Component(#[from] prumo_components::process::ProcessError),
+    #[error("{0}")]
+    Analysis(prumo_solver::process::WorkerError),
     #[error("O pacote normativo mudou. Atualize a consulta e confira a versão antes de confirmar.")]
     PackageConflict,
     #[error("O projeto já possui um pacote fixado. Use a migração explícita para alterá-lo.")]
@@ -615,6 +645,12 @@ impl AppError {
             Self::StorageConflict => "storage_conflict",
             Self::RecoveryRequired => "recovery_required",
             Self::Component(_) => "component_qualification_failed",
+            Self::Analysis(prumo_solver::process::WorkerError::Cancelled) => "analysis_cancelled",
+            Self::Analysis(prumo_solver::process::WorkerError::Timeout(_)) => "analysis_timeout",
+            Self::Analysis(prumo_solver::process::WorkerError::Unavailable) => {
+                "analysis_engine_unavailable"
+            }
+            Self::Analysis(_) => "analysis_engine_failed",
             Self::PackageConflict => "package_conflict",
             Self::PackageAlreadyPinned => "package_already_pinned",
             Self::PackageNotPinned => "package_not_pinned",

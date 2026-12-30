@@ -16,10 +16,16 @@ pub mod dependencies;
 pub mod framing;
 pub mod geometry;
 pub mod identity;
+pub mod ifc_import;
 pub mod layout;
+pub mod mechanics;
 pub mod model;
+pub mod nonlinear;
 mod numeric;
+pub mod patterns;
+pub mod references;
 pub mod registry;
+pub mod review;
 pub mod storage;
 pub mod surfaces;
 pub mod transactions;
@@ -404,12 +410,22 @@ impl Project {
         layout::register_ids(self, &mut all_ids)?;
         surfaces::register_ids(self, &mut all_ids)?;
         assemblies::register_ids(self, &mut all_ids)?;
+        mechanics::register_ids(self, &mut all_ids)?;
+        patterns::register_ids(self, &mut all_ids)?;
+        review::register_ids(self, &mut all_ids)?;
+        references::register_ids(self, &mut all_ids)?;
+        ifc_import::register_ids(self, &mut all_ids)?;
         model::validate_semantics(self, metadata_revision, &mut all_ids)?;
         catalogue::validate_catalogue(self, metadata_revision, &mut all_ids)?;
         layout::validate_project(self)?;
         framing::validate_project(self)?;
         surfaces::validate_project(self)?;
-        assemblies::validate_project(self)
+        assemblies::validate_project(self)?;
+        mechanics::validate_project(self)?;
+        patterns::validate_project(self)?;
+        review::validate_project(self)?;
+        references::validate_project(self)?;
+        ifc_import::validate_project(self)
     }
 }
 

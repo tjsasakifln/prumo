@@ -1,0 +1,14 @@
+[package]
+name = "prumo-mechanics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Leis uniaxiais, seções de fibras e estudo momento-curvatura do Prumo (puro, sem E/S)."
+
+[dependencies]
+nalgebra.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

@@ -24,10 +24,15 @@ prumo-registry = { path = "crates/prumo-registry" }
 prumo-components = { path = "crates/prumo-components" }
 prumo-storage = { path = "crates/prumo-storage" }
 prumo-verification = { path = "crates/prumo-verification" }
+prumo-solver = { path = "crates/prumo-solver" }
+prumo-mechanics = { path = "crates/prumo-mechanics" }
 rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled", "backup", "limits", "hooks"] }
 zip = { version = "=9.5.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 nalgebra = { version = "=0.35.0", default-features = false, features = ["std"] }
 geo = { version = "=0.33.1", default-features = false }
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+png = { version = "=0.18.1", default-features = false }
+zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std"] }
 ruststep = { version = "=0.4.0", default-features = false }
 svg = "=0.18.0"
 quick-xml = "=0.41.0"
@@ -45,3 +50,14 @@ unsafe_code = "forbid"
 lto = "thin"
 strip = "debuginfo"
 
+
+# O solver é exercitado por testes de integração com malhas reais e prazo de
+# 120 s por análise. Sem otimização, a compilação de desenvolvimento leva esses
+# testes perto do prazo em máquinas carregadas. A otimização não altera a
+# semântica IEEE 754 em Rust (não há fast-math), logo os resultados numéricos
+# são os mesmos da compilação de lançamento.
+[profile.dev.package.prumo-solver]
+opt-level = 3
+
+[profile.dev.package.prumo-solver-worker]
+opt-level = 3

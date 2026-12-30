@@ -23,12 +23,34 @@ const BINARY: &str = env!("CARGO_BIN_EXE_prumo-mcp");
 
 #[path = "stdio/access.rs"]
 mod access_tests;
+#[path = "stdio/analysis.rs"]
+mod analysis_tests;
 #[path = "stdio/authoring.rs"]
 mod authoring_tests;
+#[path = "stdio/coupling.rs"]
+mod coupling_tests;
+#[path = "stdio/ifc.rs"]
+mod ifc_tests;
+#[path = "stdio/loads.rs"]
+mod loads_tests;
+#[path = "stdio/mechanics.rs"]
+mod mechanics_tests;
+#[path = "stdio/modal.rs"]
+mod modal_tests;
 #[path = "stdio/model.rs"]
 mod model_tests;
 #[path = "stdio/modeling.rs"]
 mod modeling_tests;
+#[path = "stdio/nonlinear.rs"]
+mod nonlinear_tests;
+#[path = "stdio/patterns.rs"]
+mod patterns_tests;
+#[path = "stdio/references.rs"]
+mod references_tests;
+#[path = "stdio/review.rs"]
+mod review_tests;
+#[path = "stdio/second_order.rs"]
+mod second_order_tests;
 #[path = "stdio/storage.rs"]
 mod storage_tests;
 #[path = "stdio/transactions.rs"]
@@ -106,6 +128,16 @@ fn assert_default_tool_catalog(value: &Value, writable: bool) {
         "prumo.surfaces.preview",
         "prumo.assemblies.inspect",
         "prumo.assemblies.preview",
+        "prumo.references.inspect",
+        "prumo.references.calibrate_preview",
+        "prumo.references.vectorize",
+        "prumo.references.convert_preview",
+        "prumo.mechanics.inspect",
+        "prumo.patterns.inspect",
+        "prumo.review.inspect",
+        "prumo.ifc.inspect",
+        "prumo.ifc.diff",
+        "prumo.ifc.promote_preview",
         "prumo.access.read",
         "prumo.catalogue.material",
         "prumo.catalogue.read",

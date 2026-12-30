@@ -161,7 +161,20 @@ impl ProjectGrant {
             ModelEdit::EditLayout { .. } => self.check_all_disciplines(),
             ModelEdit::EditFraming { .. }
             | ModelEdit::EditSurfaces { .. }
-            | ModelEdit::EditAssemblies { .. } => self.check_discipline(Discipline::Structure),
+            | ModelEdit::EditAssemblies { .. }
+            | ModelEdit::EditMechanics { .. }
+            | ModelEdit::EditPatterns { .. }
+            | ModelEdit::EditReview { .. }
+            | ModelEdit::EditReferences {
+                command: prumo_domain::references::ReferenceEdit::Convert { .. },
+            } => self.check_discipline(Discipline::Structure),
+            // References are shared context for every discipline.
+            ModelEdit::EditReferences { .. } => self.check_all_disciplines(),
+            // A reference set may carry every discipline; promotion creates structure only.
+            ModelEdit::EditIfc {
+                command: prumo_domain::ifc_import::IfcEdit::Promote { .. },
+            } => self.check_discipline(Discipline::Structure),
+            ModelEdit::EditIfc { .. } => self.check_all_disciplines(),
             ModelEdit::AddPhysical { discipline, .. }
             | ModelEdit::AddNetwork { discipline, .. } => self.check_discipline(*discipline),
             ModelEdit::SetPhysicalGeometry { object_id, .. }

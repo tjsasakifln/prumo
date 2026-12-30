@@ -35,6 +35,11 @@ pub enum SourceKind {
     CatalogEntry,
     Layout,
     AnalyticalRegion,
+    MechanicalHypothesis,
+    ParametricSet,
+    ReviewAcknowledgement,
+    DrawingReference,
+    IfcReference,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -103,11 +108,232 @@ pub enum InspectionPayload {
         connections: usize,
         total_length_m: f64,
     },
+    /// Summary of a linear static analysis run in the isolated worker (PRU-021).
+    /// The complete result is identified by `result_sha256`; no state approves a design.
+    LinearAnalysis {
+        result_sha256: String,
+        input_sha256: String,
+        status: String,
+        engine: String,
+        engine_version: String,
+        method: String,
+        load_cases: usize,
+        nodes: usize,
+        members: usize,
+        free_dofs: usize,
+        diagnostics: usize,
+        /// Largest relative force/moment unbalance over the cases; absent unless solved.
+        max_equilibrium_error: Option<f64>,
+        condition_estimate: Option<f64>,
+        /// Flat shell elements generated from analytical surfaces (PRU-023).
+        #[serde(default)]
+        shell_elements: usize,
+        /// Second-order option of the run (PRU-026); absent for a linear run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        second_order: Option<Box<SecondOrderSummary>>,
+        /// Modal option of the run (PRU-028); absent without modal analysis.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        modal: Option<Box<ModalSummary>>,
+        /// Load balance ledger state and SHA-256 of its JSON (PRU-025); absent
+        /// in older summaries and in mesh studies.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        load_balance: Option<Box<LoadBalanceStamp>>,
+    },
+    /// Summary of a physically nonlinear analysis (PRU-027), with its own
+    /// method, controls and hypotheses: never shown as a linear analysis.
+    PhysicalNonlinearAnalysis(Box<PhysicalNonlinearSummary>),
     /// Metadata for future producers; no public command accepts or approves this evidence.
     ExternalEvidence {
         artifact_sha256: String,
         media_type: String,
     },
+}
+
+/// What a second-order run assumed (PRU-026), recorded with its summary so
+/// that the graph never shows it as a linear analysis.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecondOrderSummary {
+    /// `first_order`, `p_delta` or `corotational`.
+    pub formulation: String,
+    /// SHA-256 of the canonical JSON of the nonlinear settings (imperfections
+    /// with their origin and justification included) and of the member
+    /// behaviours sent to the engine.
+    pub settings_sha256: String,
+    /// Kinds of the imperfections applied, in the order given.
+    pub imperfections: Vec<String>,
+    /// Members with a state hypothesis (tension or compression only, cable).
+    pub member_states: usize,
+    /// First critical factor of each case, when a buckling analysis was
+    /// requested and gave one; never a resistance check.
+    pub first_critical_factors: Vec<Option<f64>>,
+}
+
+/// What a modal run assumed and gave (PRU-028). Frequencies are recorded only
+/// for a converged report; a blocked state records none.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModalSummary {
+    /// `converged`, `not_converged`, `no_mass`, `mechanism`, `limit_exceeded`,
+    /// `cancelled` or `refused`.
+    pub state: String,
+    /// `consistent` or `lumped`.
+    pub mass_matrix: String,
+    /// SHA-256 of the canonical JSON of the modal settings, mass sources with
+    /// their origin and participation criterion included.
+    pub settings_sha256: String,
+    pub requested_modes: u32,
+    pub modes: usize,
+    /// Mass sources declared (density, nodal, load case).
+    pub mass_sources: usize,
+    /// Total declared mass in X, Y and Z (kg), when converged.
+    pub total_mass_kg: Option<[f64; 3]>,
+    /// Lowest frequency (Hz), when converged.
+    pub first_frequency_hz: Option<f64>,
+    /// Registered participation criterion met, when converged.
+    pub participation_criterion_met: Option<bool>,
+}
+
+impl ModalSummary {
+    fn validate(&self) -> Result<(), DomainError> {
+        validate_hash(&self.settings_sha256)?;
+        let converged = self.state == "converged";
+        let positive = |v: Option<f64>| v.is_none_or(|v| v.is_finite() && v > 0.0);
+        if ![
+            "converged",
+            "not_converged",
+            "no_mass",
+            "mechanism",
+            "limit_exceeded",
+            "cancelled",
+            "refused",
+        ]
+        .contains(&self.state.as_str())
+            || !["consistent", "lumped"].contains(&self.mass_matrix.as_str())
+            || self.requested_modes == 0
+            || self.requested_modes > 10_000
+            || self.modes > 10_000_000
+            || self.mass_sources > 10_000_000
+            || self.total_mass_kg.is_some_and(|m| {
+                m.iter().any(|v| !v.is_finite() || *v < 0.0) || m.iter().all(|v| *v == 0.0)
+            })
+            || !positive(self.first_frequency_hz)
+            || (!converged
+                && (self.modes != 0
+                    || self.total_mass_kg.is_some()
+                    || self.first_frequency_hz.is_some()
+                    || self.participation_criterion_met.is_some()))
+            || (converged
+                && (self.modes == 0
+                    || self.total_mass_kg.is_none()
+                    || self.first_frequency_hz.is_none()
+                    || self.participation_criterion_met.is_none()))
+        {
+            return Err(invalid("Resumo modal inválido."));
+        }
+        Ok(())
+    }
+}
+
+/// Record of a physically nonlinear analysis (PRU-027). The complete result
+/// is identified by `result_sha256`; no state approves a design.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhysicalNonlinearSummary {
+    pub result_sha256: String,
+    pub input_sha256: String,
+    /// `solved`, `not_converged`, `unstable`, `outside_domain`, `refused`,
+    /// `cancelled` or `limit_exceeded`.
+    pub status: String,
+    pub engine: String,
+    pub engine_version: String,
+    pub method: String,
+    pub force_tolerance: f64,
+    pub displacement_tolerance: f64,
+    pub energy_tolerance: f64,
+    pub max_iterations: u32,
+    pub max_bisections: u32,
+    /// SHA-256 of the canonical JSON of the laws, fiber sections, nonlinear
+    /// members and springs sent to the engine.
+    pub hypotheses_sha256: String,
+    pub paths: usize,
+    pub stages: usize,
+    pub section_studies: usize,
+    /// Some path left the elastic range of a law with memory.
+    pub path_dependent: bool,
+    pub free_dofs: usize,
+    pub diagnostics: usize,
+}
+
+impl PhysicalNonlinearSummary {
+    fn validate(&self) -> Result<(), DomainError> {
+        validate_hash(&self.result_sha256)?;
+        validate_hash(&self.input_sha256)?;
+        validate_hash(&self.hypotheses_sha256)?;
+        validate_name(&self.engine)?;
+        validate_name(&self.engine_version)?;
+        let tolerance = |v: f64, cap: f64| v.is_finite() && v > 0.0 && v <= cap;
+        if ![
+            "solved",
+            "not_converged",
+            "unstable",
+            "outside_domain",
+            "refused",
+            "cancelled",
+            "limit_exceeded",
+        ]
+        .contains(&self.status.as_str())
+            || self.method.is_empty()
+            || self.method.chars().count() > 1_000
+            || !tolerance(self.force_tolerance, 1.0e-6)
+            || !tolerance(self.displacement_tolerance, 1.0e-3)
+            || !tolerance(self.energy_tolerance, 1.0e-3)
+            || [
+                self.paths,
+                self.stages,
+                self.section_studies,
+                self.free_dofs,
+                self.diagnostics,
+            ]
+            .into_iter()
+            .any(|count| count > 10_000_000)
+        {
+            return Err(invalid("Resumo de análise não linear física inválido."));
+        }
+        Ok(())
+    }
+}
+
+impl SecondOrderSummary {
+    fn validate(&self) -> Result<(), DomainError> {
+        validate_hash(&self.settings_sha256)?;
+        if !["first_order", "p_delta", "corotational"].contains(&self.formulation.as_str())
+            || self.imperfections.len() > 1_000
+            || self.imperfections.iter().any(|k| {
+                !["global_sway", "member_bow", "modal", "notional_loads"].contains(&k.as_str())
+            })
+            || self.member_states > 10_000_000
+            || self.first_critical_factors.len() > 10_000_000
+            || self
+                .first_critical_factors
+                .iter()
+                .flatten()
+                .any(|f| !f.is_finite() || *f <= 0.0)
+        {
+            return Err(invalid("Resumo de segunda ordem inválido."));
+        }
+        Ok(())
+    }
+}
+
+/// Load balance ledger stamp kept in a linear analysis summary (PRU-025).
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoadBalanceStamp {
+    /// `closed`, `not_closed`, `no_load` or `not_available`.
+    pub status: String,
+    /// SHA-256 of the ledger JSON returned with the analysis report.
+    pub sha256: String,
 }
 
 impl InspectionPayload {
@@ -147,6 +373,87 @@ impl InspectionPayload {
                     return Err(invalid("Contagem de inspeção inválida."));
                 }
                 Some(*total_length_m)
+            }
+            Self::LinearAnalysis {
+                result_sha256,
+                input_sha256,
+                status,
+                engine,
+                engine_version,
+                method,
+                load_cases,
+                nodes,
+                members,
+                free_dofs,
+                diagnostics,
+                max_equilibrium_error,
+                condition_estimate,
+                shell_elements,
+                second_order,
+                modal,
+                load_balance,
+            } => {
+                validate_hash(result_sha256)?;
+                if let Some(second_order) = second_order {
+                    second_order.validate()?;
+                }
+                if let Some(modal) = modal {
+                    modal.validate()?;
+                }
+                validate_hash(input_sha256)?;
+                if let Some(stamp) = load_balance {
+                    validate_hash(&stamp.sha256)?;
+                    if !["closed", "not_closed", "no_load", "not_available"]
+                        .contains(&stamp.status.as_str())
+                    {
+                        return Err(invalid("Estado do livro de balanço inválido."));
+                    }
+                }
+                validate_name(engine)?;
+                validate_name(engine_version)?;
+                if ![
+                    "solved",
+                    "singular_mechanism",
+                    "ill_conditioned",
+                    "refused",
+                    "cancelled",
+                    "limit_exceeded",
+                    // Segunda ordem (PRU-026): nunca aprovados.
+                    "not_converged",
+                    "unstable",
+                    // Estudo de malha (PRU-023): o estado do estudo, não o do
+                    // nível mais fino, para não parecer resultado aprovado.
+                    "mesh_study_converged",
+                    "mesh_study_not_converged",
+                ]
+                .contains(&status.as_str())
+                    || method.is_empty()
+                    || method.chars().count() > 1_000
+                    || [
+                        load_cases,
+                        nodes,
+                        members,
+                        free_dofs,
+                        diagnostics,
+                        shell_elements,
+                    ]
+                    .into_iter()
+                    .any(|count| *count > 10_000_000)
+                    || max_equilibrium_error
+                        .is_some_and(|e| !e.is_finite() || !(0.0..=1.0).contains(&e))
+                    || condition_estimate.is_some_and(|c| !c.is_finite() || c < 0.0)
+                    || (!matches!(
+                        status.as_str(),
+                        "solved" | "mesh_study_converged" | "mesh_study_not_converged"
+                    ) && max_equilibrium_error.is_some())
+                {
+                    return Err(invalid("Resumo de análise linear inválido."));
+                }
+                None
+            }
+            Self::PhysicalNonlinearAnalysis(summary) => {
+                summary.validate()?;
+                None
             }
             Self::ExternalEvidence {
                 artifact_sha256,
@@ -667,4 +974,95 @@ pub fn inspect_model(project: &mut Project) -> Result<(), DomainError> {
     graph.validate(created_revision, &index)?;
     project.dependencies = graph;
     Ok(())
+}
+
+/// Records a linear analysis summary computed from the current project, with
+/// its immutable snapshot and the exact sources it used. Any later change of a
+/// listed source marks the record stale. It is not a model edit.
+pub fn record_linear_analysis(
+    project: &mut Project,
+    name: String,
+    payload: InspectionPayload,
+    sources: &BTreeSet<SourceKey>,
+) -> Result<Uuid, DomainError> {
+    if !matches!(
+        payload,
+        InspectionPayload::LinearAnalysis { .. } | InspectionPayload::PhysicalNonlinearAnalysis(_)
+    ) || sources.is_empty()
+    {
+        return Err(invalid(
+            "Registro de análise linear sem resumo ou sem fontes.",
+        ));
+    }
+    let snapshot = model_snapshot(project)?;
+    let index = source_index_unchecked(project)?;
+    let created_revision = project
+        .revision
+        .checked_add(1)
+        .ok_or_else(|| invalid("Limite de revisão atingido."))?;
+    let mut graph = project.dependencies.clone();
+    graph
+        .snapshots
+        .entry(snapshot.sha256.clone())
+        .or_insert_with(|| snapshot.clone());
+    let dependencies = sources
+        .iter()
+        .map(|source| Dependency::source(*source, &index))
+        .collect::<Result<Vec<_>, _>>()?;
+    let id = graph.record(
+        name,
+        "prumo-solver-worker/1".into(),
+        project.revision,
+        created_revision,
+        snapshot.sha256,
+        dependencies,
+        payload,
+    )?;
+    graph.validate(created_revision, &index)?;
+    project.dependencies = graph;
+    Ok(id)
+}
+
+#[cfg(test)]
+mod modal_summary_tests {
+    use super::ModalSummary;
+
+    fn converged() -> ModalSummary {
+        ModalSummary {
+            state: "converged".into(),
+            mass_matrix: "consistent".into(),
+            settings_sha256: "0".repeat(64),
+            requested_modes: 2,
+            modes: 2,
+            mass_sources: 1,
+            total_mass_kg: Some([628.0, 628.0, 628.0]),
+            first_frequency_hz: Some(10.2),
+            participation_criterion_met: Some(true),
+        }
+    }
+
+    /// PRU-028: um resumo bloqueado nunca guarda frequência, massa ou
+    /// participação; um convergido sempre guarda.
+    #[test]
+    fn blocked_modal_summary_never_records_values() {
+        assert!(converged().validate().is_ok());
+        let mut blocked = converged();
+        blocked.state = "not_converged".into();
+        assert!(blocked.validate().is_err());
+        blocked.modes = 0;
+        blocked.total_mass_kg = None;
+        blocked.first_frequency_hz = None;
+        assert!(blocked.validate().is_err(), "participação ainda presente");
+        blocked.participation_criterion_met = None;
+        assert!(blocked.validate().is_ok());
+        let mut missing = converged();
+        missing.first_frequency_hz = None;
+        assert!(missing.validate().is_err());
+        let mut negative = converged();
+        negative.total_mass_kg = Some([-1.0, 628.0, 628.0]);
+        assert!(negative.validate().is_err());
+        let mut zero = converged();
+        zero.first_frequency_hz = Some(0.0);
+        assert!(zero.validate().is_err());
+    }
 }

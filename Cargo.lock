@@ -2804,6 +2804,7 @@ dependencies = [
  "prumo-components",
  "prumo-domain",
  "prumo-registry",
+ "prumo-solver",
  "prumo-storage",
  "prumo-verification",
  "serde",
@@ -2852,17 +2853,22 @@ dependencies = [
  "image",
  "prumo-app",
  "prumo-domain",
+ "prumo-solver",
  "prumo-ui",
  "serde_json",
  "tempfile",
+ "uuid",
 ]
 
 [[package]]
 name = "prumo-domain"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "geo",
  "nalgebra",
+ "png",
+ "prumo-mechanics",
  "robust",
  "serde",
  "serde_json",
@@ -2870,6 +2876,7 @@ dependencies = [
  "thiserror 2.0.21",
  "uom",
  "uuid",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2878,6 +2885,7 @@ version = "0.1.0"
 dependencies = [
  "prumo-app",
  "prumo-domain",
+ "prumo-solver",
  "rmcp",
  "serde",
  "serde_json",
@@ -2903,11 +2911,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "prumo-mechanics"
+version = "0.1.0"
+dependencies = [
+ "nalgebra",
+ "serde",
+]
+
+[[package]]
 name = "prumo-registry"
 version = "0.1.0"
 dependencies = [
  "prumo-domain",
  "serde_json",
+]
+
+[[package]]
+name = "prumo-solver"
+version = "0.1.0"
+dependencies = [
+ "nalgebra",
+ "prumo-mechanics",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "prumo-solver-worker"
+version = "0.1.0"
+dependencies = [
+ "nalgebra",
+ "prumo-app",
+ "prumo-domain",
+ "prumo-solver",
+ "serde_json",
+ "tempfile",
+ "uuid",
 ]
 
 [[package]]

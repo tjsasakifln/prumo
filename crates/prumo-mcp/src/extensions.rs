@@ -1,7 +1,7 @@
 //! Project-authorized geometry and reproducible verification tools.
 use super::{decode, definition};
 use prumo_app::{
-    AppError, ProjectService,
+    AppError, LinearAnalysisOptions, ProjectService,
     access::{AccessScope, ProjectGrant},
 };
 use prumo_domain::catalogue::{PhysicalQuantity, PhysicalValue};
@@ -75,7 +75,218 @@ struct AssemblyArgs {
     assembly: prumo_domain::assemblies::AssemblySpec,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReferenceArgs {
+    reference_id: Option<Uuid>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CalibrateArgs {
+    reference_id: Uuid,
+    calibration: prumo_domain::references::CalibrationInput,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VectorizeArgs {
+    reference_id: Uuid,
+    options: prumo_domain::references::VectorizeOptions,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConvertArgs {
+    reference_id: Uuid,
+    conversion: prumo_domain::references::ConversionInput,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct IfcInspectArgs {
+    #[serde(default)]
+    source_id: Option<Uuid>,
+    #[serde(default)]
+    guid: Option<prumo_domain::identity::IfcGuid>,
+    #[serde(default)]
+    offset: usize,
+    #[serde(default = "default_ifc_limit")]
+    limit: usize,
+}
+fn default_ifc_limit() -> usize {
+    100
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IfcDiffArgs {
+    #[serde(default)]
+    source_id: Option<Uuid>,
+    content: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct IfcPreviewArgs {
+    source_id: Uuid,
+    items: Vec<prumo_domain::ifc_import::PromotionItem>,
+    #[serde(default)]
+    connection: Option<prumo_domain::ifc_import::ConnectionRule>,
+}
+/// Esquema da opção de segunda ordem (PRU-026): formulação, subdivisão,
+/// incrementos, critérios de convergência, flambagem e imperfeições com
+/// origem obrigatória. Limites do motor publicados no próprio esquema.
+fn second_order_schema() -> serde_json::Value {
+    use prumo_solver::{
+        MAX_ACTIVE_SET_ITERATIONS, MAX_BUCKLING_ITERATIONS, MAX_BUCKLING_MODES,
+        MAX_DISPLACEMENT_TOLERANCE, MAX_ENERGY_TOLERANCE, MAX_FORCE_TOLERANCE, MAX_IMPERFECTIONS,
+        MAX_ITERATIONS, MAX_JUSTIFICATION_CHARACTERS, MAX_LOAD_STEPS, MAX_SEGMENTS_PER_MEMBER,
+    };
+    let origin = json!({"type":"object","additionalProperties":false,"required":["source","justification"],"properties":{
+        "source":{"type":"string","minLength":1,"maxLength":500},
+        "justification":{"type":"string","minLength":1,"maxLength":MAX_JUSTIFICATION_CHARACTERS}}});
+    let direction = json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3});
+    let tagged = |name: &str, body: serde_json::Value| json!({"type":"object","additionalProperties":false,"required":[name],"properties":{name: body}});
+    json!({"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,"properties":{
+        "formulation":{"type":"string","enum":["first_order","p_delta","corotational"]},
+        "segments_per_member":{"type":"integer","minimum":1,"maximum":MAX_SEGMENTS_PER_MEMBER},
+        "load_steps":{"type":"integer","minimum":1,"maximum":MAX_LOAD_STEPS},
+        "max_iterations":{"type":"integer","minimum":1,"maximum":MAX_ITERATIONS},
+        "force_tolerance":{"type":"number","exclusiveMinimum":0,"maximum":MAX_FORCE_TOLERANCE},
+        "displacement_tolerance":{"type":"number","exclusiveMinimum":0,"maximum":MAX_DISPLACEMENT_TOLERANCE},
+        "energy_tolerance":{"type":"number","exclusiveMinimum":0,"maximum":MAX_ENERGY_TOLERANCE},
+        "max_active_set_iterations":{"type":"integer","minimum":1,"maximum":MAX_ACTIVE_SET_ITERATIONS},
+        "buckling":{"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,"properties":{
+            "modes":{"type":"integer","minimum":1,"maximum":MAX_BUCKLING_MODES},
+            "max_iterations":{"type":"integer","minimum":1,"maximum":MAX_BUCKLING_ITERATIONS},
+            "tolerance":{"type":"number","exclusiveMinimum":0}}}]},
+        "imperfections":{"type":"array","maxItems":MAX_IMPERFECTIONS,"items":{"oneOf":[
+            tagged("global_sway", json!({"type":"object","additionalProperties":false,"required":["direction","ratio","origin"],"properties":{"direction":direction,"ratio":{"type":"number"},"origin":origin}})),
+            tagged("member_bow", json!({"type":"object","additionalProperties":false,"required":["member","axis","amplitude_m","origin"],"properties":{"member":{"type":"string","format":"uuid"},"axis":{"type":"string","enum":["y","z"]},"amplitude_m":{"type":"number"},"origin":origin}})),
+            tagged("modal", json!({"type":"object","additionalProperties":false,"required":["mode","amplitude_m","origin"],"properties":{"mode":{"type":"integer","minimum":1},"amplitude_m":{"type":"number"},"origin":origin}})),
+            tagged("notional_loads", json!({"type":"object","additionalProperties":false,"required":["direction","ratio","origin"],"properties":{"direction":direction,"ratio":{"type":"number"},"origin":origin}}))
+        ]}},
+        "monitor":{"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,"required":["node","dof"],"properties":{"node":{"type":"string","format":"uuid"},"dof":{"type":"integer","minimum":0,"maximum":5}}}]}
+    }}]})
+}
+
+/// Esquema da opção modal (PRU-028): número de modos, matriz de massa,
+/// origens de massa com fonte e justificativa obrigatórias e critério de
+/// participação declarado. Limites do motor e do serviço publicados aqui e
+/// conferidos de novo no serviço e no motor.
+fn modal_schema() -> serde_json::Value {
+    use prumo_solver::{
+        MAX_JUSTIFICATION_CHARACTERS, MAX_MODAL_ITERATIONS, MAX_MODAL_MODES, MAX_MODAL_SEGMENTS,
+        MAX_NODAL_MASS,
+    };
+    let origin = json!({"type":"object","additionalProperties":false,"required":["source","justification"],"properties":{
+        "source":{"type":"string","minLength":1,"maxLength":MAX_JUSTIFICATION_CHARACTERS},
+        "justification":{"type":"string","minLength":1,"maxLength":MAX_JUSTIFICATION_CHARACTERS}}});
+    let triple = json!({"type":"array","items":{"type":"number","minimum":0,"maximum":MAX_NODAL_MASS},"minItems":3,"maxItems":3});
+    json!({"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,
+        "required":["modes","mass_matrix","participation"],
+        "properties":{
+        "modes":{"type":"integer","minimum":1,"maximum":MAX_MODAL_MODES,
+            "description":"Modos mais baixos pedidos; um autovalor múltiplo nunca é dividido (podem voltar mais modos)."},
+        "mass_matrix":{"type":"string","enum":["consistent","lumped"]},
+        "segments_per_member":{"type":"integer","minimum":1,"maximum":MAX_MODAL_SEGMENTS},
+        "max_iterations":{"type":"integer","minimum":1,"maximum":MAX_MODAL_ITERATIONS},
+        "material_density":{"type":"boolean",
+            "description":"Massa própria = peso próprio da PRU-025 / g (densidade dos materiais, deduções de sobreposição, trechos rígidos excluídos), padrão true. Não combine com loads.self_weight (modal_self_weight_twice)."},
+        "nodal_masses":{"type":"array","maxItems":prumo_app::analysis::MAX_MODAL_NODAL_MASSES,"items":{"type":"object","additionalProperties":false,
+            "required":["node_id","translational_kg","origin"],"properties":{
+            "node_id":{"type":"string","format":"uuid"},
+            "translational_kg":triple.clone(),
+            "rotational_kg_m2":triple,
+            "origin":origin.clone()}}},
+        "actions_as_mass":{"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,
+            "required":["nature","factor","origin"],"properties":{
+            "nature":{"type":"string","enum":["self_weight","permanent","variable"]},
+            "factor":{"type":"number","exclusiveMinimum":0,"maximum":1,
+                "description":"1 para peso próprio e permanente; para variável, fator declarado pelo usuário com fonte (o Prumo não fornece valor normativo)."},
+            "excludes_self_weight":{"type":"boolean",
+                "description":"Declaração de que o caso 'acoes' não contém peso próprio; exigida para ações permanentes junto com material_density."},
+            "origin":origin.clone()}}],
+            "description":"Ações nodais do modelo (caso 'acoes', só forças verticais para baixo) convertidas em massa m = fator·W/g, g = 9,80665 m/s²."},
+        "participation":{"type":"object","additionalProperties":false,"required":["directions","minimum_ratio","origin"],"properties":{
+            "directions":{"type":"array","minItems":1,"maxItems":3,"uniqueItems":true,"items":{"type":"string","enum":["x","y","z"]}},
+            "minimum_ratio":{"type":"number","exclusiveMinimum":0,"maximum":1},
+            "origin":origin}}
+    }}]})
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnalysisArgs {
+    expected_revision: u64,
+    #[serde(default)]
+    formulation: Option<prumo_solver::Formulation>,
+    #[serde(default)]
+    formulation_justification: Option<String>,
+    #[serde(default)]
+    variable_section_subdivisions: Option<u32>,
+    #[serde(default)]
+    diaphragm_max_deformation_ratio: Option<f64>,
+    #[serde(default)]
+    diaphragm_max_opening_ratio: Option<f64>,
+    #[serde(default)]
+    substructures: Vec<prumo_app::SubstructureRequest>,
+    /// Malha das superfícies analíticas (cascas). Sem caminhos de arquivo.
+    #[serde(default)]
+    surfaces: Option<prumo_app::SurfaceMeshOptions>,
+    /// Segunda ordem, flambagem elástica e imperfeições (PRU-026).
+    #[serde(default)]
+    second_order: Option<prumo_solver::NonlinearSettings>,
+    /// Tirantes, escoras e cabos protendidos como hipótese desta análise.
+    #[serde(default)]
+    member_states: Vec<prumo_app::MemberStateHypothesis>,
+    /// Modos próprios, massas e participação modal (PRU-028).
+    #[serde(default)]
+    modal: Option<prumo_app::ModalOptions>,
+    /// Ações transferidas aos elementos (PRU-025).
+    #[serde(default)]
+    loads: Option<prumo_app::loads::LoadModelOptions>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NonlinearArgs {
+    expected_revision: u64,
+    options: prumo_app::NonlinearAnalysisOptions,
+}
+
+impl AnalysisArgs {
+    fn options(self) -> (u64, LinearAnalysisOptions) {
+        let defaults = LinearAnalysisOptions::default();
+        (
+            self.expected_revision,
+            LinearAnalysisOptions {
+                formulation: self.formulation.unwrap_or(defaults.formulation),
+                formulation_justification: self.formulation_justification,
+                variable_section_subdivisions: self
+                    .variable_section_subdivisions
+                    .unwrap_or(defaults.variable_section_subdivisions),
+                diaphragm_max_deformation_ratio: self
+                    .diaphragm_max_deformation_ratio
+                    .unwrap_or(defaults.diaphragm_max_deformation_ratio),
+                diaphragm_max_opening_ratio: self
+                    .diaphragm_max_opening_ratio
+                    .unwrap_or(defaults.diaphragm_max_opening_ratio),
+                substructures: self.substructures,
+                surfaces: self.surfaces.unwrap_or(defaults.surfaces),
+                second_order: self.second_order,
+                member_states: self.member_states,
+                modal: self.modal,
+                loads: self.loads.unwrap_or(defaults.loads),
+            },
+        )
+    }
+}
+
 pub(super) enum Operation {
+    IfcInspect(Box<IfcInspectArgs>),
+    IfcDiff(Option<Uuid>, String),
+    IfcPreview(Box<IfcPreviewArgs>),
+    References(Option<Uuid>),
+    ReferenceCalibration(Uuid, Box<prumo_domain::references::CalibrationInput>),
+    ReferenceVectorize(Uuid, prumo_domain::references::VectorizeOptions),
+    ReferenceConversion(Uuid, Box<prumo_domain::references::ConversionInput>),
     ViewRead,
     ViewExport,
     View(ViewCommand),
@@ -85,6 +296,9 @@ pub(super) enum Operation {
     Framing(Uuid),
     Surface(Uuid),
     SurfacePreview(Box<prumo_domain::surfaces::SurfaceSpec>),
+    Mechanics,
+    Patterns,
+    Review,
     Assembly(Uuid),
     AssemblyPreview(Box<prumo_domain::assemblies::AssemblySpec>),
     Audit(GeometryFilter),
@@ -95,11 +309,39 @@ pub(super) enum Operation {
     Catalogue,
     Section(Uuid),
     Material(Uuid, BTreeMap<PhysicalQuantity, PhysicalValue>),
+    AnalysisRun(u64, Box<LinearAnalysisOptions>),
+    AnalysisLast,
+    MeshStudy(u64, Box<LinearAnalysisOptions>),
+    MeshStudyLast,
+    NonlinearRun(u64, Box<prumo_app::NonlinearAnalysisOptions>),
+    NonlinearLast,
+    LoadBalance,
 }
 impl Operation {
     pub(super) fn parse(name: &str, args: Value) -> Option<Result<Self, ErrorData>> {
         Some(match name {
             "prumo.view.export" => decode::<Empty>(args).map(|_| Self::ViewExport),
+            "prumo.mechanics.inspect" => decode::<Empty>(args).map(|_| Self::Mechanics),
+            "prumo.ifc.inspect" => {
+                decode::<IfcInspectArgs>(args).map(|a| Self::IfcInspect(Box::new(a)))
+            }
+            "prumo.ifc.diff" => {
+                decode::<IfcDiffArgs>(args).map(|a| Self::IfcDiff(a.source_id, a.content))
+            }
+            "prumo.ifc.promote_preview" => {
+                decode::<IfcPreviewArgs>(args).map(|a| Self::IfcPreview(Box::new(a)))
+            }
+            "prumo.patterns.inspect" => decode::<Empty>(args).map(|_| Self::Patterns),
+            "prumo.review.inspect" => decode::<Empty>(args).map(|_| Self::Review),
+            "prumo.references.inspect" => {
+                decode::<ReferenceArgs>(args).map(|a| Self::References(a.reference_id))
+            }
+            "prumo.references.calibrate_preview" => decode::<CalibrateArgs>(args)
+                .map(|a| Self::ReferenceCalibration(a.reference_id, Box::new(a.calibration))),
+            "prumo.references.vectorize" => decode::<VectorizeArgs>(args)
+                .map(|a| Self::ReferenceVectorize(a.reference_id, a.options)),
+            "prumo.references.convert_preview" => decode::<ConvertArgs>(args)
+                .map(|a| Self::ReferenceConversion(a.reference_id, Box::new(a.conversion))),
             "prumo.surfaces.preview" => {
                 decode::<SurfaceArgs>(args).map(|a| Self::SurfacePreview(Box::new(a.surface)))
             }
@@ -136,6 +378,20 @@ impl Operation {
             "prumo.catalogue.material" => {
                 decode::<MaterialArgs>(args).map(|a| Self::Material(a.entry_id, a.conditions))
             }
+            "prumo.analysis.run" => decode::<AnalysisArgs>(args).map(|a| {
+                let (revision, options) = a.options();
+                Self::AnalysisRun(revision, Box::new(options))
+            }),
+            "prumo.analysis.mesh_study" => decode::<AnalysisArgs>(args).map(|a| {
+                let (revision, options) = a.options();
+                Self::MeshStudy(revision, Box::new(options))
+            }),
+            "prumo.analysis.mesh_study_last" => decode::<Empty>(args).map(|_| Self::MeshStudyLast),
+            "prumo.analysis.last" => decode::<Empty>(args).map(|_| Self::AnalysisLast),
+            "prumo.analysis.nonlinear_run" => decode::<NonlinearArgs>(args)
+                .map(|a| Self::NonlinearRun(a.expected_revision, Box::new(a.options))),
+            "prumo.analysis.nonlinear_last" => decode::<Empty>(args).map(|_| Self::NonlinearLast),
+            "prumo.analysis.load_balance" => decode::<Empty>(args).map(|_| Self::LoadBalance),
             _ => return None,
         })
     }
@@ -143,7 +399,15 @@ impl Operation {
         match self {
             Self::ViewExport => AccessScope::Model,
             Self::Preview(_) => AccessScope::Model,
-            Self::Verify | Self::Section(_) => AccessScope::Calculation,
+            Self::Verify
+            | Self::Section(_)
+            | Self::AnalysisRun(..)
+            | Self::AnalysisLast
+            | Self::MeshStudy(..)
+            | Self::MeshStudyLast
+            | Self::NonlinearRun(..)
+            | Self::NonlinearLast
+            | Self::LoadBalance => AccessScope::Calculation,
             _ => AccessScope::Read,
         }
     }
@@ -163,6 +427,27 @@ impl Operation {
         Ok(match self {
             Self::ViewExport => serde_json::to_value(service.export_web_view()?)?,
             Self::SurfacePreview(spec) => service.surface_preview(&spec)?,
+            Self::Mechanics => service.mechanics_report()?,
+            Self::IfcInspect(a) => {
+                service.ifc_inspect(a.source_id, a.guid.as_ref(), a.offset, a.limit)?
+            }
+            Self::IfcDiff(source_id, content) => service.ifc_diff(source_id, &content)?,
+            Self::IfcPreview(a) => {
+                let a = *a;
+                service.ifc_promotion_preview(a.source_id, a.items, a.connection)?
+            }
+            Self::Patterns => service.patterns_report()?,
+            Self::Review => service.review_report()?,
+            Self::References(id) => service.references_report(id)?,
+            Self::ReferenceCalibration(id, input) => {
+                service.reference_calibration_preview(id, &input)?
+            }
+            Self::ReferenceVectorize(id, options) => {
+                service.reference_vectorization(id, options)?
+            }
+            Self::ReferenceConversion(id, input) => {
+                service.reference_conversion_preview(id, &input)?
+            }
             Self::Assembly(id) => service.assembly_inspection(id)?,
             Self::AssemblyPreview(spec) => service.assembly_preview(&spec)?,
             Self::Framing(id) => serde_json::to_value(service.framing_inspection(id)?)?,
@@ -184,9 +469,83 @@ impl Operation {
             Self::Material(id, conditions) => {
                 serde_json::to_value(service.catalogue_material(id, &conditions)?)?
             }
+            Self::AnalysisRun(revision, options) => {
+                serde_json::to_value(service.run_linear_analysis(revision, *options, cancel)?)?
+            }
+            Self::AnalysisLast => serde_json::to_value(service.last_linear_analysis()?)?,
+            Self::NonlinearRun(revision, options) => {
+                serde_json::to_value(service.run_nonlinear_analysis(revision, *options, cancel)?)?
+            }
+            Self::NonlinearLast => serde_json::to_value(service.last_nonlinear_analysis()?)?,
+            Self::LoadBalance => serde_json::to_value(service.last_load_balance()?)?,
+            Self::MeshStudy(revision, options) => {
+                serde_json::to_value(service.run_mesh_study(revision, *options, cancel)?)?
+            }
+            Self::MeshStudyLast => {
+                let last = service.last_mesh_study()?;
+                json!({
+                    "study": last.as_ref().map(|(report, _)| report),
+                    "current": last.as_ref().map(|(_, current)| *current),
+                })
+            }
         })
     }
 }
+/// Esquema das ações transferidas (PRU-025). Coordenadas locais da
+/// superfície em metros; forças em N, pressões em Pa, eixos de engenharia.
+fn loads_schema() -> Value {
+    let id = json!({"type":"string","minLength":1,"maxLength":prumo_app::loads::MAX_ID_CHARS,"pattern":"^[A-Za-z0-9_.-]+$"});
+    let label = json!({"type":"string","minLength":1,"maxLength":64});
+    let uuid = json!({"type":"string","format":"uuid"});
+    let vec3 = json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3});
+    let local = json!({"type":"object","additionalProperties":false,
+        "properties":{"x_m":{"type":"number"},"y_m":{"type":"number"}},"required":["x_m","y_m"]});
+    let max = prumo_app::loads::MAX_LOAD_REQUESTS;
+    json!({"type":"object","additionalProperties":false,
+    "description":"Ações transferidas aos elementos analíticos, sempre na posição real. Sem caminhos de arquivo. Cargas sobre abertura, fora do contorno, em superfície não analítica ou fora da barra são recusadas com código.",
+    "properties":{
+        "self_weight":{"type":"object","additionalProperties":false,
+            "description":"Peso próprio de barras e superfícies pela densidade do material do projeto e gravidade padrão 9,80665 m/s²; cada objeto conta uma vez e as sobreposições declaradas são deduzidas.",
+            "properties":{"case_id":id,"direction":vec3}},
+        "area_loads":{"type":"array","maxItems":max,"items":{"type":"object","additionalProperties":false,
+            "properties":{"id":id,"case_id":id,"origin":label,"surface_id":uuid,"pressure_pa":{"type":"number"},
+                "direction":vec3,"region":{"type":"array","minItems":3,"maxItems":prumo_app::loads::MAX_REGION_VERTICES,"items":local}},
+            "required":["id","case_id","surface_id","pressure_pa"]}},
+        "line_loads":{"type":"array","maxItems":max,"items":{"type":"object","additionalProperties":false,
+            "properties":{"id":id,"case_id":id,"origin":label,
+                "target":{"oneOf":[
+                    {"type":"object","additionalProperties":false,"properties":{"surface":{"type":"object","additionalProperties":false,
+                        "properties":{"surface_id":uuid,"start":local,"end":local},"required":["surface_id","start","end"]}},"required":["surface"]},
+                    {"type":"object","additionalProperties":false,"properties":{"member":{"type":"object","additionalProperties":false,
+                        "properties":{"member_id":uuid,"start_m":{"type":"number","minimum":0},"end_m":{"type":"number","minimum":0},"eccentricity_m":vec3},
+                        "required":["member_id","start_m","end_m"]}},"required":["member"]}]},
+                "start_n_per_m":vec3,"end_n_per_m":vec3},
+            "required":["id","case_id","target","start_n_per_m","end_n_per_m"]}},
+        "point_loads":{"type":"array","maxItems":max,"items":{"type":"object","additionalProperties":false,
+            "properties":{"id":id,"case_id":id,"origin":label,
+                "target":{"oneOf":[
+                    {"type":"object","additionalProperties":false,"properties":{"surface":{"type":"object","additionalProperties":false,
+                        "properties":{"surface_id":uuid,"point":local},"required":["surface_id","point"]}},"required":["surface"]},
+                    {"type":"object","additionalProperties":false,"properties":{"member":{"type":"object","additionalProperties":false,
+                        "properties":{"member_id":uuid,"distance_m":{"type":"number","minimum":0},"eccentricity_m":vec3},
+                        "required":["member_id","distance_m"]}},"required":["member"]}]},
+                "force_n":vec3},
+            "required":["id","case_id","target","force_n"]}},
+        "wall_loads":{"type":"array","maxItems":max,"items":{"type":"object","additionalProperties":false,
+            "properties":{"id":id,"case_id":id,"wall_id":uuid,
+                "target":{"oneOf":[
+                    {"type":"object","additionalProperties":false,"properties":{"surface":{"type":"object","additionalProperties":false,
+                        "properties":{"surface_id":uuid},"required":["surface_id"]}},"required":["surface"]},
+                    {"type":"object","additionalProperties":false,"properties":{"member":{"type":"object","additionalProperties":false,
+                        "properties":{"member_id":uuid},"required":["member_id"]}},"required":["member"]}]}},
+            "required":["id","case_id","wall_id","target"]}},
+        "tributary_surfaces":{"type":"array","maxItems":prumo_app::loads::MAX_TRIBUTARY_SURFACES,"uniqueItems":true,"items":uuid,
+            "description":"Lajes distribuídas por área tributária (bissetrizes), em vez de casca: convexas, sem aberturas, com todas as bordas apoiadas em vigas declaradas."},
+        "trace":{"type":"array","maxItems":prumo_app::loads::MAX_TRACES,"items":{"type":"string","minLength":1,"maxLength":prumo_app::loads::MAX_TRACE_ID_CHARS,"pattern":"^[A-Za-z0-9_.:-]+$"},
+            "description":"Ações (identificador do pedido, UUID da ação nodal ou 'peso_proprio:<objeto>') calculadas isoladamente e rastreadas até os apoios."}
+    }})
+}
+
 pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
     if !grant.allows(AccessScope::Read) || !grant.all_disciplines() {
         return vec![];
@@ -202,6 +561,77 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
         "vertices_m":{"type":"array","minItems":3,"maxItems":512,"items":point},"expected_normal":point
     }});
     let mut result = vec![
+        definition(
+            "prumo.ifc.inspect",
+            "Consulta os conjuntos de referência IFC importados: schema, unidade, georreferência, pavimentos, perdas conhecidas, dados ausentes, elementos por GUID (paginados) e estado das promoções. Referência arquitetônica nunca é modelo analítico validado.",
+            json!({"source_id":{"oneOf":[{"type":"null"},id]},"guid":{"oneOf":[{"type":"null"},super::ifc_schema::guid()]},
+                "offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":500}}),
+            &[],
+            true,
+        ),
+        definition(
+            "prumo.ifc.diff",
+            "Lê o texto de um arquivo IFC (nunca um caminho) com os mesmos limites da importação e compara por GUID com o conjunto indicado: novos, alterados, removidos, conflitos com objetos promovidos, perdas e dados ausentes. Não altera o projeto.",
+            json!({"source_id":{"oneOf":[{"type":"null"},id]},"content":super::ifc_schema::content()}),
+            &["content"],
+            true,
+        ),
+        definition(
+            "prumo.ifc.promote_preview",
+            "Prévia da promoção controlada de elementos IFC para peças, superfícies ou níveis, com material e seção explícitos e regra de ligação opcional e justificada. Não grava; para aplicar use prumo.model.edit com edit_ifc/promote.",
+            json!({"source_id":id,"items":super::ifc_schema::items(),"connection":super::ifc_schema::connection()}),
+            &["source_id", "items"],
+            true,
+        ),
+        definition(
+            "prumo.references.inspect",
+            "Sem reference_id, lista as referências DXF, PDF e imagem do projeto. Com reference_id, mostra original (SHA-256), unidades, escala, posicionamento e seu histórico, camadas ligadas ou desligadas, entidades com índice e conferências de cotas. Referência não é peça calculável.",
+            json!({"reference_id":nullable_id}),
+            &[],
+            true,
+        ),
+        definition(
+            "prumo.references.calibrate_preview",
+            "Calcula, sem gravar, a escala por uma ou duas distâncias conhecidas (pontos ou cota), o desvio entre direções e as conferências de cotas antes e depois. Para aplicar use model.edit edit_references calibrate.",
+            json!({"reference_id":id,"calibration":super::references_schema::calibration()}),
+            &["reference_id", "calibration"],
+            true,
+        ),
+        definition(
+            "prumo.references.vectorize",
+            "Propõe segmentos horizontais e verticais de imagens raster com confiança e diferença geométrica. Nada é aplicado: aceite explicitamente com edit_references accept_traces.",
+            json!({"reference_id":id,"options":super::references_schema::vectorize_options()}),
+            &["reference_id", "options"],
+            true,
+        ),
+        definition(
+            "prumo.references.convert_preview",
+            "Prévia da conversão de traços selecionados em pilares, vigas e contornos de laje, com conferência dimensional contra a seção escolhida e código preview_sha256. As peças criadas ficam modeladas, não calculadas.",
+            json!({"reference_id":id,"conversion":super::references_schema::conversion()}),
+            &["reference_id", "conversion"],
+            true,
+        ),
+        definition(
+            "prumo.mechanics.inspect",
+            "Mostra, por nó, os graus de liberdade restringidos, elásticos, unilaterais ou acoplados, as liberações de extremidade e a biblioteca de hipóteses. Diagnostica mecanismos locais, como rótulas duplicadas, sem acrescentar rigidez. Não calcula esforços.",
+            json!({}),
+            &[],
+            true,
+        ),
+        definition(
+            "prumo.review.inspect",
+            "Revisão guiada antes do cálculo, nas etapas projeto, geometria, vínculos, materiais, ações e revisão. Cada pendência traz causa, localização por nome e UUID, impacto e alternativas, ordenadas por gravidade: impedimento, confirmação justificada ou informação. Impedimentos não podem ser confirmados. Concluir a revisão não aprova cálculo; a emissão validada permanece impedida enquanto o cálculo não existir.",
+            json!({}),
+            &[],
+            true,
+        ),
+        definition(
+            "prumo.patterns.inspect",
+            "Lista conjuntos repetidos, instâncias, cópias e o plano de atualização pela base: quais cópias seguem a base e quais permanecem como exceção. Lista também os modelos de partida com hipóteses e dados ainda não definidos. Os resultados invalidados por uma alteração aparecem na prévia de transação do mesmo comando. Não calcula.",
+            json!({}),
+            &[],
+            true,
+        ),
         definition(
             "prumo.surfaces.preview",
             "Confere contorno, aberturas, espessuras, nervuras, área material e quantidade por componente antes de salvar. Não produz malha ou cálculo de engenharia.",
@@ -316,7 +746,150 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
         result.push(definition("prumo.verification.run","Executa casos analíticos de viga, treliça e pórtico e rejeição de mecanismo. Retorna evidência SHA, unidade, plataforma, build, dependências e estado. Não calcula o projeto nem libera engenharia.",json!({}),&[],true));
     }
     if grant.allows(AccessScope::Calculation) {
+        let analysis_args = json!({
+            "expected_revision":{"type":"integer","minimum":1},
+            "formulation":{"type":"string","enum":["euler_bernoulli","timoshenko"]},
+            "formulation_justification":{"oneOf":[{"type":"null"},{"type":"string","maxLength":prumo_app::analysis::MAX_JUSTIFICATION_CHARACTERS}]},
+            "variable_section_subdivisions":{"type":"integer","minimum":1,"maximum":1000},
+            "surfaces":{"type":"object","additionalProperties":false,"properties":{
+                "target_size_m":{"oneOf":[{"type":"null"},{"type":"number","minimum":prumo_solver::mesh::MIN_TARGET_SIZE_M}]},
+                "refinement_level":{"type":"integer","minimum":0,"maximum":3},
+                "local_refinement_factor":{"type":"number","minimum":prumo_solver::mesh::MIN_REFINEMENT_FACTOR,"maximum":1},
+                "grading":{"type":"number","minimum":prumo_solver::mesh::MIN_GRADING,"maximum":prumo_solver::mesh::MAX_GRADING},
+                "formulation":{"type":"string","enum":["mitc4"]},
+                "drilling_factor":{"type":"number","minimum":1e-8,"maximum":1},
+                "support_connection":{"type":"string","enum":["node","section"],
+                    "description":"node (padrão): a barra de apoio toca a malha num único nó (momento concentrado, rotação singular). section: os nós da malha dentro da seção retangular ou circular da barra perpendicular à superfície seguem o nó da barra por vínculos rígidos explícitos (eliminação exata), listados no resumo da malha."}
+            }},
+            "diaphragm_max_deformation_ratio":{"type":"number","exclusiveMinimum":0,
+                "description":"Critério de uso do diafragma rígido: razão máxima entre a deformação estimada da laje no plano e o deslocamento lateral. Padrão 0,1 (triagem do Prumo, não normativa)."},
+            "diaphragm_max_opening_ratio":{"type":"number","minimum":0,"exclusiveMaximum":1,
+                "description":"Fração máxima de aberturas da laje para o diafragma rígido sem aviso. Padrão 0,3."},
+            "substructures":{"type":"array","maxItems":prumo_app::analysis::MAX_SUBSTRUCTURES,"items":{"type":"object","additionalProperties":false,
+                "properties":{"name":{"type":"string","minLength":1,"maxLength":prumo_app::analysis::MAX_SUBSTRUCTURE_NAME_CHARACTERS},
+                    "node_ids":{"type":"array","minItems":1,"maxItems":prumo_app::analysis::MAX_SUBSTRUCTURE_NODES,"items":{"type":"string","format":"uuid"}}},
+                "required":["name","node_ids"]},
+                "description":"Subsistemas condensados na solução (superelementos); os nós internos são recuperados após a solução do contorno."},
+            "second_order": second_order_schema(),
+            "modal": modal_schema(),
+            "member_states":{"type":"array","maxItems":prumo_app::MAX_MEMBER_STATES,"items":{"type":"object","additionalProperties":false,
+                "required":["member_id","behavior","justification"],
+                "properties":{
+                    "member_id":{"type":"string","format":"uuid"},
+                    "justification":{"type":"string","minLength":1,"maxLength":prumo_solver::MAX_JUSTIFICATION_CHARACTERS},
+                    "behavior":{"oneOf":[
+                        {"type":"string","enum":["tension_only","compression_only"]},
+                        {"type":"object","additionalProperties":false,"required":["cable"],"properties":{"cable":{"type":"object","additionalProperties":false,"required":["pretension_n"],"properties":{"pretension_n":{"type":"number","minimum":0}}}}}
+                    ]}
+                }},
+                "description":"Tirantes, escoras e cabos só desta análise, somados aos gravados no modelo por put_one_way_member. A mesma barra nas duas listas é recusada. Exige second_order."},
+            "loads":loads_schema()
+        });
+        result.push(definition(
+            "prumo.analysis.run",
+            "Executa a análise estática linear de pórticos, treliças e cascas da revisão informada num processo isolado, com o caso 'acoes' (ações nodais) e os casos das ações em 'loads' (peso próprio pela densidade do material, cargas de área, linha, ponto e parede na posição real, lajes por área tributária e ações rastreadas isoladamente), sempre transferidas pelos elementos analíticos e nunca direto aos apoios; devolve o livro de balanço (load_balance) com fechamento por caso, origem e pavimento. Superfícies analíticas viram cascas MITC4 com malha própria (aberturas, pontos obrigatórios nos apoios, refinamento local). Vínculos rígidos, equações de vínculo e diafragmas do modelo entram como restrições exatas (eliminação mestre–escravo, sem penalidade); restrições redundantes, conflitantes ou circulares são recusadas antes do cálculo com nó, grau e vínculo. Diafragma rígido informa centro de rigidez, excentricidade e critério de uso. Subsistemas podem ser condensados com recuperação dos internos. Recusa apoios unilaterais, seções excêntricas, apoios de borda e regiões de espessura ainda não suportadas, com código e entidade. Retorna estado, deslocamentos, reações, esforços, resultantes de casca, forças nos vínculos, energia, qualidade de malha, pontos singulares, equilíbrio e hash. Picos singulares nunca são valores de dimensionamento. Com escopo de modelo registra o resumo no grafo de dependências; não altera o modelo e não libera dimensionamento.",
+            analysis_args.clone(),
+            &["expected_revision"],
+            false,
+        ));
+        result.push(definition(
+            "prumo.analysis.mesh_study",
+            "Estudo de convergência de malha das cascas: resolve três malhas aninhadas (nível informado, +1, +2) e calcula ordem observada, extrapolação de Richardson e GCI para trabalho externo, reações, deslocamento máximo, energia e momentos, com critérios registrados antes. Classifica cada grandeza como convergida, não convergida ou singular; pico em zona singular nunca é valor de dimensionamento. Registra a malha mais fina no grafo de dependências; não altera o modelo.",
+            analysis_args,
+            &["expected_revision"],
+            false,
+        ));
+        result.push(definition(
+            "prumo.analysis.mesh_study_last",
+            "Consulta o último estudo de malha desta sessão e se ele ainda corresponde ao modelo atual.",
+            json!({}),
+            &[],
+            true,
+        ));
+        result.push(definition(
+            "prumo.analysis.nonlinear_run",
+            "Executa a análise não linear física (PRU-027) num processo isolado: barras por fibras com as leis constitutivas declaradas no projeto (put_constitutive_law, put_fiber_section, put_nonlinear_member, put_nonlinear_spring em edit_mechanics), Newton-Raphson completo com controle de carga ou de deslocamento e bissecção, convergência simultânea por resíduo, deslocamento e energia. Cada trajetória parte do estado virgem; cada ação nodal é um caso (action_id) e sem action_id o fator multiplica todas as ações; combinações não são superpostas. Retorna leis e parâmetros com a origem, histórico de passos, estados de cada ponto de integração (rigidez tangente, fissuração, plastificação), estudos momento-curvatura e a dependência de trajetória. Não convergência, instabilidade (pivô negativo no estado convergido), mecanismo e estado fora do domínio da lei são informados com diagnóstico, sem valores, nunca aprovados; o cliente refaz a análise antes de aceitar a resposta. Tolerâncias acima dos tetos comuns (força 1e-6, deslocamento e energia 1e-3), cascas, vínculos acoplados, cargas distribuídas (options.base.loads) e a combinação com second_order são recusados. O livro de balanço não é produzido. Não aplica coeficientes normativos simplificados, não dimensiona e não libera emissão.",
+            nonlinear_args(),
+            &["expected_revision", "options"],
+            false,
+        ));
+        result.push(definition(
+            "prumo.analysis.nonlinear_last",
+            "Consulta o último resultado de análise não linear desta sessão e se ele ainda corresponde ao modelo, às leis e seções de fibras usadas, às molas, aos apoios e às ações atuais.",
+            json!({}),
+            &[],
+            true,
+        ));
+        result.push(definition(
+            "prumo.analysis.load_balance",
+            "Consulta o livro de balanço de cargas do último cálculo desta sessão: ações por caso, origem e pavimento, reações, fechamento global e por pavimento dentro da tolerância fixada, forças que cada componente troca com vizinhos, apoios e vínculos, e o caminho das ações rastreadas até os apoios. Informa se o livro ainda corresponde ao modelo atual. Não libera dimensionamento.",
+            json!({}),
+            &[],
+            true,
+        ));
+        result.push(definition(
+            "prumo.analysis.last",
+            "Consulta o último resultado de análise linear desta sessão e se ele ainda corresponde ao modelo, ao material, às seções, aos apoios e às ações atuais.",
+            json!({}),
+            &[],
+            true,
+        ));
         result.push(definition("prumo.catalogue.section","Calcula área, centroide, inércias e torção de Saint-Venant para seção homogênea isotrópica na versão atual do catálogo. Retorna método e convergência; torção sem convergência não possui valor liberado. Não dimensiona o projeto.",json!({"entry_id":id}),&["entry_id"],true));
     }
     result
+}
+
+/// Esquema das opções da análise não linear. Os limites são conferidos de
+/// novo no serviço (`check_options`) e no motor, qualquer que seja o cliente.
+fn nonlinear_args() -> Value {
+    use prumo_app::nonlinear as nl;
+    use prumo_solver::{MAX_DISPLACEMENT_TOLERANCE, MAX_ENERGY_TOLERANCE, MAX_FORCE_TOLERANCE};
+    let label = json!({"type":"string","minLength":1,"maxLength":nl::MAX_LABEL_CHARACTERS,"pattern":"^[^/]+$"});
+    let id = json!({"type":"string","format":"uuid"});
+    let finite = json!({"type":"number"});
+    let control = json!({"oneOf":[
+        {"type":"object","additionalProperties":false,"properties":{"kind":{"const":"load"}},"required":["kind"]},
+        {"type":"object","additionalProperties":false,"properties":{"kind":{"const":"displacement"},
+            "node_id":id,"dof":{"type":"string","enum":["ux","uy","uz","rx","ry","rz"]},"target":finite},
+            "required":["kind","node_id","dof","target"],
+            "description":"Fator de carga incógnito; o deslocamento do grau (eixos de engenharia, m ou rad) vai até target. Traça ponto limite e amolecimento."}
+    ]});
+    let stage = json!({"type":"object","additionalProperties":false,"properties":{
+        "id":label,
+        "loads":{"type":"array","maxItems":nl::MAX_LOADS_PER_STAGE,"items":{"type":"object","additionalProperties":false,
+            "properties":{"action_id":{"oneOf":[{"type":"null"},id]},"factor":finite},"required":["factor"]},
+            "description":"Total ao fim da etapa (não incremento): Σ fator·ação. Sem action_id, todas as ações."},
+        "increments":{"type":"integer","minimum":1},
+        "control":control},
+        "required":["id","loads","increments","control"]});
+    let path = json!({"type":"object","additionalProperties":false,"properties":{
+        "id":label,"stages":{"type":"array","minItems":1,"maxItems":nl::MAX_STAGES,"items":stage}},
+        "required":["id","stages"]});
+    let study = json!({"type":"object","additionalProperties":false,"properties":{
+        "id":label,"section_id":id,"axis":{"type":"string","enum":["z","y"]},
+        "axial_force_n":finite,
+        "curvatures_per_m":{"type":"array","minItems":1,"maxItems":nl::MAX_STUDY_POINTS,"items":finite},
+        "characteristic_length_m":{"type":"number","exclusiveMinimum":0},
+        "tolerance":{"type":"number","exclusiveMinimum":0}},
+        "required":["id","section_id","axis","axial_force_n","curvatures_per_m","characteristic_length_m","tolerance"]});
+    let positive = json!({"type":"number","exclusiveMinimum":0});
+    let controls = json!({"type":"object","additionalProperties":false,"properties":{
+        "max_iterations":{"type":"integer","minimum":1},"max_bisections":{"type":"integer","minimum":0},
+        "force_tolerance":{"type":"number","exclusiveMinimum":0,"maximum":MAX_FORCE_TOLERANCE},
+        "displacement_tolerance":{"type":"number","exclusiveMinimum":0,"maximum":MAX_DISPLACEMENT_TOLERANCE},
+        "energy_tolerance":{"type":"number","exclusiveMinimum":0,"maximum":MAX_ENERGY_TOLERANCE},
+        "max_steps":{"type":"integer","minimum":1},"divergence_ratio":positive,
+        "max_history_values":{"type":"integer","minimum":1}},
+        "required":["max_iterations","max_bisections","force_tolerance","displacement_tolerance",
+            "energy_tolerance","max_steps","divergence_ratio","max_history_values"],
+        "description":"Critérios fixados antes do cálculo e copiados no resultado; o motor recusa valores fora dos seus limites."});
+    json!({
+        "expected_revision":{"type":"integer","minimum":1},
+        "options":{"type":"object","additionalProperties":false,"properties":{
+            "base":{"type":"object","description":"Opções da tradução comum (as mesmas de prumo.analysis.run, sem expected_revision)."},
+            "paths":{"type":"array","maxItems":nl::MAX_PATHS,"items":path},
+            "section_studies":{"type":"array","maxItems":nl::MAX_SECTION_STUDIES,"items":study},
+            "controls":controls},
+            "required":["paths"]}
+    })
 }

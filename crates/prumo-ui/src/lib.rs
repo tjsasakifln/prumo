@@ -20,13 +20,26 @@ mod catalogue;
 pub use catalogue::CatalogueView;
 mod viewport;
 pub use viewport::ViewportView;
+pub mod analysis;
 pub mod assemblies;
 pub mod framing;
+pub mod ifc;
 pub mod layout;
+pub mod mechanics;
+pub mod nonlinear;
+pub mod patterns;
+pub mod references;
+pub mod review;
 pub mod surfaces;
+use analysis::AnalysisPanel;
 use assemblies::AssemblyPanel;
 use framing::FramingPanel;
+use ifc::IfcPanel;
 use layout::LayoutPanel;
+use mechanics::MechanicsPanel;
+use patterns::PatternsPanel;
+use references::ReferencePanel;
+use review::ReviewPanel;
 use surfaces::SurfacePanel;
 
 fn keyboard_reveal_active(ui: &egui::Ui) -> bool {
@@ -111,6 +124,8 @@ pub enum UiAction {
             prumo_domain::catalogue::PhysicalValue,
         >,
     ),
+    /// Host reads the IFC file chosen on the local computer (PRU-018).
+    LoadIfcFile(String),
     Open(String),
     Refresh,
     RefreshRegistry,
@@ -119,7 +134,13 @@ pub enum UiAction {
     AssessCapability(String),
     RunQualification,
     CancelQualification,
+    RunAnalysis(Box<analysis::AnalysisRequest>),
+    /// PRU-027: análise não linear física pelo mesmo serviço do MCP.
+    RunNonlinearAnalysis(nonlinear::NonlinearRequest),
+    CancelAnalysis,
     Command(Box<Command>),
+    /// PRU-017: the host reads the chosen local file and imports it.
+    ImportReference(Box<references::ReferenceImportRequest>),
     Storage(Box<prumo_domain::storage::StorageAction>),
 }
 
@@ -135,6 +156,13 @@ pub struct ProjectView {
     pub framing: FramingPanel,
     pub surfaces: SurfacePanel,
     pub assemblies: AssemblyPanel,
+    pub mechanics: MechanicsPanel,
+    pub patterns: PatternsPanel,
+    pub review: ReviewPanel,
+    pub references: ReferencePanel,
+    pub ifc: IfcPanel,
+    pub analysis: AnalysisPanel,
+    pub nonlinear: nonlinear::NonlinearPanel,
     pub transactions: TransactionView,
     pub geometry: GeometryView,
     pub catalogue: CatalogueView,
@@ -163,6 +191,13 @@ impl Default for ProjectView {
             framing: FramingPanel::default(),
             surfaces: SurfacePanel::default(),
             assemblies: AssemblyPanel::default(),
+            mechanics: MechanicsPanel::default(),
+            patterns: PatternsPanel::default(),
+            review: ReviewPanel::default(),
+            references: ReferencePanel::default(),
+            ifc: IfcPanel::default(),
+            analysis: AnalysisPanel::default(),
+            nonlinear: nonlinear::NonlinearPanel::default(),
             transactions: TransactionView::default(),
             geometry: GeometryView::default(),
             catalogue: CatalogueView::default(),
@@ -245,7 +280,7 @@ impl ProjectView {
             .inner;
         ui.label(
             RichText::new(
-                "Modelagem BIM disponível. Cálculo e dimensionamento ainda não disponíveis.",
+                "Modelagem BIM disponível. Análise linear em qualificação; dimensionamento não disponível.",
             )
             .color(Color32::from_rgb(244, 198, 105)),
         );
@@ -291,10 +326,17 @@ impl ProjectView {
                     self.viewport.diagnostics(&mut columns[1], project, self.geometry.report.as_ref(), &mut actions);
                 });
                 ui.separator();
+                ui.add_enabled_ui(selected, |ui| self.references.show(ui, project, &mut actions));
                 ui.add_enabled_ui(selected, |ui| self.layout.show(ui, project, &mut actions));
                 ui.add_enabled_ui(selected, |ui| self.framing.show(ui, project, &mut actions));
                 ui.add_enabled_ui(selected, |ui| self.surfaces.show(ui, project, &mut actions));
                 ui.add_enabled_ui(selected, |ui| self.assemblies.show(ui, project, &mut actions));
+                ui.add_enabled_ui(selected, |ui| self.mechanics.show(ui, project, &mut actions));
+                ui.add_enabled_ui(selected, |ui| self.patterns.show(ui, project, &mut actions));
+                ui.add_enabled_ui(selected, |ui| self.review.show(ui, project, &mut actions));
+                ui.add_enabled_ui(selected, |ui| self.ifc.show(ui, project, &mut actions));
+                ui.add_enabled_ui(selected, |ui| self.analysis.show(ui, project, &mut actions));
+                ui.add_enabled_ui(selected, |ui| self.nonlinear.show(ui, project, &mut actions));
                 ui.add_enabled_ui(selected, |ui| self.model.show(ui, project, &mut actions));
                 ui.separator();
                 ui.heading("Objetos do projeto");

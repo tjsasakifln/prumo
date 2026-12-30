@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+prumo-solver.workspace = true
 prumo-domain.workspace = true
 prumo-app.workspace = true
 prumo-ui.workspace = true
@@ -15,6 +16,7 @@ serde_json.workspace = true
 [dev-dependencies]
 egui_kittest = "=0.37.0"
 tempfile.workspace = true
+uuid.workspace = true
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
 
 [lints]

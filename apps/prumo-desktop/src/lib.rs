@@ -30,12 +30,34 @@ impl Drop for QualificationJob {
     }
 }
 
+enum AnalysisOutcome {
+    Linear(Box<prumo_app::LinearAnalysisReport>),
+    MeshStudy(Box<prumo_app::MeshStudyReport>),
+    Nonlinear(Box<prumo_app::NonlinearAnalysisReport>),
+}
+
+struct AnalysisJob {
+    cancel: Arc<AtomicBool>,
+    receiver: mpsc::Receiver<Result<AnalysisOutcome, prumo_app::AppError>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for AnalysisJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 pub struct Desktop {
     pub view: ProjectView,
     pub project: Option<Project>,
     project_basis_sha256: Option<String>,
     service: Option<ProjectService>,
     qualification: Option<QualificationJob>,
+    analysis: Option<AnalysisJob>,
 }
 
 impl Desktop {
@@ -50,6 +72,7 @@ impl Desktop {
             project_basis_sha256: None,
             service: None,
             qualification: None,
+            analysis: None,
         };
         app.select(path, false);
         app
@@ -61,10 +84,14 @@ impl Desktop {
         self.view.framing = Default::default();
         self.view.surfaces = Default::default();
         self.view.assemblies = Default::default();
+        self.view.references = Default::default();
+        self.view.ifc = Default::default();
         self.view.transactions = Default::default();
         self.view.geometry = Default::default();
         self.view.catalogue = Default::default();
         self.qualification = None;
+        self.analysis = None;
+        self.view.analysis = Default::default();
         self.view.components = Default::default();
         self.view.registry = Default::default();
         self.view.model = Default::default();
@@ -127,7 +154,8 @@ impl Desktop {
 
     pub fn render(&mut self, ui: &mut eframe::egui::Ui) {
         self.poll_qualification();
-        if self.qualification.is_some() {
+        self.poll_analysis();
+        if self.qualification.is_some() || self.analysis.is_some() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
@@ -138,6 +166,31 @@ impl Desktop {
         }
         if changed {
             ui.ctx().request_repaint();
+        }
+    }
+
+    /// PRU-018: reads the IFC file chosen on this computer, bounded by the
+    /// import limit, and hands only its text to the panel. Nothing is written.
+    fn load_ifc_file(&mut self, path: &str) {
+        let Some(project) = &self.project else {
+            self.view
+                .report("Abra o projeto antes de ler um arquivo IFC.", true);
+            return;
+        };
+        match read_ifc_file(std::path::Path::new(path.trim())) {
+            Ok((name, content)) => {
+                self.view.ifc.load(project, name, content);
+                if self.view.ifc.diff.is_some() {
+                    self.view.report(
+                        "Arquivo IFC lido. Confira perdas e diferenças antes de importar.",
+                        false,
+                    );
+                } else {
+                    let message = self.view.ifc.message.clone();
+                    self.view.report(message, true);
+                }
+            }
+            Err(error) => self.view.report(error, true),
         }
     }
 
@@ -303,6 +356,13 @@ impl Desktop {
                     Err(error) => self.view.report(error.to_string(), true),
                 }
             }
+            UiAction::RunAnalysis(request) => self.start_analysis(*request),
+            UiAction::RunNonlinearAnalysis(request) => self.start_nonlinear_analysis(request),
+            UiAction::CancelAnalysis => {
+                if let Some(job) = &self.analysis {
+                    job.cancel.store(true, Ordering::Release);
+                }
+            }
             UiAction::CancelQualification => {
                 if let Some(job) = &self.qualification {
                     job.cancel.store(true, Ordering::Release);
@@ -320,7 +380,35 @@ impl Desktop {
                     }
                 }
             }
+            UiAction::LoadIfcFile(path) => self.load_ifc_file(&path),
             UiAction::Open(path) => self.select(PathBuf::from(path), true),
+            UiAction::ImportReference(request) => {
+                let Some(project) = &self.project else {
+                    self.view
+                        .report("Abra o projeto antes de importar referências.", true);
+                    return;
+                };
+                let revision = project.revision;
+                match prumo_app::reference_import_from_host_file(
+                    std::path::Path::new(&request.path),
+                    &request.name,
+                    request.unit,
+                    request.paper_scale_denominator,
+                ) {
+                    Ok(reference) => {
+                        self.dispatch(UiAction::command(prumo_app::Command::EditModel {
+                            expected_revision: revision,
+                            edit: prumo_domain::model::ModelEdit::EditReferences {
+                                command: prumo_domain::references::ReferenceEdit::Import {
+                                    id: request.id,
+                                    reference: Box::new(reference),
+                                },
+                            },
+                        }))
+                    }
+                    Err(error) => self.view.report(error.to_string(), true),
+                }
+            }
             UiAction::Refresh => {
                 if let Some(service) = &self.service {
                     match service.read_with_basis() {
@@ -350,6 +438,7 @@ impl Desktop {
                             self.refresh_registry();
                             self.refresh_storage();
                             self.refresh_transactions();
+                            self.refresh_analysis_state();
                         }
                         Err(prumo_app::AppError::PermissionDenied) => {
                             // Reopening is an explicit host action. A replaced
@@ -470,6 +559,7 @@ impl Desktop {
                 self.view.geometry.clear_evidence();
                 self.view.catalogue.clear_evidence();
                 self.refresh_transactions();
+                self.refresh_analysis_state();
                 return true;
             }
             Some(Ok(_)) => "O arquivo mudou depois da operação. Reabra para conferir o projeto atual antes de editar.".into(),
@@ -713,6 +803,241 @@ impl Desktop {
         });
     }
 
+    fn start_analysis(&mut self, request: prumo_ui::analysis::AnalysisRequest) {
+        if self.analysis.is_some() {
+            return;
+        }
+        if self.view.path != self.view.selected_path {
+            self.view.report(
+                "Abra o arquivo selecionado antes de iniciar a análise.",
+                true,
+            );
+            return;
+        }
+        let service = match self.editor_service() {
+            Ok(service) => service,
+            Err(error) => {
+                self.view.report(error.to_string(), true);
+                return;
+            }
+        };
+        let options = prumo_app::LinearAnalysisOptions {
+            formulation: if request.timoshenko {
+                prumo_solver::Formulation::Timoshenko
+            } else {
+                prumo_solver::Formulation::EulerBernoulli
+            },
+            formulation_justification: request.justification,
+            substructures: if request.condensed_nodes.is_empty() {
+                Vec::new()
+            } else {
+                vec![prumo_app::SubstructureRequest {
+                    name: "Subsistema condensado".into(),
+                    node_ids: request.condensed_nodes,
+                }]
+            },
+            surfaces: prumo_app::SurfaceMeshOptions {
+                target_size_m: request.mesh_size_m,
+                refinement_level: request.refinement_level,
+                support_connection: if request.section_connection {
+                    prumo_app::SupportConnection::Section
+                } else {
+                    prumo_app::SupportConnection::Node
+                },
+                ..Default::default()
+            },
+            second_order: request.second_order.as_ref().map(second_order_settings),
+            modal: request.modal.as_ref().map(modal_options),
+            loads: match serde_json::from_value(request.loads) {
+                Ok(loads) => loads,
+                Err(error) => {
+                    self.view.report(format!("Ações inválidas: {error}"), true);
+                    return;
+                }
+            },
+            ..Default::default()
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let (sender, receiver) = mpsc::channel();
+        let revision = request.expected_revision;
+        let study = request.mesh_study;
+        // O mesmo serviço usado pelo MCP (prumo.analysis.run / mesh_study).
+        let thread = thread::spawn(move || {
+            let result = if study {
+                service
+                    .run_mesh_study(revision, options, &worker_cancel)
+                    .map(|r| AnalysisOutcome::MeshStudy(Box::new(r)))
+            } else {
+                service
+                    .run_linear_analysis(revision, options, &worker_cancel)
+                    .map(|r| AnalysisOutcome::Linear(Box::new(r)))
+            };
+            let _ = sender.send(result);
+        });
+        self.view.analysis.running = true;
+        self.analysis = Some(AnalysisJob {
+            cancel,
+            receiver,
+            thread: Some(thread),
+        });
+    }
+
+    /// PRU-027: o mesmo serviço de `prumo.analysis.nonlinear_run`.
+    fn start_nonlinear_analysis(&mut self, request: prumo_ui::nonlinear::NonlinearRequest) {
+        if self.analysis.is_some() {
+            return;
+        }
+        if self.view.path != self.view.selected_path {
+            self.view.report(
+                "Abra o arquivo selecionado antes de iniciar a análise.",
+                true,
+            );
+            return;
+        }
+        let options: prumo_app::NonlinearAnalysisOptions =
+            match serde_json::from_value(request.options) {
+                Ok(options) => options,
+                Err(error) => {
+                    self.view.nonlinear.message = format!("Opções inválidas: {error}");
+                    return;
+                }
+            };
+        let service = match self.editor_service() {
+            Ok(service) => service,
+            Err(error) => {
+                self.view.report(error.to_string(), true);
+                return;
+            }
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let (sender, receiver) = mpsc::channel();
+        let revision = request.expected_revision;
+        let thread = thread::spawn(move || {
+            let result = service
+                .run_nonlinear_analysis(revision, options, &worker_cancel)
+                .map(|r| AnalysisOutcome::Nonlinear(Box::new(r)));
+            let _ = sender.send(result);
+        });
+        self.view.nonlinear.running = true;
+        self.analysis = Some(AnalysisJob {
+            cancel,
+            receiver,
+            thread: Some(thread),
+        });
+    }
+
+    /// Recebe o resultado do processo de cálculo sem bloquear a interface.
+    pub fn poll_analysis(&mut self) {
+        let result = self
+            .analysis
+            .as_ref()
+            .and_then(|job| match job.receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(prumo_app::AppError::InvalidInput(
+                        "A análise foi encerrada sem resposta.".into(),
+                    )))
+                }
+            });
+        let Some(result) = result else {
+            return;
+        };
+        self.analysis = None;
+        self.view.analysis.running = false;
+        self.view.nonlinear.running = false;
+        if let Ok(AnalysisOutcome::Nonlinear(report)) = &result {
+            let accepted = report.status == "solved";
+            match serde_json::to_value(report) {
+                Ok(value) => self.view.nonlinear.report = Some(value),
+                Err(error) => {
+                    self.view.report(error.to_string(), true);
+                    return;
+                }
+            }
+            if let Some(Ok((project, hash))) =
+                self.service.as_ref().map(ProjectService::read_with_basis)
+            {
+                self.project = Some(project);
+                self.project_basis_sha256 = Some(hash);
+                self.refresh_transactions();
+            }
+            self.refresh_analysis_state();
+            self.view.report(
+                if accepted {
+                    "Análise não linear concluída. Resultado em qualificação, sem dimensionamento."
+                } else {
+                    "A análise não linear não produziu resultado aceito. Confira a trajetória e os diagnósticos."
+                },
+                !accepted,
+            );
+            return;
+        }
+        let (status, value, study) = match result {
+            Ok(AnalysisOutcome::Linear(report)) => {
+                (report.status.clone(), serde_json::to_value(&report), false)
+            }
+            Ok(AnalysisOutcome::MeshStudy(report)) => {
+                (report.status.clone(), serde_json::to_value(&report), true)
+            }
+            Ok(AnalysisOutcome::Nonlinear(_)) => return,
+            Err(error) => {
+                self.view.report(error.to_string(), true);
+                return;
+            }
+        };
+        match value {
+            Ok(value) if study => self.view.analysis.study = Some(value),
+            Ok(value) => self.view.analysis.report = Some(value),
+            Err(error) => {
+                self.view.report(error.to_string(), true);
+                return;
+            }
+        }
+        // O registro do resumo cria uma revisão sem alterar o modelo.
+        if let Some(Ok((project, hash))) =
+            self.service.as_ref().map(ProjectService::read_with_basis)
+        {
+            self.project = Some(project);
+            self.project_basis_sha256 = Some(hash);
+            self.refresh_transactions();
+        }
+        self.refresh_analysis_state();
+        let accepted = if study {
+            status == "converged"
+        } else {
+            status == "solved"
+        };
+        self.view.report(
+            match (study, accepted) {
+                (false, true) => "Análise linear concluída. Resultado em qualificação, sem dimensionamento.",
+                (false, false) => "A análise não produziu resultado aceito. Confira os diagnósticos.",
+                (true, true) => "Estudo de malha concluído: grandezas regulares convergidas. Sem dimensionamento.",
+                (true, false) => "Estudo de malha sem convergência das grandezas regulares. Confira a classificação.",
+            },
+            !accepted,
+        );
+    }
+
+    fn refresh_analysis_state(&mut self) {
+        if let Some(service) = &self.service {
+            self.view.analysis.current = matches!(
+                service.last_linear_analysis(),
+                Ok(Some(last)) if last.current
+            );
+            self.view.analysis.study_current = matches!(
+                service.last_mesh_study(),
+                Ok(Some((_, current))) if current
+            );
+            self.view.nonlinear.current = matches!(
+                service.last_nonlinear_analysis(),
+                Ok(Some(last)) if last.current
+            );
+        }
+    }
+
     fn clear_qualification(&mut self) {
         self.qualification = None;
         self.view.components.running = false;
@@ -770,5 +1095,111 @@ impl Desktop {
 impl eframe::App for Desktop {
     fn ui(&mut self, ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
         eframe::egui::CentralPanel::default().show(ui, |ui| self.render(ui));
+    }
+}
+
+/// Reads a regular file of at most `MAX_SOURCE_BYTES` through the shared host
+/// reader (no links, pipes or devices; a file swapped or grown during the read
+/// is refused). The text must be valid UTF-8; other bytes are refused instead
+/// of being guessed.
+pub fn read_ifc_file(path: &std::path::Path) -> Result<(String, String), String> {
+    let bytes = prumo_app::read_regular_host_file(
+        path,
+        prumo_domain::ifc_import::MAX_SOURCE_BYTES as u64,
+        "importação IFC",
+    )
+    .map_err(|error| format!("Arquivo IFC recusado: {error}"))?;
+    let content = String::from_utf8(bytes)
+        .map_err(|_| "Arquivo IFC recusado: conteúdo não é texto STEP válido.".to_string())?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Arquivo IFC".into());
+    Ok((name, content))
+}
+
+/// Converte as escolhas do painel no contrato de segunda ordem do motor.
+/// Escolhas modais do painel no mesmo pedido do serviço usado pelo MCP.
+fn modal_options(request: &prumo_ui::analysis::ModalRequest) -> prumo_app::ModalOptions {
+    let origin = |source: &str, justification: &str| prumo_solver::ValueOrigin {
+        source: source.to_owned(),
+        justification: justification.to_owned(),
+    };
+    prumo_app::ModalOptions {
+        modes: request.modes,
+        mass_matrix: if request.lumped {
+            prumo_solver::MassMatrixKind::Lumped
+        } else {
+            prumo_solver::MassMatrixKind::Consistent
+        },
+        segments_per_member: request.segments_per_member,
+        max_iterations: request.max_iterations,
+        material_density: request.material_density,
+        nodal_masses: request
+            .nodal_masses
+            .iter()
+            .map(|n| prumo_app::ModalNodalMass {
+                node_id: n.node_id,
+                translational_kg: [n.kg; 3],
+                rotational_kg_m2: [0.0; 3],
+                origin: origin(&n.source, &n.justification),
+            })
+            .collect(),
+        actions_as_mass: request
+            .actions
+            .as_ref()
+            .map(|actions| prumo_app::ActionsAsMass {
+                nature: if actions.nature == "variable" {
+                    prumo_solver::LoadMassNature::Variable
+                } else {
+                    prumo_solver::LoadMassNature::Permanent
+                },
+                factor: actions.factor,
+                origin: origin(&actions.source, &actions.justification),
+                excludes_self_weight: actions.excludes_self_weight,
+            }),
+        participation: prumo_solver::ParticipationCriterion {
+            directions: [
+                prumo_solver::Direction::X,
+                prumo_solver::Direction::Y,
+                prumo_solver::Direction::Z,
+            ]
+            .into_iter()
+            .zip(request.directions)
+            .filter_map(|(d, on)| on.then_some(d))
+            .collect(),
+            minimum_ratio: request.minimum_ratio,
+            origin: origin(&request.source, &request.justification),
+        },
+    }
+}
+
+fn second_order_settings(
+    request: &prumo_ui::analysis::SecondOrderRequest,
+) -> prumo_solver::NonlinearSettings {
+    prumo_solver::NonlinearSettings {
+        formulation: match request.formulation {
+            "first_order" => prumo_solver::GeometricFormulation::FirstOrder,
+            "corotational" => prumo_solver::GeometricFormulation::Corotational,
+            _ => prumo_solver::GeometricFormulation::PDelta,
+        },
+        segments_per_member: request.segments_per_member,
+        load_steps: request.load_steps,
+        buckling: request
+            .buckling
+            .then(prumo_solver::BucklingSettings::default),
+        imperfections: request
+            .sway
+            .iter()
+            .map(|sway| prumo_solver::Imperfection::GlobalSway {
+                direction: sway.direction,
+                ratio: sway.ratio,
+                origin: prumo_solver::ImperfectionOrigin {
+                    source: sway.source.clone(),
+                    justification: sway.justification.clone(),
+                },
+            })
+            .collect(),
+        ..Default::default()
     }
 }

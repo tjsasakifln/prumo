@@ -497,7 +497,7 @@ impl ViewportView {
             ui.collapsing("Propriedades da seleção",|ui| {
                 ui.label(format!("Início: {:.6}, {:.6}, {:.6} m",object.start_m[0],object.start_m[1],object.start_m[2]));
                 ui.label(format!("Fim: {:.6}, {:.6}, {:.6} m",object.end_m[0],object.end_m[1],object.end_m[2]));
-                ui.label(if object.role==prumo_domain::model::PhysicalRole::VisualOnly{"Referência arquitetônica ou visual. Não participa de análise."}else{"Fonte analítica modelada. Cálculo ainda não disponível."});
+                ui.label(if object.role==prumo_domain::model::PhysicalRole::VisualOnly{"Referência arquitetônica ou visual. Não participa de análise."}else{"Fonte analítica modelada. Verificação e dimensionamento ainda não disponíveis."});
                 let ids:Vec<_>=project.model.links.iter().filter(|link|link.physical_id==object.id).map(|link|link.analytical_id.to_string()).collect();
                 ui.label(format!("Relações analíticas: {}",if ids.is_empty(){"Nenhuma".into()}else{ids.join(", ")}));
                 if let Some(material)=object.material_id.and_then(|id|project.model.materials.iter().find(|m|m.id==id)) {ui.label(format!("Material: {}",material.name));}

@@ -367,6 +367,56 @@ impl ProjectService {
         })
     }
 
+    /// Records a result derived from the current revision without editing the
+    /// model. It is a new revision with no source effects, so history does not
+    /// offer it for undo, and a changed basis is a conflict.
+    pub(super) fn commit_derived_result(
+        &self,
+        expected_revision: u64,
+        operation: &str,
+        request: Value,
+        apply: impl FnOnce(&mut Project) -> Result<Uuid, AppError>,
+    ) -> Result<(Project, Uuid), AppError> {
+        self.require_write()?;
+        let _lock = self.lock()?;
+        let original = self.load_editor_basis()?;
+        self.grant.check_full_read(&original.project)?;
+        check_basis(&original.project, original.project.id, expected_revision)?;
+        let mut after = original.project.clone();
+        let id = apply(&mut after)?;
+        self.grant.check_delta(&original.project, &after)?;
+        let (effects, invalidated_result_ids) =
+            self.finalize(&original.project, &mut after, operation)?;
+        let before_snapshot_sha256 = model_snapshot(&original.project)
+            .map_err(invalid_input)?
+            .sha256;
+        let after_snapshot_sha256 = model_snapshot(&after).map_err(invalid_input)?.sha256;
+        if !effects.is_empty() || before_snapshot_sha256 != after_snapshot_sha256 {
+            return Err(AppError::PlanConflict);
+        }
+        let request_sha256 = hash_bytes(&serde_json::to_vec(&request)?);
+        let plan_sha256 = hash_bytes(&serde_json::to_vec(
+            &json!({"request": request, "before": before_snapshot_sha256, "after": after_snapshot_sha256, "actor": self.actor}),
+        )?);
+        let receipt = TransactionReceipt {
+            command_id: Uuid::new_v4(),
+            project_id: original.project.id,
+            base_revision: original.project.revision,
+            committed_revision: after.revision,
+            actor: self.actor.clone(),
+            kind: TransactionKind::Apply,
+            target_command_id: None,
+            request_sha256,
+            plan_sha256,
+            before_snapshot_sha256,
+            after_snapshot_sha256,
+            effects,
+            invalidated_result_ids,
+        };
+        self.save_receipt(&original, &after, &receipt, request)?;
+        Ok((after, id))
+    }
+
     fn finalize(
         &self,
         before_project: &Project,
