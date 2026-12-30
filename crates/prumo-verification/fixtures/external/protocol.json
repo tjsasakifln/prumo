@@ -1,0 +1,96 @@
+{
+ "schema_version": 1,
+ "rule": "Para cada grupo, |prumo - referência| <= tolerância × maior módulo do grupo na referência. Fixado antes da primeira comparação; não pode ser alargado para aprovar um resultado.",
+ "engines": {
+  "opensees": "openseespy 3.8.0.0",
+  "pynite": "PyNiteFEA 3.4.0"
+ },
+ "cases": {
+  "frame-euler-bernoulli": {
+   "engines": [
+    "opensees",
+    "pynite"
+   ],
+   "tolerances": {
+    "translation": 1e-06,
+    "rotation": 1e-06,
+    "reaction_force": 1e-06,
+    "reaction_moment": 1e-06,
+    "member_end_force": 1e-06,
+    "member_end_moment": 1e-06
+   },
+   "rationale": "Mesma formulação discreta exata nos nós; só há arredondamento e solução linear."
+  },
+  "frame-timoshenko": {
+   "engines": [
+    "opensees"
+   ],
+   "tolerances": {
+    "translation": 1e-06,
+    "rotation": 1e-06,
+    "reaction_force": 1e-06,
+    "reaction_moment": 1e-06,
+    "member_end_force": 1e-06,
+    "member_end_moment": 1e-06
+   },
+   "rationale": "Mesma formulação discreta exata nos nós; só há arredondamento e solução linear."
+  },
+  "frame-releases-springs": {
+   "engines": [
+    "opensees",
+    "pynite"
+   ],
+   "tolerances": {
+    "translation": 1e-06,
+    "rotation": 1e-06,
+    "reaction_force": 1e-06,
+    "reaction_moment": 1e-06,
+    "member_end_force": 1e-06,
+    "member_end_moment": 1e-06
+   },
+   "rationale": "Mesma formulação discreta exata nos nós; só há arredondamento e solução linear."
+  },
+  "space-truss": {
+   "engines": [
+    "opensees"
+   ],
+   "tolerances": {
+    "translation": 1e-06,
+    "rotation": 1e-06,
+    "reaction_force": 1e-06,
+    "reaction_moment": 1e-06,
+    "member_end_force": 1e-06,
+    "member_end_moment": 1e-06
+   },
+   "rationale": "Mesma formulação discreta exata nos nós; só há arredondamento e solução linear."
+  },
+  "floor-gravity": {
+   "engines": [
+    "opensees"
+   ],
+   "tolerances": {
+    "translation": 0.02,
+    "rotation": 0.02,
+    "reaction_force": 0.02,
+    "reaction_moment": 0.05,
+    "member_end_force": 0.02,
+    "member_end_moment": 0.05
+   },
+   "rationale": "Mesma malha e mesmo tipo de elemento (MITC4), com tratamentos próprios de membrana, giro no plano e carga; a tolerância cobre essa diferença de formulação, não a de discretização."
+  },
+  "floor-lateral": {
+   "engines": [
+    "opensees"
+   ],
+   "tolerances": {
+    "translation": 0.02,
+    "rotation": 0.02,
+    "reaction_force": 0.02,
+    "reaction_moment": 0.05,
+    "member_end_force": 0.02,
+    "member_end_moment": 0.05
+   },
+   "rationale": "Mesma malha e mesmo tipo de elemento (MITC4), com tratamentos próprios de membrana, giro no plano e carga; a tolerância cobre essa diferença de formulação, não a de discretização."
+  }
+ }
+}
