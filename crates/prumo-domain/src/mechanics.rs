@@ -341,6 +341,43 @@ pub struct OffsetInput {
     pub justification: String,
 }
 
+/// Bar that works in one sense only (PRU-022). It has axial stiffness only and
+/// its state depends on the solution: the linear analysis refuses it and the
+/// active set of PRU-026 solves it.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OneWayBehavior {
+    /// Tie: no stiffness in compression.
+    TensionOnly {},
+    /// Strut: no stiffness in tension.
+    CompressionOnly {},
+    /// Straight cable: tie with an initial tension, in newtons.
+    Cable {
+        #[serde(deserialize_with = "crate::numeric::scalar")]
+        pretension_n: f64,
+    },
+}
+impl OneWayBehavior {
+    pub const fn label(&self) -> &'static str {
+        match self {
+            OneWayBehavior::TensionOnly {} => "tirante (só tração)",
+            OneWayBehavior::CompressionOnly {} => "escora (só compressão)",
+            OneWayBehavior::Cable { .. } => "cabo protendido",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OneWayMemberInput {
+    pub member_id: Uuid,
+    pub behavior: OneWayBehavior,
+    pub justification: String,
+}
+
+/// Largest initial cable tension accepted, in newtons.
+pub const MAX_PRETENSION_N: f64 = 1.0e12;
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Support {
@@ -381,6 +418,13 @@ pub struct MemberOffset {
     pub justification: String,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OneWayMember {
+    pub id: Uuid,
+    pub spec: OneWayMemberInput,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MechanicsState {
@@ -393,6 +437,9 @@ pub struct MechanicsState {
     pub diaphragms: Vec<Diaphragm>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub equations: Vec<ConstraintEquation>,
+    /// PRU-022: ties, struts and cables.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub one_way_members: Vec<OneWayMember>,
     /// PRU-027: leis constitutivas, seções de fibras, barras e molas não lineares.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub laws: Vec<crate::nonlinear::ConstitutiveLaw>,
@@ -412,6 +459,7 @@ impl MechanicsState {
             + self.offsets.len()
             + self.diaphragms.len()
             + self.equations.len()
+            + self.one_way_members.len()
             + self.laws.len()
             + self.fiber_sections.len()
             + self.nonlinear_members.len()
@@ -445,6 +493,10 @@ pub enum MechanicsEdit {
     PutConstraintEquation {
         id: Uuid,
         equation: ConstraintEquationInput,
+    },
+    PutOneWayMember {
+        id: Uuid,
+        member: OneWayMemberInput,
     },
     /// PRU-027.
     PutConstitutiveLaw {
@@ -498,6 +550,7 @@ pub fn register_ids(project: &Project, ids: &mut BTreeSet<Uuid>) -> Result<(), D
         .chain(state.offsets.iter().map(|x| x.id))
         .chain(state.diaphragms.iter().map(|x| x.id))
         .chain(state.equations.iter().map(|x| x.id))
+        .chain(state.one_way_members.iter().map(|x| x.id))
         .chain(crate::nonlinear::ids(&state))
     {
         crate::insert_id(ids, id)?;
@@ -529,6 +582,9 @@ pub fn active_values(project: &Project) -> Result<BTreeMap<Uuid, serde_json::Val
         put(x.id, serde_json::to_value(x))?;
     }
     for x in &state.equations {
+        put(x.id, serde_json::to_value(x))?;
+    }
+    for x in &state.one_way_members {
         put(x.id, serde_json::to_value(x))?;
     }
     for x in &state.laws {
@@ -721,6 +777,7 @@ pub fn validate_project(project: &Project) -> Result<(), DomainError> {
         }
     }
     validate_coupling(project, &state)?;
+    validate_one_way(project, &state)?;
     crate::nonlinear::validate(project, &state)?;
     let mut offset_members = BTreeSet::new();
     for offset in &state.offsets {
@@ -764,6 +821,60 @@ pub fn validate_project(project: &Project) -> Result<(), DomainError> {
         if (b - a).norm() <= crate::MIN_MEMBER_LENGTH_M {
             return Err(invalid(format!(
                 "{context}: as excentricidades anulam o comprimento deformável da barra."
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Ties, struts and cables: one per bar, and nothing on the bar that needs the
+/// bending or the constitutive law that an axial one-way bar does not have.
+fn validate_one_way(project: &Project, state: &MechanicsState) -> Result<(), DomainError> {
+    let mut members = BTreeSet::new();
+    for item in &state.one_way_members {
+        let spec = &item.spec;
+        let member = project
+            .model
+            .analytical_members
+            .iter()
+            .find(|m| m.id == spec.member_id)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "Barra de um só sentido ({}): barra analítica {} inexistente.",
+                    item.id, spec.member_id
+                ))
+            })?;
+        let context = format!("Barra '{}' como {}", member.name, spec.behavior.label());
+        validate_justification(&spec.justification, &context)?;
+        if !members.insert(spec.member_id) {
+            return Err(invalid(format!(
+                "{context}: a barra já tem outra hipótese de um só sentido; edite a existente."
+            )));
+        }
+        if let OneWayBehavior::Cable { pretension_n } = spec.behavior
+            && !(pretension_n.is_finite() && (0.0..=MAX_PRETENSION_N).contains(&pretension_n))
+        {
+            return Err(invalid(format!(
+                "{context}: a protensão deve ser finita e não negativa, em N."
+            )));
+        }
+        if let Some(release) = state
+            .releases
+            .iter()
+            .find(|r| r.spec.member_id == spec.member_id)
+        {
+            return Err(invalid(format!(
+                "{context}: a barra só tem rigidez axial, e a liberação {} contradiz isso. Retire a liberação.",
+                release.id
+            )));
+        }
+        if state
+            .nonlinear_members
+            .iter()
+            .any(|m| m.spec.member_id == spec.member_id)
+        {
+            return Err(invalid(format!(
+                "{context}: a barra já tem seção de fibras não linear; escolha uma das duas hipóteses."
             )));
         }
     }
@@ -949,6 +1060,9 @@ pub fn apply(
                 ConstraintEquation { id, spec: equation }
             )
         }
+        MechanicsEdit::PutOneWayMember { id, member } => {
+            put!(state.one_way_members, id, OneWayMember { id, spec: member })
+        }
         MechanicsEdit::PutConstitutiveLaw { id, law } => {
             put!(
                 state.laws,
@@ -985,6 +1099,7 @@ pub fn apply(
             state.offsets.retain(|x| x.id != id);
             state.diaphragms.retain(|x| x.id != id);
             state.equations.retain(|x| x.id != id);
+            state.one_way_members.retain(|x| x.id != id);
             state.laws.retain(|x| x.id != id);
             state.fiber_sections.retain(|x| x.id != id);
             state.nonlinear_members.retain(|x| x.id != id);
@@ -1337,7 +1452,11 @@ pub fn analyse(project: &Project) -> Result<MechanicsReport, DomainError> {
     let mut counts = DofCounts::default();
     for member in &project.model.analytical_members {
         let behavior = crate::framing::analytical_behavior(project, member.id)?;
-        let axial_only = behavior == crate::framing::MemberBehavior::AxialOnly;
+        let axial_only = behavior == crate::framing::MemberBehavior::AxialOnly
+            || state
+                .one_way_members
+                .iter()
+                .any(|m| m.spec.member_id == member.id);
         let axes_columns = member_axes(project, member)?;
         let axes = [
             [axes_columns[0][0], axes_columns[1][0], axes_columns[2][0]],

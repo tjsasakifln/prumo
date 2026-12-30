@@ -781,7 +781,8 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
                         {"type":"string","enum":["tension_only","compression_only"]},
                         {"type":"object","additionalProperties":false,"required":["cable"],"properties":{"cable":{"type":"object","additionalProperties":false,"required":["pretension_n"],"properties":{"pretension_n":{"type":"number","minimum":0}}}}}
                     ]}
-                }}},
+                }},
+                "description":"Tirantes, escoras e cabos só desta análise, somados aos gravados no modelo por put_one_way_member. A mesma barra nas duas listas é recusada. Exige second_order."},
             "loads":loads_schema()
         });
         result.push(definition(

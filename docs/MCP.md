@@ -53,7 +53,7 @@ As mutações paramétricas são variantes de `prumo.model.edit`, também aceita
 | `edit_layout` | `command.operation` | `put_level`, `put_axis`, `put_frame`, `bind_object`, `unbind_object` |
 | `edit_framing` | `command.operation` | `put_member`, `create_truss` |
 | `edit_surfaces` | `command.action` | `create`, `update`, `set_openings`, `set_supports` |
-| `edit_mechanics` | `command.operation` | `put_support`, `put_release`, `put_rigid_link`, `put_offset`, `put_diaphragm`, `put_constraint_equation`, `put_constitutive_law`, `put_fiber_section`, `put_nonlinear_member`, `put_nonlinear_spring` (PRU-027), `remove` |
+| `edit_mechanics` | `command.operation` | `put_support`, `put_release`, `put_rigid_link`, `put_offset`, `put_diaphragm`, `put_constraint_equation`, `put_one_way_member`, `put_constitutive_law`, `put_fiber_section`, `put_nonlinear_member`, `put_nonlinear_spring` (PRU-027), `remove` |
 | `edit_review` | `command.operation` | `acknowledge`, `withdraw` |
 | `edit_patterns` | `command.operation` | `copy_set`, `copy_level`, `propagate`, `set_exception`, `batch_assign`, `create_starter` |
 | `edit_assemblies` | `command.action` | `create`, `update`, `adopt`, `promote`, `set_supports`, `set_continuities` |

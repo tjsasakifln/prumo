@@ -4,13 +4,19 @@ use crate::UiAction;
 use crate::layout::{choose, number, text_field};
 use prumo_domain::mechanics::{
     self, ContactSense, DiaphragmInput, DiaphragmKind, Dof, DofState, EndCondition,
-    HypothesisTemplate, MechanicsEdit, MemberEnd, ReleaseInput, RestraintFrame, RigidLinkInput,
-    Severity, SlabInPlane, SpringStiffness, SpringUnit, SupportCondition, SupportInput,
+    HypothesisTemplate, MechanicsEdit, MemberEnd, OneWayBehavior, OneWayMemberInput, ReleaseInput,
+    RestraintFrame, RigidLinkInput, Severity, SlabInPlane, SpringStiffness, SpringUnit,
+    SupportCondition, SupportInput,
 };
 use prumo_domain::{Command, Project, model::ModelEdit};
 use uuid::Uuid;
 
 const SUPPORT_KINDS: [&str; 4] = ["Livre", "Fixo", "Mola", "Unilateral"];
+const ONE_WAY_KINDS: [&str; 3] = [
+    "Tirante (só tração)",
+    "Escora (só compressão)",
+    "Cabo protendido",
+];
 const END_KINDS: [&str; 3] = ["Contínuo", "Liberado", "Mola"];
 
 pub struct MechanicsPanel {
@@ -29,6 +35,11 @@ pub struct MechanicsPanel {
     pub link_master: Option<Uuid>,
     pub link_slave: Option<Uuid>,
     pub link_justification: String,
+    /// PRU-022: tirante, escora ou cabo.
+    pub one_way_member: Option<Uuid>,
+    pub one_way_kind: usize,
+    pub one_way_pretension_kn: String,
+    pub one_way_justification: String,
     /// PRU-024: diafragma do pavimento na cota do nó mestre.
     pub diaphragm_master: Option<Uuid>,
     pub diaphragm_kind: DiaphragmKind,
@@ -58,6 +69,10 @@ impl Default for MechanicsPanel {
             link_master: None,
             link_slave: None,
             link_justification: String::new(),
+            one_way_member: None,
+            one_way_kind: 0,
+            one_way_pretension_kn: "0".into(),
+            one_way_justification: String::new(),
             diaphragm_master: None,
             diaphragm_kind: DiaphragmKind::Rigid,
             diaphragm_name: "Diafragma".into(),
@@ -228,6 +243,22 @@ impl MechanicsPanel {
         })
     }
 
+    fn one_way_input(&self) -> Result<OneWayMemberInput, String> {
+        Ok(OneWayMemberInput {
+            member_id: self
+                .one_way_member
+                .ok_or("Selecione a barra de um só sentido.")?,
+            behavior: match self.one_way_kind {
+                0 => OneWayBehavior::TensionOnly {},
+                1 => OneWayBehavior::CompressionOnly {},
+                _ => OneWayBehavior::Cable {
+                    pretension_n: number(&self.one_way_pretension_kn)? * 1.0e3,
+                },
+            },
+            justification: self.one_way_justification.clone(),
+        })
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui, project: &Project, actions: &mut Vec<UiAction>) {
         ui.collapsing("Apoios, liberações e molas", |ui| {
             ui.label("Cada hipótese é explícita, com unidade, eixo e justificativa. O Prumo não acrescenta rigidez para esconder mecanismo; nada aqui é cálculo.");
@@ -323,6 +354,27 @@ impl MechanicsPanel {
                 }
             }
             ui.separator();
+            ui.strong("Barra de um só sentido: tirante, escora ou cabo");
+            ui.label("A análise linear recusa estas barras; calcule com a segunda ordem.");
+            choose(ui, "Barra de um só sentido", &mut self.one_way_member, &members, "Selecione");
+            ui.horizontal(|ui| {
+                for (k, label) in ONE_WAY_KINDS.iter().enumerate() { ui.radio_value(&mut self.one_way_kind, k, *label); }
+            });
+            if self.one_way_kind == 2 {
+                text_field(ui, "Protensão do cabo (kN)", &mut self.one_way_pretension_kn);
+            }
+            text_field(ui, "Justificativa da barra de um só sentido", &mut self.one_way_justification);
+            if ui.button("Aplicar barra de um só sentido").clicked() {
+                match self.one_way_input() {
+                    Ok(member) => {
+                        let id = state.one_way_members.iter().find(|m| Some(m.spec.member_id) == self.one_way_member).map_or_else(Uuid::new_v4, |m| m.id);
+                        submit(project, MechanicsEdit::PutOneWayMember { id, member }, actions);
+                        self.message.clear();
+                    }
+                    Err(error) => self.message = error,
+                }
+            }
+            ui.separator();
             ui.strong("Vínculo rígido (excentricidade explícita)");
             choose(ui, "Nó mestre", &mut self.link_master, &nodes, "Selecione");
             choose(ui, "Nó dependente", &mut self.link_slave, &nodes, "Selecione");
@@ -364,6 +416,11 @@ impl MechanicsPanel {
             for release in &state.releases {
                 let name = members.iter().find(|(id, _)| *id == release.spec.member_id).map_or("?", |(_, n)| n.as_str());
                 ui.horizontal(|ui| { ui.label(format!("Liberação {name} ({:?}): {}", release.spec.end, release.spec.justification)); if ui.button(format!("Retirar liberação {name} {:?}", release.spec.end)).clicked() { submit(project, MechanicsEdit::Remove { id: release.id }, actions); } });
+            }
+            for item in &state.one_way_members {
+                let name = members.iter().find(|(id, _)| *id == item.spec.member_id).map_or("?", |(_, n)| n.as_str());
+                let tension = match item.spec.behavior { OneWayBehavior::Cable { pretension_n } => format!(", {} kN", pretension_n / 1.0e3), _ => String::new() };
+                ui.horizontal(|ui| { ui.label(format!("{name}: {}{tension}. {}", item.spec.behavior.label(), item.spec.justification)); if ui.button(format!("Retirar um só sentido {name}")).clicked() { submit(project, MechanicsEdit::Remove { id: item.id }, actions); } });
             }
             for link in &state.links {
                 ui.horizontal(|ui| { ui.label(format!("{}: {}", link.spec.name, link.spec.justification)); if ui.button(format!("Retirar vínculo {}", link.id)).clicked() { submit(project, MechanicsEdit::Remove { id: link.id }, actions); } });

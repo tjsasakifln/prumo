@@ -115,3 +115,67 @@ async fn mcp_shows_restraints_refuses_contradictions_and_matches_the_ui_service(
     assert_eq!(ui["snapshot_sha256"], report["snapshot_sha256"]);
     client.cancel().await.unwrap();
 }
+
+/// PRU-022: tirante gravado pelo MCP, com o esquema publicado, a contradição
+/// localizada e a retirada.
+#[tokio::test]
+async fn mcp_stores_a_tie_refuses_contradictions_and_removes_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("tie.prumo");
+    let (host, _, members) = portal(&path);
+    let client = sdk(&path, true).await;
+    let tools = client.list_all_tools().await.unwrap();
+    let schema = tools
+        .iter()
+        .find(|t| t.name == "prumo.model.edit")
+        .map(|t| serde_json::to_string(&t.input_schema).unwrap())
+        .unwrap();
+    assert!(schema.contains("put_one_way_member"));
+    let id = Uuid::new_v4();
+    let tie = |behavior: Value| {
+        json!({"edit":"edit_mechanics","command":{"operation":"put_one_way_member","id":id,
+            "member":{"member_id":members[2],"behavior":behavior,"justification":"Cabo de aço."}}})
+    };
+    let revision = host.read().unwrap().revision;
+    let result = call(
+        &client,
+        "prumo.model.edit",
+        json!({"expected_revision":revision,"edit":tie(json!({"kind":"cable","pretension_n":1500.5}))}),
+    )
+    .await;
+    let revision = result["project"]["revision"].as_u64().unwrap();
+    let stored = prumo_domain::mechanics::state(&host.read().unwrap()).unwrap();
+    assert_eq!(
+        stored.one_way_members[0].spec.behavior,
+        prumo_domain::mechanics::OneWayBehavior::Cable {
+            pretension_n: 1500.5
+        }
+    );
+    // A barra passa a aparecer só com rigidez axial.
+    let report = call(&client, "prumo.mechanics.inspect", json!({})).await;
+    assert!(report.to_string().contains("\"axial_only\":true"));
+    let denied = client
+        .call_tool(
+            CallToolRequestParams::new("prumo.model.edit").with_arguments(
+                json!({"expected_revision":revision,"edit":hinge(members[2], "start")})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied.is_error, Some(true));
+    let message = serde_json::to_string(&denied.structured_content).unwrap();
+    assert!(message.contains("V1"), "{message}");
+    assert_eq!(host.read().unwrap().revision, revision, "recusa sem gravar");
+    call(
+        &client,
+        "prumo.model.edit",
+        json!({"expected_revision":revision,"edit":{"edit":"edit_mechanics","command":{"operation":"remove","id":id}}}),
+    )
+    .await;
+    let state = prumo_domain::mechanics::state(&host.read().unwrap()).unwrap();
+    assert!(state.one_way_members.is_empty());
+    client.cancel().await.unwrap();
+}

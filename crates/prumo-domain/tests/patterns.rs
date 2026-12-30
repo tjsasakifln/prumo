@@ -855,6 +855,23 @@ fn truss_is_copied_whole_with_its_own_shared_nodes_and_partial_selection_is_refu
         })
         .collect();
     assert_eq!(bars.len(), 3);
+    // PRU-022: a tie of the truss stays a tie in the copy.
+    let behavior = mechanics::OneWayBehavior::Cable {
+        pretension_n: 5.0e3,
+    };
+    apply(
+        &mut base.project,
+        ModelEdit::EditMechanics {
+            command: MechanicsEdit::PutOneWayMember {
+                id: Uuid::new_v4(),
+                member: mechanics::OneWayMemberInput {
+                    member_id: bars[0].1.member_ids[0],
+                    behavior,
+                    justification: "Cabo de contraventamento.".into(),
+                },
+            },
+        },
+    );
     let nodes_before = base.project.model.analytical_nodes.len();
     let error = try_pattern(
         &mut base.project,
@@ -913,4 +930,12 @@ fn truss_is_copied_whole_with_its_own_shared_nodes_and_partial_selection_is_refu
             .iter()
             .all(|q| (q.as_array()[1] - 6.0).abs() < 1e-12)
     }));
+    let ties = mechanics::state(p).unwrap().one_way_members;
+    assert_eq!(ties.len(), 2);
+    assert_eq!(ties[1].spec.behavior, behavior);
+    assert!(
+        copies
+            .iter()
+            .any(|r| r.member_ids.contains(&ties[1].spec.member_id))
+    );
 }

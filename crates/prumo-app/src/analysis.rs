@@ -82,8 +82,9 @@ pub struct LinearAnalysisOptions {
     /// barras dependentes do estado.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub second_order: Option<solver::NonlinearSettings>,
-    /// Barras tratadas como tirante, escora ou cabo protendido nesta análise
-    /// (hipótese de cálculo com justificativa; o modelo não é alterado).
+    /// Barras tratadas como tirante, escora ou cabo protendido só nesta
+    /// análise, com justificativa. Somam-se às gravadas no modelo
+    /// (`put_one_way_member`); a mesma barra não pode estar nas duas.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub member_states: Vec<MemberStateHypothesis>,
     /// Modos próprios, massas e participação modal (PRU-028). Ausente: sem
@@ -888,7 +889,11 @@ fn modal_request_checks(
                 .any(|c| matches!(c, mechanics::SupportCondition::Unilateral { .. }))
         })
     });
-    if options.second_order.is_some() || !options.member_states.is_empty() || unilateral {
+    if options.second_order.is_some()
+        || !options.member_states.is_empty()
+        || !one_way_members(project).is_empty()
+        || unilateral
+    {
         issues.push(issue(
             "modal_nonlinear_analysis_present",
             "A análise modal parte da rigidez elástica linear e não é combinada com nenhuma análise não linear (segunda ordem, tirantes, escoras, cabos, apoios unilaterais ou não linearidade física). Pedido recusado em vez de ignorar uma das opções.",
@@ -1033,6 +1038,13 @@ fn modal_settings(
     }
 }
 
+/// Tirantes, escoras e cabos gravados no modelo (PRU-022).
+pub(crate) fn one_way_members(project: &Project) -> Vec<mechanics::OneWayMember> {
+    mechanics::state(project)
+        .map(|state| state.one_way_members)
+        .unwrap_or_default()
+}
+
 /// Hipóteses de comportamento por barra, conferidas antes do cálculo.
 fn member_state_map(
     project: &Project,
@@ -1040,14 +1052,29 @@ fn member_state_map(
     issues: &mut Vec<TranslationIssue>,
 ) -> BTreeMap<Uuid, MemberStateBehavior> {
     let mut map = BTreeMap::new();
-    if options.member_states.is_empty() {
+    // As hipóteses do modelo já foram validadas pelo domínio.
+    for item in one_way_members(project) {
+        map.insert(
+            item.spec.member_id,
+            match item.spec.behavior {
+                mechanics::OneWayBehavior::TensionOnly {} => MemberStateBehavior::TensionOnly,
+                mechanics::OneWayBehavior::CompressionOnly {} => {
+                    MemberStateBehavior::CompressionOnly
+                }
+                mechanics::OneWayBehavior::Cable { pretension_n } => {
+                    MemberStateBehavior::Cable { pretension_n }
+                }
+            },
+        );
+    }
+    if map.is_empty() && options.member_states.is_empty() {
         return map;
     }
-    if options.member_states.len() > MAX_MEMBER_STATES {
+    if map.len() + options.member_states.len() > MAX_MEMBER_STATES {
         issues.push(issue(
             "too_many_member_states",
             format!(
-                "Informe no máximo {MAX_MEMBER_STATES} hipóteses de comportamento por análise."
+                "Informe no máximo {MAX_MEMBER_STATES} hipóteses de comportamento por análise, somadas as do modelo."
             ),
             &[],
         ));
@@ -1057,7 +1084,7 @@ fn member_state_map(
         issues.push(issue(
             "member_state_requires_second_order",
             "Tirantes, escoras e cabos só são calculados com a opção second_order; a análise linear não os aceita.",
-            &[],
+            &map.keys().copied().collect::<Vec<_>>(),
         ));
     }
     for hypothesis in &options.member_states {
@@ -1098,7 +1125,7 @@ fn member_state_map(
         if map.insert(id, hypothesis.behavior).is_some() {
             issues.push(issue(
                 "duplicate_member_state",
-                "Cada barra admite uma única hipótese de comportamento.",
+                "Cada barra admite uma única hipótese de comportamento, no modelo ou no pedido de análise.",
                 &[id],
             ));
         }

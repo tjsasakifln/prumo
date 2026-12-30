@@ -1061,6 +1061,19 @@ fn copy_set(
             ));
         }
     }
+    for item in &hypotheses.one_way_members {
+        if let Some(member) = member_map.get(&item.spec.member_id) {
+            let mut spec = item.spec.clone();
+            spec.member_id = *member;
+            edits.push((
+                item.id,
+                MechanicsEdit::PutOneWayMember {
+                    id: Uuid::new_v4(),
+                    member: spec,
+                },
+            ));
+        }
+    }
     // Floor diaphragms and multipoint equations are not copied: a copied level
     // needs its own master node and justification (PRU-024).
     for diaphragm in &hypotheses.diaphragms {
@@ -1118,6 +1131,7 @@ fn copy_set(
             | MechanicsEdit::PutOffset { id, .. }
             | MechanicsEdit::PutDiaphragm { id, .. }
             | MechanicsEdit::PutConstraintEquation { id, .. }
+            | MechanicsEdit::PutOneWayMember { id, .. }
             | MechanicsEdit::PutConstitutiveLaw { id, .. }
             | MechanicsEdit::PutFiberSection { id, .. }
             | MechanicsEdit::PutNonlinearMember { id, .. }

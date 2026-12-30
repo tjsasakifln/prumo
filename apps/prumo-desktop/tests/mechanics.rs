@@ -207,3 +207,53 @@ fn diaphragm_form_applies_lists_persists_and_removes_the_floor() {
     let project = ui.state().project.clone().unwrap();
     assert!(mechanics::state(&project).unwrap().diaphragms.is_empty());
 }
+
+/// PRU-022: cabo pelo formulário real, com protensão em kN, gravado e retirado.
+#[test]
+fn one_way_member_form_stores_a_cable_and_removes_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("cable.prumo");
+    setup(&path);
+    let mut ui = harness(path.clone());
+    click(&mut ui, "Apoios, liberações e molas");
+    click(&mut ui, "Aplicar barra de um só sentido");
+    assert!(
+        ui.query_by_label("Selecione a barra de um só sentido.")
+            .is_some()
+    );
+    click(&mut ui, "Barra de um só sentido");
+    click(&mut ui, "Viga");
+    click(&mut ui, "Cabo protendido");
+    text(&mut ui, "Protensão do cabo (kN)", "12.5");
+    text(
+        &mut ui,
+        "Justificativa da barra de um só sentido",
+        "Cabo de contraventamento.",
+    );
+    click(&mut ui, "Aplicar barra de um só sentido");
+    assert!(!ui.state().view.is_error, "{}", ui.state().view.notice);
+    let reopened = ProjectService::open(&path, AccessMode::ReadOnly, "auditor")
+        .unwrap()
+        .read()
+        .unwrap();
+    let state = mechanics::state(&reopened).unwrap();
+    assert_eq!(state.one_way_members.len(), 1);
+    assert_eq!(
+        state.one_way_members[0].spec.behavior,
+        mechanics::OneWayBehavior::Cable {
+            pretension_n: 12_500.0
+        }
+    );
+    assert!(
+        ui.query_by_label("Viga: cabo protendido, 12.5 kN. Cabo de contraventamento.")
+            .is_some()
+    );
+    click(&mut ui, "Retirar um só sentido Viga");
+    let project = ui.state().project.clone().unwrap();
+    assert!(
+        mechanics::state(&project)
+            .unwrap()
+            .one_way_members
+            .is_empty()
+    );
+}

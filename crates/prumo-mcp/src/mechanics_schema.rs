@@ -130,6 +130,17 @@ pub(super) fn mechanics_edit() -> Value {
             "justification":justification}),
         &["name", "terms", "justification"],
     );
+    let one_way = object(
+        json!({"member_id":id(),
+            "behavior":{"oneOf":[
+                tagged("kind","tension_only",json!({}),&[]),
+                tagged("kind","compression_only",json!({}),&[]),
+                tagged("kind","cable",json!({"pretension_n":{"type":"number","minimum":0,
+                    "maximum":prumo_domain::mechanics::MAX_PRETENSION_N}}),&["pretension_n"])
+            ],"description":"Barra só com rigidez axial, num só sentido. A análise linear e a modal a recusam; use second_order em prumo.analysis.run."},
+            "justification":justification}),
+        &["member_id", "behavior", "justification"],
+    );
     let nonlinear = nonlinear_schemas(&justification, &dof);
     json!({"oneOf":[
         tagged("operation","put_constitutive_law",json!({"id":id(),"law":nonlinear[0]}),&["id","law"]),
@@ -138,6 +149,7 @@ pub(super) fn mechanics_edit() -> Value {
         tagged("operation","put_nonlinear_spring",json!({"id":id(),"spring":nonlinear[3]}),&["id","spring"]),
         tagged("operation","put_diaphragm",json!({"id":id(),"diaphragm":diaphragm}),&["id","diaphragm"]),
         tagged("operation","put_constraint_equation",json!({"id":id(),"equation":equation}),&["id","equation"]),
+        tagged("operation","put_one_way_member",json!({"id":id(),"member":one_way}),&["id","member"]),
         tagged("operation","put_support",json!({"id":id(),"support":support}),&["id","support"]),
         tagged("operation","put_release",json!({"id":id(),"release":release}),&["id","release"]),
         tagged("operation","put_rigid_link",json!({"id":id(),"link":link}),&["id","link"]),
