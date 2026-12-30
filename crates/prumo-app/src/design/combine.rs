@@ -388,6 +388,7 @@ pub(super) fn run(
         rules: Vec::new(),
     };
     let mut linear_places = None;
+    let mut retained = super::Retained::new(by_action.clone());
     if !nonlinear {
         let result = solve(&by_action)?;
         if !result.solved() {
@@ -399,6 +400,7 @@ pub(super) fn run(
             .as_ref()
             .map(|plan| crate::ledger::build(&by_action, plan, Some(&result)));
         linear_places = Some(places(&result.cases));
+        retained.actions = result.cases.iter().map(super::Response::of).collect();
         outcome.action_result = Some(result);
     }
     for (r, plan) in rules.iter().zip(&plans) {
@@ -482,6 +484,9 @@ pub(super) fn run(
                 .push(prumo_domain::canonical::hash_bytes(&serde_json::to_vec(
                     &result,
                 )?));
+            retained
+                .second_order
+                .push((r.id, result.cases.iter().map(super::Response::of).collect()));
             own = places(&result.cases);
             (
                 &own,
@@ -512,5 +517,6 @@ pub(super) fn run(
         items: outcome.rules.iter().map(|r| r.combinations.len()).sum(),
         outcome: Some(DesignOutcome::Combinations(Box::new(outcome))),
         sources: translated.translation.sources,
+        retained: Some(retained),
     })
 }

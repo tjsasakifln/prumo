@@ -8,6 +8,7 @@
 mod actions;
 mod checks;
 mod combine;
+mod explore;
 mod lateral;
 mod staged;
 
@@ -16,11 +17,13 @@ use crate::{
     AccessMode, AccessScope, AppError, LinearAnalysisOptions, ProjectService, invalid_input,
 };
 pub use actions::{ActionSummary, WindLevelForce, WindPreview, WindPreviewCase};
+pub(crate) use checks::Response;
 pub use checks::*;
 pub use combine::{
     CombinationOptions, CombinationOutcome, Enumeration, Governing, MemberEnvelope, NodeEnvelope,
     RuleOutcome,
 };
+pub use explore::*;
 pub use lateral::{
     GustOptions, SeismicOptions, SeismicOutcome, SpectralBase, TunnelChannelMap, TunnelOptions,
     TunnelOutcome,
@@ -158,6 +161,7 @@ pub(crate) struct Run {
     pub outcome: Option<DesignOutcome>,
     pub items: usize,
     pub sources: BTreeSet<SourceKey>,
+    pub retained: Option<Retained>,
 }
 
 impl Run {
@@ -168,6 +172,7 @@ impl Run {
             outcome: None,
             items: 0,
             sources: BTreeSet::new(),
+            retained: None,
         }
     }
     /// Motor sem solução: os diagnósticos viram recusas localizadas.
@@ -369,6 +374,13 @@ impl ProjectService {
         }
         if let Ok(mut last) = self.last_design.lock() {
             last.insert(kind, report.clone());
+        }
+        // Substitui sempre: um pedido recusado apaga o que havia para explorar.
+        if let Ok(mut kept) = self.last_retained.lock() {
+            match run.retained {
+                Some(r) => kept.insert(kind, std::sync::Arc::new(r)),
+                None => kept.remove(&kind),
+            };
         }
         Ok(report)
     }

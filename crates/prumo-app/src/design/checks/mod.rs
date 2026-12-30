@@ -339,5 +339,6 @@ pub(super) fn run(
             conclusion: CONCLUSION.into(),
         }))),
         sources,
+        retained: None,
     })
 }

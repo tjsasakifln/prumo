@@ -1,12 +1,12 @@
 //! Public metadata for `edit_design_basis` and `prumo.design.run` (PRU-030 to
-//! PRU-035). Validation remains in the domain and in the service.
+//! PRU-045). Validation remains in the domain and in the service.
 use serde_json::{Value, json};
 
-fn object(properties: Value, required: &[&str]) -> Value {
+pub(super) fn object(properties: Value, required: &[&str]) -> Value {
     json!({"type":"object","additionalProperties":false,"properties":properties,"required":required})
 }
 /// Externally tagged variant: `{"name": {...}}`.
-fn variant(name: &str, properties: Value, required: &[&str]) -> Value {
+pub(super) fn variant(name: &str, properties: Value, required: &[&str]) -> Value {
     object(json!({name:object(properties, required)}), &[name])
 }
 fn operation(name: &str, mut properties: Value, required: &[&str]) -> Value {
@@ -15,25 +15,25 @@ fn operation(name: &str, mut properties: Value, required: &[&str]) -> Value {
     fields.extend_from_slice(required);
     object(properties, &fields)
 }
-fn list(item: Value, min: usize, max: usize) -> Value {
+pub(super) fn list(item: Value, min: usize, max: usize) -> Value {
     json!({"type":"array","minItems":min,"maxItems":max,"items":item})
 }
-fn id() -> Value {
+pub(super) fn id() -> Value {
     json!({"type":"string","format":"uuid"})
 }
-fn text() -> Value {
+pub(super) fn text() -> Value {
     json!({"type":"string","minLength":1,"maxLength":2000})
 }
-fn number() -> Value {
+pub(super) fn number() -> Value {
     json!({"type":"number"})
 }
-fn positive() -> Value {
+pub(super) fn positive() -> Value {
     json!({"type":"number","exclusiveMinimum":0})
 }
-fn vector(n: usize) -> Value {
+pub(super) fn vector(n: usize) -> Value {
     list(number(), n, n)
 }
-fn one_of(names: &[&str]) -> Value {
+pub(super) fn one_of(names: &[&str]) -> Value {
     json!({"type":"string","enum":names})
 }
 /// One entry per wind direction, each named once.
@@ -47,19 +47,21 @@ fn by_direction(field: &str, value: Value) -> Value {
         72,
     )
 }
-fn origin() -> Value {
+pub(super) fn origin() -> Value {
     object(
         json!({"source":text(),"justification":text()}),
         &["source", "justification"],
     )
 }
-fn coefficient() -> Value {
-    let reference = object(
+pub(super) fn reference() -> Value {
+    object(
         json!({"norm":text(),"edition":text(),"item":text(),"condition":text(),"informed_by":text()}),
         &["norm", "edition", "item", "condition", "informed_by"],
-    );
+    )
+}
+pub(super) fn coefficient() -> Value {
     let mut value = object(
-        json!({"value":number(),"reference":reference}),
+        json!({"value":number(),"reference":reference()}),
         &["value", "reference"],
     );
     value["description"] = json!(
@@ -106,6 +108,7 @@ fn action() -> Value {
     let loads = json!({"oneOf":[
         variant("self_weight", json!({}), &[]),
         json!({"type":"object","additionalProperties":false,"required":["nodal_action"],"properties":{"nodal_action":reference_to("action_id")}}),
+        json!({"type":"object","additionalProperties":false,"required":["fire"],"properties":{"fire":reference_to("check_id")}}),
         variant("area", json!({"surface_id":id(),"pressure_pa":number(),"direction":v3,"region_m":list(local.clone(),3,512)}), &["surface_id","pressure_pa","direction"]),
         variant("surface_line", json!({"surface_id":id(),"start_m":local,"end_m":local,"start_n_per_m":v3,"end_n_per_m":v3}), &["surface_id","start_m","end_m","start_n_per_m","end_n_per_m"]),
         variant("surface_point", json!({"surface_id":id(),"point_m":local,"force_n":v3}), &["surface_id","point_m","force_n"]),
@@ -113,7 +116,7 @@ fn action() -> Value {
         variant("member_point", json!({"member_id":id(),"distance_m":number(),"eccentricity_m":v3,"force_n":v3}), &["member_id","distance_m","force_n"]),
         variant("wall_on_surface", json!({"wall_id":id(),"surface_id":id()}), &["wall_id","surface_id"]),
         variant("wall_on_member", json!({"wall_id":id(),"member_id":id()}), &["wall_id","member_id"]),
-        variant("member_temperature", json!({"member_id":id(),"uniform_k":number(),"gradient_y_k_per_m":number(),"gradient_z_k_per_m":number()}), &["member_id","uniform_k","gradient_y_k_per_m","gradient_z_k_per_m"]),
+        variant("member_temperature", json!({"member_id":id(),"uniform_k":number(),"gradient_y_k_per_m":number(),"gradient_z_k_per_m":number(),"expansion_per_k":number()}), &["member_id","uniform_k","gradient_y_k_per_m","gradient_z_k_per_m"]),
         variant("member_strain", json!({"member_id":id(),"axial_strain":number(),"curvature_y_per_m":number(),"curvature_z_per_m":number()}), &["member_id","axial_strain","curvature_y_per_m","curvature_z_per_m"]),
         variant("settlement", json!({"support_id":id(),"dof":one_of(&["ux","uy","uz","rx","ry","rz"]),"value":number()}), &["support_id","dof","value"]),
         variant("wind", json!({"wind_id":id(),"direction":text(),"internal":text()}), &["wind_id","direction","internal"]),
@@ -356,6 +359,8 @@ pub(super) fn design_basis_edit() -> Value {
         put("put_stage_plan", "plan", stage_plan()),
         put("put_wind", "wind", wind()),
         put("put_seismic", "seismic", seismic()),
+        put("put_concrete", "concrete", super::checks_schema::concrete()),
+        put("put_check", "check", super::checks_schema::check()),
         operation("set_scope", json!({"scope":scope}), &["scope"]),
         operation("remove", json!({"id":id()}), &["id"])
     ]})
@@ -406,6 +411,7 @@ pub(super) fn design_request() -> Value {
             "substeps":{"type":"integer","minimum":1,"maximum":1000},"damping":damping,"comfort_node_id":id(),"comfort_limit":comfort}),
             &["base","content","channels","substeps","damping","comfort_node_id"]),
         variant("seismic", json!({"base":modal_base,"seismic_id":id(),"method":one_of(&["equivalent_static","response_spectrum","time_history"]),
-            "damping":damping,"modal_combination":one_of(&["srss","cqc"])}), &["base","seismic_id","method"])
+            "damping":damping,"modal_combination":one_of(&["srss","cqc"])}), &["base","seismic_id","method"]),
+        variant("checks", json!({"base":base,"check_ids":list(id(),0,200)}), &[])
     ]})
 }

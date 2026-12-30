@@ -412,6 +412,7 @@ pub(super) enum Operation {
     WindPreview(Uuid),
     DesignRun(u64, Box<prumo_app::design::DesignRequest>),
     DesignLast(prumo_app::design::DesignKind),
+    ResultsExplore(Box<prumo_app::design::ResultsQuery>),
 }
 impl Operation {
     pub(super) fn parse(name: &str, args: Value) -> Option<Result<Self, ErrorData>> {
@@ -491,6 +492,8 @@ impl Operation {
             "prumo.design.wind" => decode::<WindArgs>(args).map(|a| Self::WindPreview(a.wind_id)),
             "prumo.design.run" => decode::<DesignArgs>(args)
                 .map(|a| Self::DesignRun(a.expected_revision, Box::new(a.request))),
+            "prumo.results.explore" => decode::<prumo_app::design::ResultsQuery>(args)
+                .map(|q| Self::ResultsExplore(Box::new(q))),
             "prumo.design.last" => decode::<DesignLastArgs>(args).map(|a| Self::DesignLast(a.kind)),
             "prumo.analysis.load_balance" => decode::<Empty>(args).map(|_| Self::LoadBalance),
             _ => return None,
@@ -586,6 +589,7 @@ impl Operation {
             Self::DesignRun(revision, request) => {
                 serde_json::to_value(service.run_design(revision, *request, cancel)?)?
             }
+            Self::ResultsExplore(query) => serde_json::to_value(service.explore_results(&query)?)?,
             Self::DesignLast(kind) => serde_json::to_value(service.last_design(kind)?)?,
             Self::LoadBalance => serde_json::to_value(service.last_load_balance()?)?,
             Self::MeshStudy(revision, options) => {
@@ -673,7 +677,7 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
     let mut result = vec![
         definition(
             "prumo.design.inspect",
-            "Consulta as bases de cálculo gravadas (ações, grupos de simultaneidade, regras de combinação, leis no tempo, etapas construtivas, vento e sismo) e o que ainda impede a análise: valor sugerido sem confirmação, ação sem carga, categoria exigida ausente, peso próprio contado duas vezes ou ação nodal fora das bases. Não calcula.",
+            "Consulta as bases de cálculo gravadas (ações, grupos de simultaneidade, regras de combinação, leis no tempo, etapas construtivas, vento, sismo, concretos e verificações) e o que ainda impede a análise: valor sugerido sem confirmação, ação sem carga, categoria exigida ausente, peso próprio contado duas vezes ou ação nodal fora das bases. Não calcula.",
             json!({}),
             &[],
             true,
@@ -947,15 +951,22 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
         ));
         result.push(definition(
             "prumo.design.run",
-            "Executa num processo isolado, sobre as bases de cálculo gravadas, um destes pedidos: combinations (regras com coeficientes referenciados, lista auditável de combinações e envelopes com a combinação governante e os esforços concomitantes; com base.second_order cada combinação é resolvida como caso próprio), stages (etapas construtivas com ativação, escoramento, fluência e retração), gust (resposta longitudinal a rajadas), tunnel (históricos de túnel de vento em escala real) ou seismic (método estático equivalente ou espectral, regularidade, torção acidental e deslocamentos). Recusas trazem código e nenhum resultado parcial. Não dimensiona e não libera emissão.",
+            "Executa num processo isolado, sobre as bases de cálculo gravadas, um destes pedidos: combinations (regras com coeficientes referenciados, lista auditável de combinações e envelopes com a combinação governante e os esforços concomitantes; com base.second_order cada combinação é resolvida como caso próprio), stages (etapas construtivas com ativação, escoramento, fluência e retração), gust (resposta longitudinal a rajadas), tunnel (históricos de túnel de vento em escala real), checks (verificações cadastradas: estabilidade global, deslocamentos, vibração, fadiga, incêndio, perda de suporte e concreto armado em seções, vigas e pilares, cada uma com elemento, combinação, solicitação, limite, unidade, aproveitamento, método, item e estado) ou seismic (método estático equivalente ou espectral, regularidade, torção acidental e deslocamentos). Recusas trazem código e nenhum resultado parcial. Não dimensiona e não libera emissão.",
             json!({"expected_revision":{"type":"integer","minimum":1},"request":super::design_basis_schema::design_request()}),
             &["expected_revision", "request"],
             false,
         ));
         result.push(definition(
+            "prumo.results.explore",
+            "Explora, sem recalcular, a última execução de combinations ou stages desta sessão: diagrama de uma componente, deformada com escala gráfica e unidade, isovalores, reações, corte, extremo com os seis esforços concomitantes, verificações filtradas por estado e explicações ligadas a objeto, revisão e SHA-256 do resultado. Diz se o resultado está desatualizado e por que a emissão continua bloqueada.",
+            super::checks_schema::results_query(),
+            &["source", "component"],
+            true,
+        ));
+        result.push(definition(
             "prumo.design.last",
             "Consulta o último resultado de um tipo de pedido das bases de cálculo nesta sessão e se ele ainda corresponde ao modelo e às bases atuais.",
-            json!({"kind":{"type":"string","enum":["combinations","stages","gust","tunnel","seismic"]}}),
+            json!({"kind":{"type":"string","enum":["combinations","stages","gust","tunnel","seismic","checks"]}}),
             &["kind"],
             true,
         ));

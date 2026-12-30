@@ -79,6 +79,8 @@ pub(crate) struct Response {
     pub members: BTreeMap<String, Vec<(f64, [f64; 6])>>,
     pub nodes: BTreeMap<String, [f64; 6]>,
     pub reactions: BTreeMap<String, [f64; 6]>,
+    /// nx, ny, nxy, mx, my, mxy, qx, qy por região e nó de casca.
+    pub shells: BTreeMap<(String, String), [f64; 8]>,
 }
 
 fn six(a: V3, b: V3) -> [f64; 6] {
@@ -118,10 +120,18 @@ impl Response {
                 .iter()
                 .map(|r| (r.node.clone(), six(r.force_n, r.moment_nm)))
                 .collect(),
+            shells: BTreeMap::new(),
         }
     }
     pub fn of(case: &solver::CaseResult) -> Self {
-        Self::new(&case.members, &case.displacements, &case.reactions)
+        let mut out = Self::new(&case.members, &case.displacements, &case.reactions);
+        for s in &case.shell_nodes {
+            let ([a, b, c], [d, e, f], [g, h]) =
+                (s.membrane_n_per_m, s.moment_nm_per_m, s.shear_n_per_m);
+            out.shells
+                .insert((s.region.clone(), s.node.clone()), [a, b, c, d, e, f, g, h]);
+        }
+        out
     }
     /// Soma `k` vezes a outra resposta, seção a seção.
     pub fn add(&mut self, k: f64, other: &Self) {
@@ -133,6 +143,10 @@ impl Response {
             for (a, b) in own.iter_mut().zip(stations) {
                 a.1.iter_mut().zip(b.1).for_each(|(x, y)| *x += k * y);
             }
+        }
+        for (id, v) in &other.shells {
+            let a = self.shells.entry(id.clone()).or_default();
+            a.iter_mut().zip(v).for_each(|(x, y)| *x += k * y);
         }
         for (own, theirs) in [
             (&mut self.nodes, &other.nodes),

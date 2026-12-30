@@ -193,6 +193,7 @@ pub(super) fn run(
                 items: input.stages.len(),
                 outcome: Some(DesignOutcome::Stages(Box::new(result))),
                 sources: translated.translation.sources,
+                retained: Some(super::Retained::new(input.model)),
             })
         }
     }

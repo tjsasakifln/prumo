@@ -1,9 +1,10 @@
-//! Painel "Bases de cálculo" (PRU-030 a PRU-035): ações, combinações, etapas
-//! construtivas, vento e sismo. O cadastro usa o comando `edit_design_basis` e
+//! Painel "Bases de cálculo" (PRU-030 a PRU-045): ações, combinações, etapas
+//! construtivas, vento, sismo, concretos e verificações. O cadastro usa o comando `edit_design_basis` e
 //! as análises o pedido de `prumo.design.run`; o hospedeiro executa o mesmo
 //! serviço do MCP e da CLI.
 use crate::UiAction;
 use egui::{Color32, RichText};
+use prumo_domain::checks::CheckKind;
 use prumo_domain::design_basis::{self, ActionStatus, DesignBasis, DesignBasisEdit};
 use prumo_domain::model::ModelEdit;
 use prumo_domain::{Command, Project};
@@ -74,6 +75,20 @@ fn category_text(category: &str) -> &str {
     }
 }
 
+fn check_text(kind: &CheckKind) -> &'static str {
+    match kind {
+        CheckKind::Stability(_) => "estabilidade global",
+        CheckKind::Deflection(_) => "deslocamentos",
+        CheckKind::Vibration(_) => "vibração",
+        CheckKind::Fatigue(_) => "fadiga",
+        CheckKind::Fire(_) => "incêndio",
+        CheckKind::SupportLoss(_) => "perda de suporte",
+        CheckKind::ConcreteSection(_) => "seção de concreto isolada",
+        CheckKind::ConcreteBeam(_) => "viga de concreto",
+        CheckKind::ConcreteColumn(_) => "pilar de concreto",
+    }
+}
+
 /// Modelos de comando sem nenhum valor normativo: campos a preencher.
 fn templates() -> [(&'static str, Value); 2] {
     let coefficient = json!({"value":0.0,"reference":{"norm":"","edition":"","item":"","condition":"","informed_by":""}});
@@ -97,7 +112,7 @@ fn templates() -> [(&'static str, Value); 2] {
 impl DesignPanel {
     pub fn show(&mut self, ui: &mut egui::Ui, project: &Project, actions: &mut Vec<UiAction>) {
         ui.collapsing("Bases de cálculo", |ui| {
-            ui.label("Ações, combinações, etapas construtivas, vento e sismo. O Prumo não fornece coeficientes normativos: cada valor traz norma, edição, item, condição e quem informou. Em qualificação: não dimensiona e não libera emissão.");
+            ui.label("Ações, combinações, etapas construtivas, vento, sismo, concretos e verificações. O Prumo não fornece coeficientes normativos: cada valor traz norma, edição, item, condição e quem informou. Em qualificação: as verificações não aprovam o projeto e não liberam emissão.");
             match design_basis::state(project) {
                 Ok(state) => self.show_basis(ui, project, &state, actions),
                 Err(error) => {
@@ -201,6 +216,41 @@ impl DesignPanel {
                 remove(ui, id, &label);
             });
         }
+        for x in &state.concretes {
+            let s = x.spec.concrete.strengths();
+            let d = &x.spec.durability;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "Concreto {}: fck {:.1} MPa, fcm {:.1} MPa, fcd {:.1} MPa | {} {}, emendas: {}",
+                    x.spec.name,
+                    s.characteristic_pa / 1e6,
+                    s.mean_pa / 1e6,
+                    s.design_pa / 1e6,
+                    x.spec.code.norm,
+                    x.spec.code.edition,
+                    x.spec.code.amendments
+                ));
+                remove(ui, x.id, &x.spec.name);
+            });
+            // Classe e cobrimento sempre à vista, para revisão.
+            ui.small(format!(
+                "Classe ambiental {} ({}), cobrimento nominal {:.0} mm, vida útil de {} anos",
+                d.environment_class,
+                d.class_origin.source,
+                d.nominal_cover_m.value * 1e3,
+                d.design_life_years
+            ));
+        }
+        for x in &state.checks {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "Verificação {}: {}",
+                    x.spec.name,
+                    check_text(&x.spec.kind)
+                ));
+                remove(ui, x.id, &x.spec.name);
+            });
+        }
         let mut preview = None;
         for w in &state.winds {
             ui.horizontal_wrapped(|ui| {
@@ -282,7 +332,7 @@ impl DesignPanel {
 
     fn run(&mut self, ui: &mut egui::Ui, project: &Project, actions: &mut Vec<UiAction>) {
         let label = ui.label(
-            "Análise (combinations, stages, gust, tunnel ou seismic, no JSON de prumo.design.run):",
+            "Análise (combinations, stages, gust, tunnel, seismic ou checks, no JSON de prumo.design.run):",
         );
         ui.add(
             egui::TextEdit::multiline(&mut self.request)
@@ -400,6 +450,70 @@ fn show_report(ui: &mut egui::Ui, report: &Value, current: bool) {
     show_gust(ui, &outcome["gust"]);
     show_tunnel(ui, &outcome["tunnel"]);
     show_seismic(ui, &outcome["seismic"]);
+    show_checks(ui, &outcome["checks"]);
+}
+
+fn show_checks(ui: &mut egui::Ui, outcome: &Value) {
+    use crate::results::{state_color, state_text};
+    for c in items(&outcome["checks"]) {
+        ui.colored_label(
+            state_color(&c["state"]),
+            format!(
+                "{}: {} ({} comparações)",
+                text(&c["name"]),
+                state_text(&c["state"]),
+                c["compared"]
+            ),
+        );
+        ui.collapsing(format!("Verificações de {}", text(&c["name"])), |ui| {
+            for v in items(&c["verifications"]) {
+                let mut line = format!("{} | {}", text(&v["name"]), state_text(&v["state"]));
+                for (label, key) in [("elemento", "element"), ("combinação", "combination")] {
+                    if !text(&v[key]).is_empty() {
+                        line += &format!(" | {label} {}", text(&v[key]));
+                    }
+                }
+                if let (Some(d), Some(l)) = (v["demand"].as_f64(), v["limit"].as_f64()) {
+                    line += &format!(" | {d:.4e} contra {l:.4e} {}", text(&v["unit"]));
+                }
+                if let Some(u) = v["utilisation"].as_f64() {
+                    line += &format!(" | aproveitamento {:.1} %", 100.0 * u);
+                }
+                ui.colored_label(state_color(&v["state"]), line);
+                let r = &v["reference"];
+                if r.is_object() {
+                    ui.small(format!(
+                        "{} | {} {}, {}",
+                        text(&v["method"]),
+                        text(&r["norm"]),
+                        text(&r["edition"]),
+                        text(&r["item"])
+                    ));
+                }
+                if let Some(note) = v["note"].as_str() {
+                    ui.small(note);
+                }
+            }
+            for a in items(&c["detail"]["concrete"]["alternatives"]).filter(|a| a["satisfies"] == true) {
+                ui.small(format!(
+                    "{}, face {}: {} barras de {:.1} mm em {} camada(s), {:.2} cm², d = {:.1} cm, aproveitamento {:.1} %{}",
+                    text(&a["stretch"]),
+                    text(&a["face"]),
+                    a["count"],
+                    number(&a["diameter_m"]) * 1e3,
+                    a["layers"],
+                    number(&a["area_m2"]) * 1e4,
+                    number(&a["effective_depth_m"]) * 1e2,
+                    number(&a["utilisation"]) * 100.0,
+                    if a["lightest"] == true { " (menor área)" } else { "" }
+                ));
+            }
+            hypotheses(ui, c);
+        });
+    }
+    if let Some(c) = outcome["conclusion"].as_str() {
+        ui.colored_label(Color32::YELLOW, c);
+    }
 }
 
 const COMPONENTS: [&str; 6] = ["N", "Vy", "Vz", "T", "My", "Mz"];

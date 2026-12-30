@@ -76,6 +76,9 @@ pub struct ProjectService {
     last_nonlinear: Arc<Mutex<Option<nonlinear::NonlinearAnalysisReport>>>,
     last_study: Arc<Mutex<Option<shells::MeshStudyReport>>>,
     last_design: Arc<Mutex<std::collections::BTreeMap<design::DesignKind, design::DesignReport>>>,
+    /// Respostas completas da sessão, para explorar sem recalcular.
+    last_retained:
+        Arc<Mutex<std::collections::BTreeMap<design::DesignKind, Arc<design::Retained>>>>,
     #[cfg(test)]
     fault: Option<storage::SavePhase>,
 }
@@ -195,6 +198,7 @@ impl ProjectService {
             last_nonlinear: Arc::new(Mutex::new(None)),
             last_study: Arc::new(Mutex::new(None)),
             last_design: Arc::default(),
+            last_retained: Arc::default(),
             #[cfg(test)]
             fault: None,
         })

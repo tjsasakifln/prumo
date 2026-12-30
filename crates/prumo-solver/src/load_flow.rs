@@ -404,7 +404,7 @@ fn flow_and_member_check(input: &AnalysisInput, result: &AnalysisResult) -> Resu
                     });
                 }
                 let (list, af, am) = {
-                    let terms = cancelled(&bar.stiffness().clone().into(), &u);
+                    let terms = cancelled(&bar.stiffness(), &u);
                     apply(bar.nodes(), &forces, &fixed, &terms, false)
                 };
                 element_flows.push(ElementFlow {
@@ -438,7 +438,7 @@ fn flow_and_member_check(input: &AnalysisInput, result: &AnalysisResult) -> Resu
                 let mut terms = DVector::zeros(12);
                 for (end, e) in [first, last].into_iter().enumerate() {
                     let u = gather(&[ends[end], ends[end]]);
-                    let own = cancelled(&e.stiffness().clone().into(), &u);
+                    let own = cancelled(&e.stiffness(), &u);
                     terms.rows_mut(6 * end, 6).copy_from(&own.rows(6 * end, 6));
                 }
                 let (list, _, _) = apply(&ends, &forces, &DVector::zeros(12), &terms, false);
@@ -490,7 +490,7 @@ fn flow_and_member_check(input: &AnalysisInput, result: &AnalysisResult) -> Resu
             let fixed = shell.fixed_end_forces(c);
             let forces = shell.stiffness() * &u + &fixed;
             let (list, af, am) = {
-                let terms = cancelled(&shell.stiffness().clone().into(), &u);
+                let terms = cancelled(&shell.stiffness(), &u);
                 apply(shell.nodes(), &forces, &fixed, &terms, false)
             };
             element_flows.push(ElementFlow {
