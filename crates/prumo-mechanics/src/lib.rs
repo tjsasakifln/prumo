@@ -4,6 +4,7 @@
 //! Used by the domain (validation of the declared hypotheses) and by the
 //! solver (evaluation), so the domain does not depend on the solver.
 pub mod combinations;
+pub mod concrete;
 pub mod constitutive;
 pub mod declared;
 pub mod fiber;
