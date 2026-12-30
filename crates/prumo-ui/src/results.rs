@@ -149,7 +149,7 @@ impl ResultsPanel {
                           label: &str,
                           value: &mut Option<&'static str>,
                           all: &[(&'static str, &'static str)]| {
-                egui::ComboBox::from_id_salt(id)
+                egui::ComboBox::from_label(id)
                     .selected_text(
                         value
                             .and_then(|v| all.iter().find(|(k, _)| *k == v))
@@ -163,7 +163,7 @@ impl ResultsPanel {
                     });
             };
             ui.horizontal_wrapped(|ui| {
-                egui::ComboBox::from_id_salt("resultado-componente")
+                egui::ComboBox::from_label("Componente")
                     .selected_text(
                         COMPONENTS
                             .iter()
@@ -177,21 +177,21 @@ impl ResultsPanel {
                     });
                 option(
                     ui,
-                    "resultado-material",
+                    "Material",
                     "todos os materiais",
                     &mut next.material,
                     &MATERIALS,
                 );
                 option(
                     ui,
-                    "resultado-extremo",
+                    "Extremo",
                     "sem busca de extremo",
                     &mut next.extreme,
                     &[("maximum", "máximo"), ("minimum", "mínimo")],
                 );
                 option(
                     ui,
-                    "resultado-estado",
+                    "Estado das verificações",
                     "todos os estados",
                     &mut next.check_state,
                     &STATES,
@@ -222,7 +222,7 @@ impl ResultsPanel {
                 }
             });
             if let Some(view) = &self.view {
-                egui::ComboBox::from_id_salt("resultado-origem")
+                egui::ComboBox::from_label("Combinação ou etapa")
                     .selected_text(text(&view["source_label"]))
                     .width(320.0)
                     .show_ui(ui, |ui| {
@@ -393,7 +393,7 @@ fn show_view(ui: &mut egui::Ui, view: &Value) {
         ui.horizontal_wrapped(|ui| {
             for l in items(&legend["levels"]) {
                 ui.label(
-                    RichText::new(format!("■ {:.3e}", number(l))).color(band(number(l), legend)),
+                    RichText::new(format!("{:.3e}", number(l))).color(band(number(l), legend)),
                 );
             }
         });

@@ -189,10 +189,11 @@ pub(super) fn support_loss(cx: &Context<'_>, c: &SupportLossInput) -> Step<Body>
         .chain(model.shells.iter().flat_map(|s| &s.nodes))
         .chain(model.supports.iter().map(|s| &s.node))
         .collect();
+    let links = serde_json::to_string(&model.coupling).map_err(crate::AppError::from)?;
     let orphans: BTreeSet<String> = model
         .nodes
         .iter()
-        .filter(|n| !used.contains(&n.id))
+        .filter(|n| !used.contains(&n.id) && !links.contains(&n.id))
         .map(|n| n.id.clone())
         .collect();
     model.nodes.retain(|n| !orphans.contains(&n.id));
@@ -239,7 +240,7 @@ pub(super) fn support_loss(cx: &Context<'_>, c: &SupportLossInput) -> Step<Body>
             }
             extremes(&usage.combinations, &responses)
         }
-        Err(Halt::Stop(_, m)) => {
+        Err(Halt::Stop(CheckState::DoesNotSatisfy, m)) => {
             v.push(Verification::blocked(
                 "equilíbrio após a perda",
                 element,

@@ -578,7 +578,7 @@ fn select(
                         .cloned()
                         .ok_or_else(|| bad("Resposta não retida nesta sessão."))?,
                     None => {
-                        let mut r = Response::default();
+                        let mut r = Response::zeros(kept.actions.first());
                         for t in &c.terms {
                             if let Some(i) =
                                 kept.model.load_cases.iter().position(|x| x.id == t.action)
@@ -882,16 +882,13 @@ impl ProjectService {
             cut.as_ref(),
             checks.as_ref(),
         );
-        let mut reasons = vec!["emission_blocked: o Prumo está em qualificação e nenhum resultado libera emissão técnica.".to_owned()];
-        if !evidence_of.current {
-            reasons.push("result_outdated: o modelo ou as bases mudaram depois do cálculo; recalcule antes de qualquer uso.".into());
-        }
-        if let Some(c) = &checks
-            && !c.evidence.current
-        {
-            reasons.push(
-                "checks_outdated: as verificações são de uma versão anterior do projeto.".into(),
-            );
+        let mut emission = self.emission_gate(kind)?;
+        if checks.is_some() {
+            for r in self.emission_gate(DesignKind::Checks)?.reasons {
+                if !emission.reasons.contains(&r) {
+                    emission.reasons.push(r);
+                }
+            }
         }
         Ok(ResultsView {
             project_revision: project.revision,
@@ -915,10 +912,7 @@ impl ProjectService {
             cut,
             checks,
             explanations,
-            emission: EmissionGate {
-                allowed: false,
-                reasons,
-            },
+            emission,
             evidence: evidence_of,
         })
     }
@@ -932,8 +926,10 @@ impl ProjectService {
             Some(l) if l.report.outcome.is_none() => {
                 reasons.push("result_refused: o último pedido foi recusado.".into());
             }
-            Some(l) if !l.current => reasons
-                .push("result_outdated: o modelo ou as bases mudaram depois do cálculo.".into()),
+            Some(l) if !l.current => reasons.push(format!(
+                "result_outdated: {} de uma versão anterior do projeto; recalcule antes de qualquer uso.",
+                kind.title()
+            )),
             Some(l) => {
                 if let Some(DesignOutcome::Checks(o)) = &l.report.outcome {
                     reasons.extend(

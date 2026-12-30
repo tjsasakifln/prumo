@@ -156,22 +156,14 @@ fn verdict(cx: &Context<'_>, rule: Uuid) -> Step<Option<Rc<stability::Verdict>>>
         if let CheckKind::Stability(s) = &c.spec.kind
             && s.rule_id == rule
         {
-            let blocked = || {
-                Rc::new(stability::Verdict {
+            // Só o domínio do método decide: deriva ou torção acima do limite
+            // reprovam a verificação delas, não os esforços.
+            found = Some(match stability::run(cx, s) {
+                Ok((_, v)) => v,
+                Err(Halt::Stop(..)) => Rc::new(stability::Verdict {
                     factors: None,
                     horizontal: Default::default(),
-                })
-            };
-            found = Some(match stability::run(cx, s) {
-                Ok((body, v))
-                    if matches!(
-                        overall(&body.verifications),
-                        CheckState::Satisfies | CheckState::NotCalculated
-                    ) =>
-                {
-                    v
-                }
-                Ok(_) | Err(Halt::Stop(..)) => blocked(),
+                }),
                 Err(e) => return Err(e),
             });
             break;

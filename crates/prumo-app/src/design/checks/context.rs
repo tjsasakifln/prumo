@@ -133,6 +133,14 @@ impl Response {
         }
         out
     }
+    /// Nenhuma ação atuando: as mesmas seções e nós, com valor nulo.
+    pub fn zeros(like: Option<&Self>) -> Self {
+        let mut out = Self::default();
+        if let Some(r) = like {
+            out.add(0.0, r);
+        }
+        out
+    }
     /// Soma `k` vezes a outra resposta, seção a seção.
     pub fn add(&mut self, k: f64, other: &Self) {
         for (id, stations) in &other.members {
@@ -305,8 +313,15 @@ impl Context<'_> {
         if result.solved() {
             Ok(result.cases.iter().map(Response::of).collect())
         } else {
+            // Mecanismo e perda de estabilidade são resposta sobre a
+            // estrutura; o resto é falta de resultado.
             stop(
-                CheckState::NotConverged,
+                match result.status {
+                    solver::AnalysisStatus::SingularMechanism
+                    | solver::AnalysisStatus::Unstable => CheckState::DoesNotSatisfy,
+                    solver::AnalysisStatus::OutsideDomain => CheckState::OutOfDomain,
+                    _ => CheckState::NotConverged,
+                },
                 format!("{what}: {}", diagnostics(&result)),
             )
         }
@@ -413,7 +428,7 @@ impl Context<'_> {
         Ok(combinations
             .iter()
             .map(|c| {
-                let mut r = Response::default();
+                let mut r = Response::zeros(actions.values().next());
                 for t in &c.terms {
                     if let Some(a) = Uuid::parse_str(&t.action)
                         .ok()

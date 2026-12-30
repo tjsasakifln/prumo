@@ -1390,3 +1390,153 @@ fn design_panel_registers_combines_and_marks_a_changed_basis() {
     apply(&mut desktop, json!({"operation":"remove","id":live}));
     assert!(!desktop.view.design.current);
 }
+
+/// PRU-036 a PRU-045 pelo painel: verificação cadastrada e executada, com
+/// estado, limite e item visíveis; resultado explorado e trocado sem deixar
+/// legenda anterior.
+#[test]
+fn results_panel_shows_checks_and_clears_the_previous_view() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("resultados.prumo");
+    let (host, _, _) = cantilever(&path);
+    let project = host.read().unwrap();
+    let member = project.model.analytical_members[0].id;
+    let mut loads: Vec<_> = project
+        .model
+        .actions
+        .iter()
+        .map(|a| json!({"nodal_action":{"action_id":a.id}}))
+        .collect();
+    loads.push(json!({"member_line":{"member_id":member,"start_m":0.0,"end_m":4.0,"start_n_per_m":[0,0,-1000.0],"end_n_per_m":[0,0,-1000.0]}}));
+    let c = |v: f64| json!({"value":v,"reference":{"norm":"Norma fictícia","edition":"ensaio","item":"tabela 0","condition":"teste","informed_by":"teste"}});
+    let origin = json!({"source":"Ensaio","justification":"Teste."});
+    let live = Uuid::new_v4();
+    for command in [
+        json!({"operation":"put_action","id":live,"action":{"name":"Uso","category":"occupancy","variability":"variable","duration":"short","origin":origin,"status":{"confirmed":{"responsible":"Eng. Ensaio"}},"loads":loads}}),
+        json!({"operation":"put_rule","id":Uuid::new_v4(),"rule":{"name":"soma","kind":"service_rare","permanent_grouping":"together","permanent":[],"variable":[{"category":"occupancy","leading":[c(1.0)],"companion":[c(0.5)]}]}}),
+        json!({"operation":"put_check","id":Uuid::new_v4(),"check":{"name":"Flecha da ponta","kind":{"deflection":{"member_ids":[member],"support":"start_only","combination_kind":"service_rare","steps":[{"name":"única","time_days":0.0,"loads":[{"action_id":live,"factor":c(1.0),"sustained":true}]}],"end_time_days":1.0,"limits":[{"purpose":"aparência","kind":"total","span_ratio":c(1.0)}]}}}}),
+    ] {
+        let revision = host.read().unwrap().revision;
+        edit(
+            &host,
+            revision,
+            json!({"edit":"edit_design_basis","command":command}),
+        );
+    }
+    drop(host);
+    let mut desktop = Desktop::new(path);
+    let run = |desktop: &mut Desktop, request: serde_json::Value, expected: &str| {
+        desktop.view.design.request = request.to_string();
+        let mut harness = Harness::builder()
+            .with_size(eframe::egui::vec2(1400.0, 6000.0))
+            .build_ui(|ui| desktop.render(ui));
+        harness.get_by_label("Bases de cálculo").click();
+        harness.run();
+        harness.get_by_label("Executar análise das bases").click();
+        harness.step();
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while harness
+            .query_all_by_label_contains(expected)
+            .next()
+            .is_none()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+            harness.step();
+        }
+        assert!(
+            harness
+                .query_all_by_label_contains(expected)
+                .next()
+                .is_some(),
+            "{expected}"
+        );
+        if expected.starts_with("Flecha") {
+            harness
+                .get_by_label("Verificações de Flecha da ponta")
+                .click();
+            harness.run();
+            for text in [
+                "flecha total: aparência | calculado e atende",
+                "Norma fictícia ensaio, tabela 0",
+                "O conjunto não aprova o projeto",
+            ] {
+                assert!(
+                    harness.query_all_by_label_contains(text).next().is_some(),
+                    "{text}"
+                );
+            }
+        }
+    };
+    run(
+        &mut desktop,
+        json!({"checks":{}}),
+        "Flecha da ponta: calculado e atende",
+    );
+    run(&mut desktop, json!({"combinations":{}}), "Regra soma: ");
+    assert!(desktop.view.results.view.is_none());
+    let mut harness = Harness::builder()
+        .with_size(eframe::egui::vec2(1400.0, 6000.0))
+        .build_ui(|ui| desktop.render(ui));
+    harness.get_by_label("Resultados").click();
+    harness.run();
+    harness.get_by_label("Mostrar combinações").click();
+    harness.run();
+    for text in [
+        "Resultado atual, da revisão",
+        "My: de",
+        "Deformada ampliada",
+        "O nó",
+        "flecha total: aparência",
+        "emission_blocked",
+    ] {
+        assert!(
+            harness.query_all_by_label_contains(text).next().is_some(),
+            "{text}"
+        );
+    }
+    drop(harness);
+    let first = desktop.view.results.view.clone().unwrap();
+    // Outra componente: a legenda anterior some antes de chegar a nova.
+    let mut actions = Vec::new();
+    let mut next = desktop.view.results.selection.clone();
+    next.component = "vz";
+    desktop.view.results.choose(next, &mut actions);
+    assert!(desktop.view.results.view.is_none() && actions.len() == 1);
+    let mut harness = Harness::builder()
+        .with_size(eframe::egui::vec2(1400.0, 6000.0))
+        .build_ui(|ui| desktop.render(ui));
+    harness.get_by_label("Resultados").click();
+    harness.run();
+    harness.get_by_label("Mostrar combinações").click();
+    harness.run();
+    assert!(
+        harness
+            .query_all_by_label_contains("Vz: de")
+            .next()
+            .is_some()
+    );
+    assert!(
+        harness
+            .query_all_by_label_contains("My: de")
+            .next()
+            .is_none()
+    );
+    // Sem etapas calculadas: mensagem, e nada da vista anterior.
+    harness.get_by_label("Mostrar etapas").click();
+    harness.run();
+    assert!(
+        harness
+            .query_all_by_label_contains("Vz: de")
+            .next()
+            .is_none()
+    );
+    assert!(
+        harness
+            .query_all_by_label_contains("Não há resultado calculado")
+            .next()
+            .is_some()
+    );
+    drop(harness);
+    assert_eq!(first["legend"]["component"], "my");
+}

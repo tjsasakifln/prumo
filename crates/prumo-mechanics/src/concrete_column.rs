@@ -1,13 +1,15 @@
 //! Local second order effects of reinforced concrete columns (PRU-045):
 //! curvature declared by the user, and the refined analysis with the real
 //! moment-curvature relation. Compression is N < 0, as in the engine.
-use crate::concrete::{Forces, Section};
+use crate::concrete::{Forces, SECTION_TOLERANCE, Section};
 use crate::declared::{Coefficient, NormReference, Refusal, refusal, text};
 use crate::deflection::{SpanSupport, integrate};
 use serde::{Deserialize, Serialize};
 
 const SEGMENTS: usize = 12;
 const MAX_ITERATIONS: usize = 200;
+/// Relative error of the moment for which a curvature is found.
+const CURVATURE_TOLERANCE: f64 = 1.0e-7;
 /// Relative change of the deflected shape that ends the iteration.
 pub const DEFLECTION_TOLERANCE: f64 = 1.0e-6;
 
@@ -142,7 +144,10 @@ pub struct RefinedState {
 /// resistance.
 fn curvature(s: &Section<'_>, f: Forces, start: [f64; 2]) -> Option<[f64; 2]> {
     let target = f.my.hypot(f.mz);
-    if target == 0.0 {
+    // Below the noise of the axial equilibrium times the size of the section
+    // a moment is zero.
+    let floor = 10.0 * SECTION_TOLERANCE * s.moment_scale();
+    if target <= floor {
         return Some([0.0; 2]);
     }
     let moment = |k: [f64; 2]| s.moment_at(f.n, k[0], k[1]).map(|(f, _)| [f.my, f.mz]);
@@ -159,10 +164,12 @@ fn curvature(s: &Section<'_>, f: Forces, start: [f64; 2]) -> Option<[f64; 2]> {
     let mut m = m?;
     for _ in 0..60 {
         let e = error(m);
-        if e < 1.0e-8 {
+        if e * target <= CURVATURE_TOLERANCE * target + floor {
             return Some(k);
         }
-        let h = 1.0e-4 * k[0].hypot(k[1]).max(1.0e-6);
+        // Large enough for the moment to change more than the tolerance of the
+        // axial equilibrium.
+        let h = 1.0e-3 * k[0].hypot(k[1]).max(1.0e-4);
         let one = |axis: usize| {
             let mut p = k;
             p[axis] += h;
@@ -201,17 +208,16 @@ fn curvature(s: &Section<'_>, f: Forces, start: [f64; 2]) -> Option<[f64; 2]> {
     None
 }
 
-/// Column hinged at the two ends of its equivalent length, with the end
-/// moments of the global analysis and the second order from its own
-/// deflection. `sections` gives the section at each fraction of the length.
+/// Column hinged at the two ends of its equivalent length, with the first
+/// order moments `first(fraction)` of the analysis and the second order from
+/// its own deflection. `sections` gives the section at each fraction.
 ///
 /// `lengths[0]` is for bending about y. The divergence of the deflected shape
 /// or a moment beyond the resistance is instability, never a result.
 pub fn refined<'s, 'm: 's>(
     sections: &dyn Fn(f64) -> &'s Section<'m>,
     n: f64,
-    start: [f64; 2],
-    end: [f64; 2],
+    first: &dyn Fn(f64) -> [f64; 2],
     lengths: [f64; 2],
 ) -> Result<RefinedState, Refusal> {
     let compression = (-n).max(0.0);
@@ -227,7 +233,8 @@ pub fn refined<'s, 'm: 's>(
     for iteration in 1..=MAX_ITERATIONS {
         let mut worst = (0.0, 0.0, Forces::default());
         for (i, t) in at.iter().enumerate() {
-            let m = |a: usize| start[a] + (end[a] - start[a]) * t + compression * w[i][a];
+            let own = first(*t);
+            let m = |a: usize| own[a] + compression * w[i][a];
             let f = Forces {
                 n,
                 my: m(0),
@@ -276,6 +283,18 @@ pub fn refined<'s, 'm: 's>(
     Err(unstable())
 }
 
+/// First order moments between two ends: straight line.
+pub fn between(start: [f64; 2], end: [f64; 2]) -> impl Fn(f64) -> [f64; 2] {
+    move |t| [0, 1].map(|a| start[a] + (end[a] - start[a]) * t)
+}
+
+/// Distance from the fixed end, as a fraction of the cantilever, of a point of
+/// the equivalent column: the fixed end is in the middle and the free end is
+/// mirrored at both ends.
+pub fn mirrored(t: f64) -> f64 {
+    (2.0 * t - 1.0).abs()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,7 +326,7 @@ mod tests {
         let (n, l, m) = (-600.0e3, 6.0, 200.0);
         let (f, _) = s.moment_at(n, 1.0e-6, 0.0).unwrap();
         let ei = f.my / 1.0e-6;
-        let r = refined(&|_| &s, n, [m, 0.0], [m, 0.0], [l, l]).unwrap();
+        let r = refined(&|_| &s, n, &between([m, 0.0], [m, 0.0]), [l, l]).unwrap();
         let euler = std::f64::consts::PI.powi(2) * ei / (l * l);
         let exact = m / (std::f64::consts::FRAC_PI_2 * (600.0e3 / euler).sqrt()).cos();
         assert!(
@@ -325,7 +344,7 @@ mod tests {
         let (concrete, steel) = (concrete(), steel());
         let s = Section::new(geometry(0.3, 0.3, 0.02), &concrete, &steel).unwrap();
         let (n, l, m) = (-400.0e3, 5.0, [40.0e3, 34.0e3]);
-        let r = refined(&|_| &s, n, [m[0], 0.0], [m[1], 0.0], [l, l]).unwrap();
+        let r = refined(&|_| &s, n, &between([m[0], 0.0], [m[1], 0.0]), [l, l]).unwrap();
         // Tabela κ(M) por varredura.
         let table: Vec<(f64, f64)> = (0..=600)
             .map_while(|i| {
@@ -373,7 +392,12 @@ mod tests {
         let (concrete, steel) = (concrete(), steel());
         let mut s = Section::new(geometry(0.25, 0.25, 0.016), &concrete, &steel).unwrap();
         let at = |s: &Section<'_>, n: f64, l: f64| {
-            refined(&|_| s, n, [12.0e3, 6.0e3], [12.0e3, 6.0e3], [l, l])
+            refined(
+                &|_| s,
+                n,
+                &between([12.0e3, 6.0e3], [12.0e3, 6.0e3]),
+                [l, l],
+            )
         };
         assert_eq!(at(&s, -500.0e3, 12.0).unwrap_err().code, "column_unstable");
         let short = at(&s, -500.0e3, 3.0).unwrap();
@@ -383,6 +407,66 @@ mod tests {
         // Tração não amplifica.
         let tension = at(&s, 10.0e3, 3.0).unwrap();
         assert!((tension.forces.my - 12.0e3).abs() < 1e-6);
+    }
+
+    /// Balanço com força horizontal na ponta: M = H·tan(kL)/k na base, no
+    /// meio da coluna equivalente de comprimento 2L.
+    #[test]
+    fn cantilever_matches_the_elastic_tangent_formula() {
+        let (concrete, steel) = (concrete(), steel());
+        let s = Section::new(geometry(0.3, 0.4, 0.02), &concrete, &steel).unwrap();
+        let (n, l, h) = (-600.0e3, 3.0, 60.0);
+        let ei = s.moment_at(n, 1.0e-6, 0.0).unwrap().0.my / 1.0e-6;
+        let first = |t: f64| [h * l * (1.0 - mirrored(t)), 0.0];
+        let r = refined(&|_| &s, n, &first, [2.0 * l, 2.0 * l]).unwrap();
+        let k = (600.0e3 / ei).sqrt();
+        let exact = h * (k * l).tan() / k;
+        assert!(
+            (r.forces.my - exact).abs() < 5e-3 * exact,
+            "{} {exact}",
+            r.forces.my
+        );
+        assert!(r.fraction == 0.5 && exact > 1.05 * h * l);
+    }
+
+    /// Flexão oblíqua com compressão moderada: a curvatura é achada para
+    /// qualquer direção abaixo da resistência, e só abaixo dela.
+    #[test]
+    fn oblique_curvature_is_found_up_to_the_resistance() {
+        let (concrete, steel) = (concrete(), steel());
+        let s = Section::new(geometry(0.4, 0.4, 0.025), &concrete, &steel).unwrap();
+        for degrees in [0.0_f64, 20.0, 33.7, 45.0, 80.0, 123.7, 270.0] {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            for n in [-1.5e6, -5.0e5, -1.0e3, 0.0] {
+                let unit = Forces {
+                    n,
+                    my: 1.0e4 * cos,
+                    mz: 1.0e4 * sin,
+                };
+                let limit = 1.0 / s.capacity(unit).unwrap().utilisation;
+                for share in [1.0e-3, 0.1, 0.5, 0.9, 0.98] {
+                    let f = Forces {
+                        n,
+                        my: share * limit * unit.my,
+                        mz: share * limit * unit.mz,
+                    };
+                    let k = curvature(&s, f, [1.0e-6; 2])
+                        .unwrap_or_else(|| panic!("{degrees} {n} {share}"));
+                    let (r, _) = s.moment_at(n, k[0], k[1]).unwrap();
+                    // A precisão da seção é relativa à sua resistência.
+                    assert!((r.my - f.my).hypot(r.mz - f.mz) < 1.0e-6 * limit * 1.0e4);
+                }
+                let beyond = Forces {
+                    n,
+                    my: 1.02 * limit * unit.my,
+                    mz: 1.02 * limit * unit.mz,
+                };
+                assert!(
+                    curvature(&s, beyond, [1.0e-6; 2]).is_none(),
+                    "{degrees} {n}"
+                );
+            }
+        }
     }
 
     #[test]

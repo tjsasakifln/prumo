@@ -1405,7 +1405,7 @@ fn cantilever_t_beam_with_shear_and_torsion_changes_the_governing_combination() 
 
 fn column_check(concrete: Uuid, rule: Uuid, member: Uuid, le: f64, sections: Value) -> Value {
     let length = json!({"length_m":le,"hypothesis":"engaste na base e topo livre","reference":c(1.0)["reference"]});
-    json!({"concrete_id":concrete,"rule_id":rule,"member_id":member,"stretches":sections,"stirrup_diameter_m":0.005,"length_y":length,"length_z":length,
+    json!({"concrete_id":concrete,"rule_id":rule,"member_id":member,"stretches":sections,"stirrup_diameter_m":0.005,"restraint":if le > 4.0 { "fixed_at_start" } else { "between_nodes" },"length_y":length,"length_z":length,
         "limits":{"neglect_slenderness":c(35.0),"maximum_slenderness":c(140.0),"minimum_eccentricity":[c(0.015), c(0.03)],"minimum_steel_ratio":c(0.004),"maximum_steel_ratio":c(0.08)},
         "curvature_method":{"numerator":c(0.005),"offset":c(0.5),"maximum":c(0.005),"shape":c(10.0),"uniform_moment":[c(0.6), c(0.4), c(0.4)],"maximum_slenderness":c(90.0)},"refined":true})
 }
@@ -1420,7 +1420,7 @@ fn columns_match_hand_values_and_keep_the_methods_in_their_domain() {
     let height = 4.0;
     let (m, base, _) = member(&host, "column", ids, at([0.0; 3]), at([0.0, 0.0, height]));
     support(&host, base, [true; 6]);
-    let (p, hx, hy) = (900.0e3, 12.0e3, 8.0e3);
+    let (p, hx, hy) = (500.0e3, 9.0e3, 6.0e3);
     put(
         &host,
         "action",
@@ -1465,113 +1465,102 @@ fn columns_match_hand_values_and_keep_the_methods_in_their_domain() {
         &host,
         "Pilar",
         "concrete_column",
-        column_check(concrete, rule, m, 8.0, single.clone()),
+        column_check(concrete, rule, m, 4.0, single.clone()),
     );
     let again = |v: Value, base: LinearAnalysisOptions| {
         basis(&host, json!({"operation":"put_check","id":id,"check":{"name":"Pilar","kind":{"concrete_column":v}}})).unwrap();
         one(&host, base, id)
     };
-    // Primeira ordem sem verificação global: fica pendente.
-    let r = one(&host, slender(), id);
+    let detail = |r: &CheckResult| {
+        let Some(CheckDetail::Concrete(d)) = &r.detail else {
+            panic!("{r:#?}")
+        };
+        d.column.clone().unwrap()
+    };
+    let loaded = |r: &ColumnReport| {
+        r.states
+            .iter()
+            .find(|s| s.start_nm[0].hypot(s.start_nm[1]) > 1.0e4)
+            .unwrap()
+            .clone()
+    };
+    let make = |le: f64| column_check(concrete, rule, m, le, single.clone());
+    // Entre nós, primeira ordem sem verificação global: fica pendente.
+    let r = again(make(4.0), slender());
     assert_eq!(
         find(&r, "efeitos globais").state,
         CheckState::IncompleteData
     );
-    let r = one(&host, second_order(slender()), id);
-    let Some(CheckDetail::Concrete(d)) = &r.detail else {
-        panic!("{r:#?}")
-    };
-    let report = d.column.as_ref().unwrap();
+    // Efeito global contado duas vezes: recusado dos dois lados.
+    let mut twice = make(8.0);
+    twice["restraint"] = json!("between_nodes");
+    let r = again(twice, second_order(slender()));
+    assert!(r.state == CheckState::OutOfDomain && r.detail.is_none());
+    let r = again(make(8.0), second_order(slender()));
+    assert!(r.state == CheckState::OutOfDomain && r.detail.is_none());
+    assert_eq!(
+        again(make(7.9), slender()).state,
+        CheckState::IncompleteData
+    );
+
+    // Balanço em primeira ordem, le = 2L: o método local traz tudo.
+    let r = again(make(8.0), slender());
+    let report = detail(&r);
     let lambda = 8.0 / (0.4 / 12.0_f64.sqrt());
     close(report.slenderness[0], lambda, 1e-9);
     assert!(report.hypothesis[0].contains("engaste") && lambda < 90.0);
-    let s = report
-        .states
-        .iter()
-        .find(|s| s.start_nm[0].hypot(s.start_nm[1]) > 1.0e4)
-        .unwrap();
+    let s = loaded(&report);
     close(s.axial_n, p, 1e-6);
-    // Método da curvatura à mão: ν = 900/(0,16·20000).
+    close(
+        s.start_nm[0].hypot(s.start_nm[1]),
+        f64::hypot(hx, hy) * height,
+        1e-6,
+    );
+    // Curvatura à mão: ν = 500/(0,16·20000); base e meio do balanço.
     let nu = p / (0.16 * 20.0e6);
     let second = p * 64.0 / 10.0 * (0.005 / (0.4 * (nu + 0.5))).min(0.005 / 0.4);
     let f = s.simplified.unwrap();
-    for (total, a, b) in [
-        (f.my, s.start_nm[0], s.end_nm[0]),
-        (f.mz, s.start_nm[1], s.end_nm[1]),
-    ] {
-        let (big, small) = if a.abs() >= b.abs() { (a, b) } else { (b, a) };
-        close(
-            total,
-            big * (0.6 + 0.4 * small / big).max(0.4) + big.signum() * second,
-            1e-6,
-        );
+    for (total, base) in [(f.my, s.start_nm[0]), (f.mz, s.start_nm[1])] {
+        close(total, 0.8 * base + base.signum() * second, 1e-6);
     }
-    // Refinado: segunda ordem menor que a curvatura última declarada.
+    // Refinado: governa na base, acima da primeira ordem e, neste caso,
+    // abaixo da curvatura última declarada.
     let refined = s.refined.as_ref().unwrap();
-    assert!(
-        refined.forces.my.abs() >= s.start_nm[0].abs() * 0.999
-            && refined.forces.my.abs() < f.my.abs()
-    );
-    assert_eq!(refined.forces.n, f.n);
+    assert_eq!((refined.fraction, refined.forces.n), (0.5, f.n));
+    let total = |f: &prumo_mechanics::concrete::Forces| f.my.hypot(f.mz);
+    let base = s.start_nm[0].hypot(s.start_nm[1]);
+    assert!(total(&refined.forces) > 1.05 * base && total(&refined.forces) < total(&f));
 
     // λ entre 90 e 140: só o refinado; acima, nada.
-    let r = again(
-        column_check(concrete, rule, m, 12.0, single.clone()),
-        second_order(slender()),
-    );
-    let Some(CheckDetail::Concrete(d)) = &r.detail else {
-        panic!()
-    };
     assert!(
-        d.column
-            .as_ref()
-            .unwrap()
+        detail(&again(make(12.0), slender()))
             .states
             .iter()
             .all(|s| s.simplified.is_none())
     );
-    let mut only = column_check(concrete, rule, m, 12.0, single.clone());
+    let mut only = make(12.0);
     only["refined"] = json!(false);
-    let r = again(only, second_order(slender()));
     assert_eq!(
-        find(&r, "segunda ordem local").state,
+        find(&again(only, slender()), "segunda ordem local").state,
         CheckState::OutOfDomain
     );
-    let r = again(
-        column_check(concrete, rule, m, 17.0, single.clone()),
-        second_order(slender()),
-    );
+    let r = again(make(17.0), slender());
     assert_eq!(
         find(&r, "esbeltez máxima").state,
         CheckState::DoesNotSatisfy
     );
-    let Some(CheckDetail::Concrete(d)) = &r.detail else {
-        panic!()
-    };
-    assert!(d.column.as_ref().unwrap().states.is_empty());
+    assert!(detail(&r).states.is_empty());
 
-    // Curto: sem segunda ordem local, só extremidades e momento mínimo.
-    let r = again(
-        column_check(concrete, rule, m, 2.0, single.clone()),
-        second_order(slender()),
-    );
-    let Some(CheckDetail::Concrete(d)) = &r.detail else {
-        panic!()
+    // Curto e preso entre os nós, com o efeito global na análise: sem
+    // segunda ordem local, só extremidades e momento mínimo.
+    let r = again(make(2.0), second_order(slender()));
+    let s = loaded(&detail(&r));
+    let (big, small) = if s.start_nm[0].abs() > s.end_nm[0].abs() {
+        (s.start_nm[0], s.end_nm[0])
+    } else {
+        (s.end_nm[0], s.start_nm[0])
     };
-    let s = d
-        .column
-        .as_ref()
-        .unwrap()
-        .states
-        .iter()
-        .find(|s| s.start_nm[0].hypot(s.start_nm[1]) > 1.0e4)
-        .unwrap();
-    // As extremidades vêm da segunda ordem: a do topo quase se anula.
-    close(
-        s.simplified.unwrap().my,
-        0.6 * s.start_nm[0] + 0.4 * s.end_nm[0],
-        1e-9,
-    );
+    close(s.simplified.unwrap().my, 0.6 * big + 0.4 * small, 1e-9);
     close(
         find(&r, "momento mínimo").demand.unwrap(),
         p * (0.015 + 0.03 * 0.4),
@@ -1580,17 +1569,9 @@ fn columns_match_hand_values_and_keep_the_methods_in_their_domain() {
 
     // Seção variável: o simplificado não vale; o refinado usa cada trecho.
     let varied = json!([{"end_fraction":0.5,"section":section(0.032)},{"end_fraction":1.0,"section":section(0.016)}]);
-    let r = again(
-        column_check(concrete, rule, m, 8.0, varied),
-        second_order(slender()),
-    );
-    let Some(CheckDetail::Concrete(d)) = &r.detail else {
-        panic!("{r:#?}")
-    };
+    let r = again(column_check(concrete, rule, m, 8.0, varied), slender());
     assert!(
-        d.column
-            .as_ref()
-            .unwrap()
+        detail(&r)
             .states
             .iter()
             .all(|s| s.simplified.is_none() && s.refined.is_some())
@@ -1605,16 +1586,11 @@ fn columns_match_hand_values_and_keep_the_methods_in_their_domain() {
 
     // Fluência aumenta o efeito refinado.
     let at = |creep: Option<f64>| {
-        let mut v = column_check(concrete, rule, m, 8.0, single.clone());
+        let mut v = make(8.0);
         if let Some(k) = creep {
             v["creep"] = json!({"coefficient":c(k)});
         }
-        let r = again(v, second_order(slender()));
-        let Some(CheckDetail::Concrete(d)) = r.detail else {
-            panic!()
-        };
-        d.column
-            .unwrap()
+        detail(&again(v, slender()))
             .states
             .iter()
             .filter_map(|s| s.refined.as_ref())
@@ -1692,4 +1668,318 @@ fn low_axial_force_and_locked_in_forces_are_kept() {
     close(total, 60.0e3, 0.01);
     close(with.start_nm[0], plain.start_nm[0] + locked[0].my, 1e-9);
     assert!(plain.start_nm[0].hypot(plain.start_nm[1]) < 0.9 * 60.0e3);
+}
+
+fn explore(host: &ProjectService, q: Value) -> ResultsView {
+    host.explore_results(&serde_json::from_value(q).unwrap())
+        .unwrap()
+}
+
+/// Extremo com concomitantes, troca de combinação, corte, deformada com
+/// escala e unidade, e obsolescência.
+#[test]
+fn exploration_recovers_concurrent_forces_and_never_mixes_combinations() {
+    let directory = tempfile::tempdir().unwrap();
+    let host = service(&directory);
+    let b = beam(&host, false);
+    let on = |q: f64| json!([line(b.members[0], q), line(b.members[1], q)]);
+    let pull = json!([{"member_point":{"member_id":b.members[1],"distance_m":SPAN / 2.0,"force_n":[50.0e3, 0.0, 0.0]}}]);
+    put(
+        &host,
+        "action",
+        action("Permanente", "permanent_finish", "permanent", on(-4.0e3)),
+    );
+    put(
+        &host,
+        "action",
+        action("Uso", "occupancy", "variable", on(-6.0e3)),
+    );
+    let pull = put(
+        &host,
+        "action",
+        action("Tração", "variable_equipment", "variable", pull),
+    );
+    let rule = put_rule(
+        &host,
+        "última",
+        "ultimate_normal",
+        1.4,
+        &[("occupancy", 1.5, 0.5), ("variable_equipment", 1.5, 0.6)],
+        None,
+    );
+    assert!(
+        host.explore_results(
+            &serde_json::from_value(json!({"source":{"combination":{}},"component":"my"})).unwrap()
+        )
+        .is_err(),
+        "nada calculado"
+    );
+    let report = combine(&host, Enumeration::Full);
+    let o = combinations(&report);
+    let envelope = o.rules[0]
+        .members
+        .iter()
+        .find(|m| m.member == b.members[0].to_string())
+        .unwrap();
+    let query = |extra: Value| {
+        let mut q = json!({"source":{"combination":{"rule_id":rule}},"component":"my"});
+        for (k, v) in extra.as_object().unwrap() {
+            q[k] = v.clone();
+        }
+        q
+    };
+    let v = explore(
+        &host,
+        query(
+            json!({"extreme":"minimum","member_ids":[b.members[0]],"cut":{"member_id":b.members[0],"x_m":SPAN / 2.0}}),
+        ),
+    );
+    let e = v.extreme.as_ref().unwrap();
+    let g = &envelope.minimum[4];
+    assert_eq!(
+        (e.value.combination.as_str(), e.value.x_m),
+        (g.combination.as_str(), g.x_m)
+    );
+    e.value
+        .concurrent
+        .iter()
+        .zip(g.concurrent)
+        .for_each(|(a, b)| assert!((a - b).abs() < 1.0e-6 * g.value.abs()));
+    // À mão: 1,4·4 + 1,5·6 kN/m; a tração acompanhante entra ou não junto.
+    let q = 1.4 * 4.0e3 + 1.5 * 6.0e3;
+    close(e.value.value, -q * SPAN * SPAN / 8.0, TOL);
+    let cut = v.cut.as_ref().unwrap();
+    assert_eq!(cut.concurrent, e.value.concurrent);
+    assert_eq!(v.diagrams.len(), 1);
+    // Outra combinação: valores, legenda e rótulo são só dela.
+    let mut seen = std::collections::BTreeSet::new();
+    for choice in v.choices.clone() {
+        let w = explore(&host, json!({"source":choice.source,"component":"n"}));
+        let l = w.legend.as_ref().unwrap();
+        assert_eq!(
+            (l.source.as_str(), w.source_label.as_str()),
+            (choice.label.as_str(), choice.label.as_str())
+        );
+        let factor = if choice.label.contains("1.5·Tração") {
+            1.5
+        } else if choice.label.contains("Tração") {
+            0.9
+        } else {
+            0.0
+        };
+        assert!(
+            (l.maximum - factor * 50.0e3).abs() < 1.0e-3,
+            "{} {}",
+            choice.label,
+            l.maximum
+        );
+        assert!(w.extreme.is_none() && w.legend.as_ref().unwrap().unit == "N");
+        seen.insert(choice.label);
+    }
+    assert_eq!(seen.len(), o.rules[0].combinations.len());
+    // Deformada: física em metros, desenho com a escala pedida.
+    let w = explore(
+        &host,
+        json!({"source":v.source,"component":"my","deformation_scale":100.0}),
+    );
+    let d = &w.deformed;
+    assert_eq!((d.graphic_scale, d.unit.as_str()), (100.0, "m"));
+    let exact = 5.0 * q * SPAN.powi(4) / (384.0 * E * INERTIA);
+    close(d.maximum_m, exact, 1e-5);
+    assert!(
+        d.caption.contains("100")
+            && d.caption.contains("mm")
+            && d.maximum_node == b.middle.to_string()
+    );
+    let m = d
+        .members
+        .iter()
+        .find(|m| m.member_id == b.members[0].to_string())
+        .unwrap();
+    // Quarto do vão: 57/6144 q·L⁴/EI, ponto entre nós.
+    let k = m.displacement_m.len() / 2;
+    close(
+        -m.displacement_m[k][2],
+        57.0 * q * SPAN.powi(4) / (6144.0 * E * INERTIA),
+        1e-4,
+    );
+    close(m.drawn_m[k][2], 100.0 * m.displacement_m[k][2], 1e-9);
+    // Toda explicação com número aponta objeto, revisão e evidência.
+    assert!(w.explanations.len() == 1 && v.explanations.len() == 3);
+    for x in &v.explanations {
+        assert!(
+            !x.object_id.is_empty()
+                && x.revision == report.project_revision
+                && Some(&x.result_sha256) == report.result_sha256.as_ref()
+                && x.record_id == report.record_id
+        );
+    }
+    // Regra só com variável: sem ela atuando, os diagramas são nulos.
+    let empty = put_rule(
+        &host,
+        "vazia",
+        "ultimate_normal",
+        0.0,
+        &[("occupancy", 1.5, 0.5), ("variable_equipment", 1.5, 0.6)],
+        None,
+    );
+    combine(&host, Enumeration::Full);
+    let w = explore(
+        &host,
+        json!({"source":{"combination":{"rule_id":empty}},"component":"my"}),
+    );
+    assert_eq!(w.diagrams.len(), 2);
+    let l = w.legend.unwrap();
+    assert!(l.minimum == 0.0 && l.maximum == 0.0 && w.deformed.maximum_m == 0.0);
+    basis(&host, json!({"operation":"remove","id":empty})).unwrap();
+    combine(&host, Enumeration::Full);
+    let none = explore(&host, query(json!({"material":"steel"})));
+    assert!(none.diagrams.is_empty() && none.legend.is_none());
+    let bad = |q: Value| {
+        host.explore_results(&serde_json::from_value(q).unwrap())
+            .unwrap_err()
+            .to_string()
+    };
+    assert!(bad(query(json!({"cut":{"member_id":b.members[0],"x_m":4.01}}))).contains("Corte"));
+    assert!(
+        bad(json!({"source":{"combination":{"combination":"C99999"}},"component":"my"}))
+            .contains("inexistente")
+    );
+    // Mudou a base: o valor antigo fica marcado e não serve à emissão.
+    assert!(v.evidence.current && !v.emission.allowed);
+    let mut changed = action(
+        "Tração",
+        "variable_equipment",
+        "variable",
+        json!([{"member_point":{"member_id":b.members[1],"distance_m":1.0,"force_n":[50.0e3, 0.0, 0.0]}}]),
+    );
+    changed["duration"] = json!("long");
+    basis(
+        &host,
+        json!({"operation":"put_action","id":pull,"action":changed}),
+    )
+    .unwrap();
+    let old = explore(&host, query(json!({"extreme":"minimum"})));
+    assert!(
+        !old.evidence.current
+            && !old.emission.allowed
+            && old.project_revision > old.evidence.calculated_revision
+    );
+    assert!(
+        old.emission
+            .reasons
+            .iter()
+            .any(|r| r.starts_with("result_outdated"))
+    );
+    assert!(
+        old.explanations
+            .iter()
+            .all(|x| x.text.ends_with("Resultado desatualizado."))
+    );
+    // Um pedido recusado apaga a vista em vez de manter a anterior.
+    basis(&host, json!({"operation":"remove","id":rule})).unwrap();
+    assert_eq!(combine(&host, Enumeration::Full).status, "refused");
+    assert!(
+        host.explore_results(&serde_json::from_value(query(json!({}))).unwrap())
+            .is_err()
+    );
+}
+
+/// Segunda ordem, etapas e filtro de estado das verificações.
+#[test]
+fn exploration_covers_second_order_stages_and_check_states() {
+    let directory = tempfile::tempdir().unwrap();
+    let host = service(&directory);
+    let m = mast(&host, 0.4, 500.0e3, 20.0e3);
+    let report = design(
+        &host,
+        DesignRequest::Combinations(CombinationOptions {
+            base: second_order(slender()),
+            rule_ids: vec![],
+            enumeration: Enumeration::Full,
+        }),
+    );
+    let envelope = combinations(&report).rules[0]
+        .members
+        .iter()
+        .find(|x| x.member == m.columns[0].to_string())
+        .unwrap()
+        .clone();
+    for (k, name) in [(4, "my"), (5, "mz")] {
+        let v = explore(
+            &host,
+            json!({"source":{"combination":{}},"component":name,"extreme":"maximum","member_ids":[m.columns[0]]}),
+        );
+        assert_eq!(
+            v.extreme.unwrap().value.concurrent,
+            envelope.maximum[k].concurrent
+        );
+    }
+    check(
+        &host,
+        "Estabilidade",
+        "stability",
+        stability(&m, json!({"global_moment":{}}), 1.1, 1.3),
+    );
+    run_checks(&host, slender(), &[]);
+    let v = explore(
+        &host,
+        json!({"source":{"combination":{}},"component":"n","check_state":"satisfies"}),
+    );
+    let c = v.checks.unwrap();
+    assert!(
+        c.evidence.current
+            && c.checks[0]
+                .verifications
+                .iter()
+                .all(|v| v.state == CheckState::Satisfies)
+            && !c.checks[0].verifications.is_empty()
+    );
+    assert!(
+        v.explanations
+            .iter()
+            .any(|x| x.text.contains("momento global em x")
+                && x.text.contains("tabela do teste")
+                && x.result_sha256 == c.evidence.result_sha256)
+    );
+    let v = explore(
+        &host,
+        json!({"source":{"combination":{}},"component":"n","check_state":"not_converged"}),
+    );
+    assert!(v.checks.unwrap().checks.is_empty());
+    // Etapas: cada estado é uma vista própria.
+    let first = host.design_basis().unwrap().basis.actions[0].id;
+    let supports: Vec<Uuid> = prumo_domain::mechanics::state(&host.read().unwrap())
+        .unwrap()
+        .supports
+        .iter()
+        .map(|s| s.id)
+        .collect();
+    let plan = put(
+        &host,
+        "stage_plan",
+        json!({"name":"Única","justification":"Ensaio.","end_time_days":2.0,"step_grading":1.0,"stages":[
+        {"name":"base","time_days":0.0,"activate_members":m.columns.map(|c| json!({"member_id":c,"age_days":28.0})),"activate_supports":supports,"steps_after":1},
+        {"name":"carga","time_days":1.0,"actions":[{"action_id":first,"factor":1.0}],"steps_after":1}]}),
+    );
+    design(
+        &host,
+        DesignRequest::Stages(StageOptions {
+            base: slender(),
+            plan_id: plan,
+        }),
+    );
+    let at = |index: usize| {
+        explore(
+            &host,
+            json!({"source":{"stage":{"index":index}},"component":"n"}),
+        )
+    };
+    let count = at(0).choices.len();
+    assert!(at(0).legend.unwrap().minimum.abs() < 1.0e-6);
+    let last = at(count - 1);
+    close(last.legend.as_ref().unwrap().minimum, -1.0e6, TOL);
+    assert!(
+        last.source_label.starts_with("carga") && last.legend.unwrap().source == last.source_label
+    );
 }

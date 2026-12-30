@@ -390,6 +390,20 @@ pub struct ColumnStretch {
     pub section: ReinforcedSection,
 }
 
+/// What the local method has to cover. It decides which analysis may feed it,
+/// so that the same second order effect is never counted twice.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColumnRestraint {
+    /// Ends held by the structure: the analysis brings the global effect and
+    /// the local length is at most the length of the member.
+    BetweenNodes,
+    /// Isolated cantilever fixed at the start or at the end of the member:
+    /// first order forces, and the local method brings the whole effect.
+    FixedAtStart,
+    FixedAtEnd,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ColumnCreep {
@@ -414,6 +428,7 @@ pub struct ColumnInput {
     pub member_id: Uuid,
     pub stretches: Vec<ColumnStretch>,
     pub stirrup_diameter_m: f64,
+    pub restraint: ColumnRestraint,
     /// Bending about local y and about local z.
     pub length_y: EffectiveLength,
     pub length_z: EffectiveLength,

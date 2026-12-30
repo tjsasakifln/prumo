@@ -150,7 +150,11 @@ pub fn overall(v: &[Verification]) -> CheckState {
         .map(|v| v.state)
         .filter(|s| *s != CheckState::NotApplicable)
         .max()
-        .unwrap_or(CheckState::NotCalculated)
+        .unwrap_or(if v.is_empty() {
+            CheckState::NotCalculated
+        } else {
+            CheckState::NotApplicable
+        })
 }
 
 /// Keeps the governing one of each (name, element): worst state first, then

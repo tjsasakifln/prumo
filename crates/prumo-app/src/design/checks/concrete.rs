@@ -4,15 +4,15 @@ use super::context::{Bar as ModelBar, Combined, Context, Response, Step, refused
 use super::stability::amplify;
 use super::{Body, CheckDetail};
 use prumo_domain::checks::{
-    BeamInput, BeamStretch, CodeEdition, ColumnInput, ConcreteInput, ReinforcedSection,
-    SectionInput,
+    BeamInput, BeamStretch, CodeEdition, ColumnInput, ColumnRestraint, ConcreteInput,
+    ReinforcedSection, SectionInput,
 };
 use prumo_mechanics::combinations::CombinationKind;
 use prumo_mechanics::concrete::{
     Bar, ConcreteStrengths, Durability, Forces, Section, SectionCapacity, SectionGeometry,
 };
 use prumo_mechanics::concrete_beam::{ShearTorsion, Web, opening_error, resolve, verify};
-use prumo_mechanics::concrete_column::{RefinedState, refined};
+use prumo_mechanics::concrete_column::{RefinedState, between, mirrored, refined};
 use prumo_mechanics::verification::{CheckState, Verification};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -991,7 +991,45 @@ pub(super) fn column(
     let (input, basis) = basis(cx, c.concrete_id)?;
     let bar = cx.bar(c.member_id)?;
     let id = c.member_id.to_string();
-    let (combined, responses, global, covered) = design_forces(cx, c.rule_id)?;
+    let cantilever = c.restraint != ColumnRestraint::BetweenNodes;
+    let longest = c.length_y.length_m.max(c.length_z.length_m);
+    let shortest = c.length_y.length_m.min(c.length_z.length_m);
+    let (combined, responses, global, covered) = if cantilever {
+        cx.requires(c.rule_id, &ULTIMATE, "de estado limite último")?;
+        if cx.second_order.is_some() {
+            return stop(
+                CheckState::OutOfDomain,
+                "O método local do balanço cobre todo o efeito de segunda ordem; com `base.second_order` ele contaria duas vezes. Use a primeira ordem, ou trate o pilar como preso entre os nós.",
+            );
+        }
+        if shortest < 2.0 * bar.length * (1.0 - 1.0e-6) {
+            return stop(
+                CheckState::IncompleteData,
+                format!(
+                    "O comprimento equivalente de um balanço é de pelo menos o dobro da barra, de {:.3} m.",
+                    bar.length
+                ),
+            );
+        }
+        let r = cx.responses(c.rule_id, false)?;
+        (
+            Rc::clone(&r),
+            r.responses.clone(),
+            "balanço isolado em primeira ordem; o método local traz todo o efeito".to_owned(),
+            true,
+        )
+    } else {
+        if longest > bar.length * (1.0 + 1.0e-6) {
+            return stop(
+                CheckState::OutOfDomain,
+                format!(
+                    "Comprimento equivalente de {longest:.3} m maior que a barra, de {:.3} m: a análise já traz o efeito global e ele seria contado duas vezes.",
+                    bar.length
+                ),
+            );
+        }
+        design_forces(cx, c.rule_id)?
+    };
     let mut parts = Vec::new();
     for t in &c.stretches {
         let mut s = reinforced(input, &t.section)?;
@@ -1183,6 +1221,19 @@ pub(super) fn column(
             Some(bar.length),
             &mut v,
         )?;
+        // No balanço a seção crítica é a base e a outra ponta está no meio da
+        // coluna equivalente.
+        let (fixed, free) = if c.restraint == ColumnRestraint::FixedAtEnd {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        let position = |t: f64| match c.restraint {
+            ColumnRestraint::BetweenNodes => t,
+            ColumnRestraint::FixedAtStart => mirrored(t),
+            ColumnRestraint::FixedAtEnd => 1.0 - mirrored(t),
+        };
+        let critical = position(0.5);
         let mut second = [0.0; 2];
         let mut state = ColumnState {
             combination: combination.id.clone(),
@@ -1200,10 +1251,13 @@ pub(super) fn column(
             refined: None,
         };
         if let Some(m) = simplified {
-            let concrete = at(0.5).area_m2 * basis.strengths.design_pa;
+            let concrete = at(critical).area_m2 * basis.strengths.design_pa;
             let mut total = [0.0; 2];
             for k in 0..2 {
-                let (big, small) = if a[k].abs() >= b[k].abs() {
+                let (big, small) = if cantilever {
+                    // Momento na base e no meio do balanço.
+                    (fixed[k], (fixed[k] + free[k]) / 2.0)
+                } else if a[k].abs() >= b[k].abs() {
                     (a[k], b[k])
                 } else {
                     (b[k], a[k])
@@ -1222,7 +1276,7 @@ pub(super) fn column(
             judge(
                 "curvatura declarada, seção intermediária",
                 "método simplificado",
-                at(0.5),
+                at(critical),
                 f,
                 None,
                 &mut v,
@@ -1241,7 +1295,7 @@ pub(super) fn column(
                         "excentricidade mínima em z"
                     },
                     "momento mínimo",
-                    at(0.5),
+                    at(critical),
                     Forces {
                         n,
                         my: m[0],
@@ -1253,19 +1307,18 @@ pub(super) fn column(
             }
         }
         if c.refined {
-            let mut run = |start: [f64; 2],
-                           end: [f64; 2],
+            let mut run = |first: &dyn Fn(f64) -> [f64; 2],
                            place: &str,
                            v: &mut Vec<Verification>|
              -> Step<Option<RefinedState>> {
-                match refined(&at, n, start, end, lengths) {
+                match refined(&|t| at(position(t)), n, first, lengths) {
                     Ok(s) => {
                         judge(
                             place,
                             "análise refinada",
-                            at(s.fraction),
+                            at(position(s.fraction)),
                             s.forces,
-                            Some(s.fraction * bar.length),
+                            Some(position(s.fraction) * bar.length),
                             v,
                         )?;
                         Ok(Some(s))
@@ -1282,27 +1335,18 @@ pub(super) fn column(
                     }
                 }
             };
-            state.refined = run(a, b, "momentos da análise", &mut v)?;
+            let own = between(a, b);
+            state.refined = run(&|t| own(position(t)), "momentos da análise", &mut v)?;
             if compression > 0.0 {
-                run(
-                    [least[0], 0.0],
-                    [least[0], 0.0],
-                    "excentricidade mínima em y",
-                    &mut v,
-                )?;
-                run(
-                    [0.0, least[1]],
-                    [0.0, least[1]],
-                    "excentricidade mínima em z",
-                    &mut v,
-                )?;
+                run(&|_| [least[0], 0.0], "excentricidade mínima em y", &mut v)?;
+                run(&|_| [0.0, least[1]], "excentricidade mínima em z", &mut v)?;
             }
         }
         states.push(state);
     }
     let mut hypotheses = strength_hypotheses(&basis);
     hypotheses.extend([
-        format!("Efeito global: {global}. O efeito local não entra de novo na análise global."),
+        format!("Efeito global: {global}. O mesmo efeito não é somado duas vezes."),
         format!(
             "Comprimento equivalente em y: {} m, {}.",
             lengths[0], c.length_y.hypothesis

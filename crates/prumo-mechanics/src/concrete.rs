@@ -492,6 +492,19 @@ impl<'a> Section<'a> {
         self.geometry.bars.iter().map(Bar::area).sum()
     }
 
+    /// Force of the whole section times its largest dimension: the size of the
+    /// moments it works with.
+    pub fn moment_scale(&self) -> f64 {
+        let size = self
+            .geometry
+            .outline_m
+            .iter()
+            .map(|v| v[0].hypot(v[1]))
+            .fold(0.0, f64::max);
+        size * (self.area_m2 * self.concrete.strengths().diagram_pa
+            + self.steel_area() * self.steel.design_pa())
+    }
+
     /// Smallest distance from the surface of a bar to the face of the
     /// concrete, less the stirrup.
     pub fn cover(&self, stirrup_m: f64) -> f64 {

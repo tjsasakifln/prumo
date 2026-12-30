@@ -319,7 +319,7 @@ fn column() -> Value {
         &[],
         json!({"concrete_id":id(),"rule_id":id(),"member_id":id(),
             "stretches":list(mixed(&[], &[], json!({"end_fraction":positive(),"section":section()})),1,20),
-            "stirrup_diameter_m":number(),"length_y":length,"length_z":length,"limits":limits,"curvature_method?":method,"refined":boolean(),
+            "stirrup_diameter_m":number(),"restraint":one_of(&["between_nodes","fixed_at_start","fixed_at_end"]),"length_y":length,"length_z":length,"limits":limits,"curvature_method?":method,"refined":boolean(),
             "creep?":mixed(&["coefficient"], &[], json!({})),
             "locked_in?":mixed(&["factor"], &[], json!({"stage_plan_id":id()}))}),
     )
