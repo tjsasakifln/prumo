@@ -102,8 +102,19 @@ pub fn new_request_id() -> String {
     )
 }
 
+/// Profile directory (`target/debug`) of a Cargo test executable: tests live in
+/// `deps` or, since Cargo 1.100, in `build/<package>/<hash>/out`. Any other
+/// location is an installed product and has no fallback.
+fn cargo_profile_directory(directory: &Path) -> Option<&Path> {
+    if directory.file_name()? == "deps" {
+        return directory.parent();
+    }
+    let build = directory.ancestors().nth(3)?;
+    (directory.file_name()? == "out" && build.file_name()? == "build").then(|| build.parent())?
+}
+
 /// The worker installed next to the running executable (or, for Cargo test
-/// executables in `deps`, one directory above).
+/// executables, in the profile directory).
 pub fn installed_worker() -> Result<PathBuf, WorkerError> {
     let exe = std::env::current_exe()?;
     let directory = exe.parent().ok_or(WorkerError::Unavailable)?;
@@ -116,11 +127,8 @@ pub fn installed_worker() -> Result<PathBuf, WorkerError> {
     if adjacent.is_file() {
         return Ok(adjacent);
     }
-    if directory.file_name().is_some_and(|n| n == "deps") {
-        let development = directory
-            .parent()
-            .ok_or(WorkerError::Unavailable)?
-            .join(&name);
+    if let Some(development) = cargo_profile_directory(directory) {
+        let development = development.join(&name);
         if development.is_file() {
             return Ok(development);
         }
@@ -636,5 +644,24 @@ mod tests {
         let mut answer = crate::analysis::analyse(&input(Some(pdelta())));
         answer.input_sha256 = hash.clone();
         assert!(check(&response(answer), &hash, &linear).is_err());
+    }
+
+    #[test]
+    fn only_cargo_test_locations_have_a_development_fallback() {
+        let profile = Some(Path::new("/w/target/debug"));
+        for (directory, expected) in [
+            ("/w/target/debug/deps", profile),
+            ("/w/target/debug/build/prumo-desktop/3b96/out", profile),
+            ("/w/target/debug", None),
+            ("/opt/build/prumo/bin", None),
+            ("/opt/prumo/out", None),
+            ("/", None),
+        ] {
+            assert_eq!(
+                cargo_profile_directory(Path::new(directory)),
+                expected,
+                "{directory}"
+            );
+        }
     }
 }

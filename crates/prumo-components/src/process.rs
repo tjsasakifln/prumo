@@ -105,6 +105,17 @@ pub enum ProcessError {
     Io(#[from] std::io::Error),
 }
 
+/// Profile directory (`target/debug`) of a Cargo test executable: tests live in
+/// `deps` or, since Cargo 1.100, in `build/<package>/<hash>/out`. Any other
+/// location is an installed product and has no fallback.
+fn cargo_profile_directory(directory: &Path) -> Option<&Path> {
+    if directory.file_name()? == "deps" {
+        return directory.parent();
+    }
+    let build = directory.ancestors().nth(3)?;
+    (directory.file_name()? == "out" && build.file_name()? == "build").then(|| build.parent())?
+}
+
 pub fn installed_worker() -> Result<PathBuf, ProcessError> {
     let exe = std::env::current_exe()?;
     let directory = exe.parent().ok_or(ProcessError::WorkerUnavailable)?;
@@ -117,12 +128,8 @@ pub fn installed_worker() -> Result<PathBuf, ProcessError> {
     if adjacent.is_file() {
         return Ok(adjacent);
     }
-    // Cargo test executables live one level below the development binaries.
-    if directory.file_name().is_some_and(|name| name == "deps") {
-        let development = directory
-            .parent()
-            .ok_or(ProcessError::WorkerUnavailable)?
-            .join(name);
+    if let Some(development) = cargo_profile_directory(directory) {
+        let development = development.join(name);
         if development.is_file() {
             return Ok(development);
         }
