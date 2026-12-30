@@ -447,6 +447,18 @@ pub(crate) fn translate_base(
     extra: Vec<crate::loads::ResolvedLoad>,
     cancel: &AtomicBool,
 ) -> Result<Translation, AppError> {
+    translate_with_cases(project, options, extra, None, cancel)
+}
+
+/// `nodal_cases` diz em que caso entra cada ação nodal do modelo (PRU-031);
+/// sem ele todas formam o caso `acoes`.
+pub(crate) fn translate_with_cases(
+    project: &Project,
+    options: &LinearAnalysisOptions,
+    extra: Vec<crate::loads::ResolvedLoad>,
+    nodal_cases: Option<&BTreeMap<Uuid, String>>,
+    cancel: &AtomicBool,
+) -> Result<Translation, AppError> {
     let mut issues = Vec::new();
     let mut sources = BTreeSet::new();
     let key = |kind, id| SourceKey { kind, id };
@@ -774,11 +786,18 @@ pub(crate) fn translate_base(
         sources.insert(key(SourceKind::Action, action.id));
         let (force_n, moment_nm) =
             force_and_couple_in_engineering(project, action).map_err(invalid_input)?;
+        let case = match nodal_cases {
+            None => ACTIONS_CASE_ID,
+            Some(cases) => match cases.get(&action.id) {
+                Some(case) => case.as_str(),
+                None => continue,
+            },
+        };
         let node = action.application_node_id.to_string();
         let p = positions.get(&node).copied().unwrap_or([0.0; 3]);
         let mut record = crate::loads::new_record(
             action.id.to_string(),
-            ACTIONS_CASE_ID,
+            case,
             "acao_nodal",
             action.name.clone(),
             "no",
@@ -819,10 +838,13 @@ pub(crate) fn translate_base(
         nodes,
         members,
         supports,
-        load_cases: vec![solver::LoadCase {
-            id: ACTIONS_CASE_ID.into(),
-            loads: Vec::new(),
-        }],
+        load_cases: match nodal_cases {
+            None => vec![solver::LoadCase {
+                id: ACTIONS_CASE_ID.into(),
+                loads: Vec::new(),
+            }],
+            Some(_) => Vec::new(),
+        },
         settings,
         shells: surface_translation.shells,
         coupling,
