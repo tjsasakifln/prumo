@@ -395,6 +395,15 @@ pub struct ColumnCreep {
     pub coefficient: Coefficient,
 }
 
+/// Difference between the sequence and the structure loaded at once, added to
+/// every combination.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockedIn {
+    pub stage_plan_id: Uuid,
+    pub factor: Coefficient,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ColumnInput {
@@ -414,10 +423,9 @@ pub struct ColumnInput {
     pub refined: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creep: Option<ColumnCreep>,
-    /// Construction sequence whose locked in forces are added to every
-    /// combination (columns that start on transfer beams).
+    /// Forces of the construction sequence, for columns on transfer beams.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stage_plan_id: Option<Uuid>,
+    pub locked_in: Option<LockedIn>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -891,7 +899,10 @@ impl CheckInput {
                 all([&c.concrete_id], &s.concretes, "concreto")?;
                 all([&c.rule_id], &s.rules, "regra")?;
                 all([&c.member_id], s.members, "barra")?;
-                all(&c.stage_plan_id, &s.plans, "sequência")?;
+                if let Some(l) = &c.locked_in {
+                    all([&l.stage_plan_id], &s.plans, "sequência")?;
+                    none(l.factor.error("fator dos esforços de montagem", 0.0, 5.0))?;
+                }
                 count(c.stretches.len(), 1, 20, "trechos")?;
                 let ends: Vec<f64> = c.stretches.iter().map(|x| x.end_fraction).collect();
                 if ends.windows(2).any(|w| w[1] <= w[0])

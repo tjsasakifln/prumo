@@ -660,25 +660,50 @@ impl<'a> Section<'a> {
     }
 
     /// Resistance with axial force `n` in one bending direction.
-    fn at_axial(
-        &self,
-        angle: f64,
-        n: f64,
-        scale: f64,
-    ) -> (Forces, StrainPlane, FailureMode, usize) {
+    fn at_axial(&self, angle: f64, n: f64, scale: f64) -> (Forces, StrainPlane, FailureMode, usize) {
+        let tolerance = SECTION_TOLERANCE * scale;
+        let value = |t: f64| self.internal(&self.ultimate(angle, t).0).n - n;
+        // The axial force falls along `t`; breakpoints split the smooth parts.
         let (mut a, mut b) = (0.0_f64, 3.0_f64);
-        let mut count = 0;
-        while count < MAX_ITERATIONS && b - a > 1.0e-15 {
-            let m = (a + b) / 2.0;
-            let f = self.internal(&self.ultimate(angle, m).0);
+        let (mut fa, mut fb) = (value(a), value(b));
+        let mut count = 2;
+        for t in [1.0, 2.0] {
+            if t > a && t < b {
+                let f = value(t);
+                count += 1;
+                if f >= 0.0 {
+                    (a, fa) = (t, f);
+                } else {
+                    (b, fb) = (t, f);
+                }
+            }
+        }
+        let mut found = if fa.abs() <= tolerance { a } else { b };
+        let mut side = 0;
+        while count < MAX_ITERATIONS && fa.abs() > tolerance && fb.abs() > tolerance && b - a > 1.0e-15 {
+            // Every fourth step halves the interval: it always converges.
+            let m = if count % 4 == 0 { (a + b) / 2.0 } else { (a * fb - b * fa) / (fb - fa) };
+            let f = value(m);
             count += 1;
-            if (f.n - n).abs() <= SECTION_TOLERANCE * scale {
-                a = m;
+            found = m;
+            if f.abs() <= tolerance {
                 break;
             }
-            if f.n > n { a = m } else { b = m }
+            if f > 0.0 {
+                (a, fa) = (m, f);
+                if side == 1 {
+                    fb /= 2.0;
+                }
+                side = 1;
+            } else {
+                (b, fb) = (m, f);
+                if side == -1 {
+                    fa /= 2.0;
+                }
+                side = -1;
+            }
         }
-        let (p, mode) = self.ultimate(angle, a);
+        let (p, mode) = self.ultimate(angle, found);
         (self.internal(&p), p, mode, count)
     }
 
@@ -750,13 +775,30 @@ impl<'a> Section<'a> {
             (d.sin().atan2(d.cos()), r)
         };
         let mut total = 0;
+        // Secant from the direction of the demand: enough in most sections.
+        let mut quick = None;
+        let (mut p0, mut e0) = (target, error(target).0);
+        let mut p1 = target - e0;
+        for _ in 0..25 {
+            if e0.abs() <= SECTION_TOLERANCE {
+                quick = Some(p0);
+                break;
+            }
+            let e1 = error(p1).0;
+            let next = p1 - e1 * (p1 - p0) / (e1 - e0);
+            (p0, e0) = (p1, e1);
+            if !next.is_finite() || (next - target).abs() > 1.6 {
+                break;
+            }
+            p1 = next;
+        }
         // The resistance turns with the neutral axis: march until it brackets.
         let steps = 72;
         let step = 2.0 * std::f64::consts::PI / f64::from(steps);
         let mut best: Option<(f64, f64, f64)> = None;
         let mut previous = error(target).0;
-        if previous == 0.0 {
-            best = Some((target, target, 0.0));
+        if let Some(a) = quick {
+            best = Some((a, a, 0.0));
         }
         let mut angles = (target, target);
         let mut other = previous;
