@@ -34,6 +34,7 @@ enum AnalysisOutcome {
     Linear(Box<prumo_app::LinearAnalysisReport>),
     MeshStudy(Box<prumo_app::MeshStudyReport>),
     Nonlinear(Box<prumo_app::NonlinearAnalysisReport>),
+    Design(Box<prumo_app::design::DesignReport>),
 }
 
 struct AnalysisJob {
@@ -358,6 +359,8 @@ impl Desktop {
             }
             UiAction::RunAnalysis(request) => self.start_analysis(*request),
             UiAction::RunNonlinearAnalysis(request) => self.start_nonlinear_analysis(request),
+            UiAction::RunDesign(request) => self.start_design(request),
+            UiAction::PreviewWind(id) => self.preview_wind(id),
             UiAction::CancelAnalysis => {
                 if let Some(job) = &self.analysis {
                     job.cancel.store(true, Ordering::Release);
@@ -848,6 +851,14 @@ impl Desktop {
             },
             second_order: request.second_order.as_ref().map(second_order_settings),
             modal: request.modal.as_ref().map(modal_options),
+            dynamic: match request.dynamic.map(serde_json::from_value).transpose() {
+                Ok(dynamic) => dynamic,
+                Err(error) => {
+                    self.view
+                        .report(format!("Resposta dinâmica inválida: {error}"), true);
+                    return;
+                }
+            },
             loads: match serde_json::from_value(request.loads) {
                 Ok(loads) => loads,
                 Err(error) => {
@@ -928,6 +939,66 @@ impl Desktop {
         });
     }
 
+    /// PRU-033: as mesmas pressões de `prumo.design.wind`.
+    fn preview_wind(&mut self, id: prumo_ui::design::Uuid) {
+        let preview = self
+            .editor_service()
+            .and_then(|service| service.wind_preview(id))
+            .and_then(|preview| Ok(serde_json::to_value(preview)?));
+        match preview {
+            Ok(value) => self.view.design.wind = Some(value),
+            Err(error) => {
+                self.view.design.wind = None;
+                self.view.report(error.to_string(), true);
+            }
+        }
+    }
+
+    /// PRU-030 a PRU-035: o mesmo serviço de `prumo.design.run`.
+    fn start_design(&mut self, request: prumo_ui::design::DesignRunRequest) {
+        if self.analysis.is_some() {
+            return;
+        }
+        if self.view.path != self.view.selected_path {
+            self.view.report(
+                "Abra o arquivo selecionado antes de iniciar a análise.",
+                true,
+            );
+            return;
+        }
+        let options: prumo_app::design::DesignRequest =
+            match serde_json::from_value(request.request) {
+                Ok(options) => options,
+                Err(error) => {
+                    self.view.design.message = format!("Pedido inválido: {error}");
+                    return;
+                }
+            };
+        let service = match self.editor_service() {
+            Ok(service) => service,
+            Err(error) => {
+                self.view.report(error.to_string(), true);
+                return;
+            }
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let (sender, receiver) = mpsc::channel();
+        let revision = request.expected_revision;
+        let thread = thread::spawn(move || {
+            let result = service
+                .run_design(revision, options, &worker_cancel)
+                .map(|r| AnalysisOutcome::Design(Box::new(r)));
+            let _ = sender.send(result);
+        });
+        self.view.design.running = true;
+        self.analysis = Some(AnalysisJob {
+            cancel,
+            receiver,
+            thread: Some(thread),
+        });
+    }
+
     /// Recebe o resultado do processo de cálculo sem bloquear a interface.
     pub fn poll_analysis(&mut self) {
         let result = self
@@ -948,9 +1019,19 @@ impl Desktop {
         self.analysis = None;
         self.view.analysis.running = false;
         self.view.nonlinear.running = false;
-        if let Ok(AnalysisOutcome::Nonlinear(report)) = &result {
-            let accepted = report.status == "solved";
-            match serde_json::to_value(report) {
+        self.view.design.running = false;
+        let own_panel = match &result {
+            Ok(AnalysisOutcome::Nonlinear(r)) => {
+                Some((false, r.status == "solved", serde_json::to_value(r)))
+            }
+            Ok(AnalysisOutcome::Design(r)) => {
+                Some((true, r.status == "solved", serde_json::to_value(r)))
+            }
+            _ => None,
+        };
+        if let Some((design, accepted, value)) = own_panel {
+            match value {
+                Ok(value) if design => self.view.design.report = Some(value),
                 Ok(value) => self.view.nonlinear.report = Some(value),
                 Err(error) => {
                     self.view.report(error.to_string(), true);
@@ -966,7 +1047,13 @@ impl Desktop {
             }
             self.refresh_analysis_state();
             self.view.report(
-                if accepted {
+                if design {
+                    if accepted {
+                        "Análise das bases concluída. Resultado em qualificação, sem dimensionamento."
+                    } else {
+                        "A análise das bases não produziu resultado aceito. Confira os motivos."
+                    }
+                } else if accepted {
                     "Análise não linear concluída. Resultado em qualificação, sem dimensionamento."
                 } else {
                     "A análise não linear não produziu resultado aceito. Confira a trajetória e os diagnósticos."
@@ -982,7 +1069,7 @@ impl Desktop {
             Ok(AnalysisOutcome::MeshStudy(report)) => {
                 (report.status.clone(), serde_json::to_value(&report), true)
             }
-            Ok(AnalysisOutcome::Nonlinear(_)) => return,
+            Ok(AnalysisOutcome::Nonlinear(_) | AnalysisOutcome::Design(_)) => return,
             Err(error) => {
                 self.view.report(error.to_string(), true);
                 return;
@@ -1034,6 +1121,12 @@ impl Desktop {
             self.view.nonlinear.current = matches!(
                 service.last_nonlinear_analysis(),
                 Ok(Some(last)) if last.current
+            );
+            let kind = self.view.design.report.as_ref().and_then(|report| {
+                serde_json::from_value::<prumo_app::design::DesignKind>(report["kind"].clone()).ok()
+            });
+            self.view.design.current = kind.is_some_and(
+                |kind| matches!(service.last_design(kind), Ok(Some(last)) if last.current),
             );
         }
     }

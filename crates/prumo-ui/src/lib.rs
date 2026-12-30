@@ -22,6 +22,7 @@ mod viewport;
 pub use viewport::ViewportView;
 pub mod analysis;
 pub mod assemblies;
+pub mod design;
 pub mod framing;
 pub mod ifc;
 pub mod layout;
@@ -137,6 +138,8 @@ pub enum UiAction {
     RunAnalysis(Box<analysis::AnalysisRequest>),
     /// PRU-027: análise não linear física pelo mesmo serviço do MCP.
     RunNonlinearAnalysis(nonlinear::NonlinearRequest),
+    RunDesign(design::DesignRunRequest),
+    PreviewWind(uuid::Uuid),
     CancelAnalysis,
     Command(Box<Command>),
     /// PRU-017: the host reads the chosen local file and imports it.
@@ -163,6 +166,7 @@ pub struct ProjectView {
     pub ifc: IfcPanel,
     pub analysis: AnalysisPanel,
     pub nonlinear: nonlinear::NonlinearPanel,
+    pub design: design::DesignPanel,
     pub transactions: TransactionView,
     pub geometry: GeometryView,
     pub catalogue: CatalogueView,
@@ -198,6 +202,7 @@ impl Default for ProjectView {
             ifc: IfcPanel::default(),
             analysis: AnalysisPanel::default(),
             nonlinear: nonlinear::NonlinearPanel::default(),
+            design: design::DesignPanel::default(),
             transactions: TransactionView::default(),
             geometry: GeometryView::default(),
             catalogue: CatalogueView::default(),
@@ -337,6 +342,7 @@ impl ProjectView {
                 ui.add_enabled_ui(selected, |ui| self.ifc.show(ui, project, &mut actions));
                 ui.add_enabled_ui(selected, |ui| self.analysis.show(ui, project, &mut actions));
                 ui.add_enabled_ui(selected, |ui| self.nonlinear.show(ui, project, &mut actions));
+                ui.add_enabled_ui(selected, |ui| self.design.show(ui, project, &mut actions));
                 ui.add_enabled_ui(selected, |ui| self.model.show(ui, project, &mut actions));
                 ui.separator();
                 ui.heading("Objetos do projeto");
