@@ -119,7 +119,12 @@ pub(super) fn jpeg_gray(bytes: &[u8], limits: &Limits) -> Result<(Raster, u8), S
     let gray = if channels == 1 {
         samples
     } else {
-        samples.chunks_exact(3).map(|p| luma(p) as u8).collect()
+        samples
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|p| luma(p) as u8)
+            .collect()
     };
     Ok((
         Raster {

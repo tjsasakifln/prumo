@@ -764,8 +764,8 @@ pub fn recover(
                 acc.0[j] /= weight;
                 acc.1[j] /= weight;
             }
-            for j in 0..2 {
-                acc.2[j] /= weight;
+            for shear in &mut acc.2 {
+                *shear /= weight;
             }
             smoothed.insert(node, acc);
         }

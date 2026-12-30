@@ -882,9 +882,9 @@ fn releases_and_offsets_keep_the_total_mass() {
     model.nodes[1].position_m = [L + 0.4, 0.0, 0.0];
     let member = &mut model.members[0];
     member.offsets_m = [[0.0; 3], [-0.4, 0.0, 0.0]];
-    for end in 0..2 {
-        member.releases[end][4] = EndCondition::Released;
-        member.releases[end][5] = EndCondition::Released;
+    for end in &mut member.releases {
+        end[4] = EndCondition::Released;
+        end[5] = EndCondition::Released;
     }
     let result = run(&model);
     let modes = modes(&result);

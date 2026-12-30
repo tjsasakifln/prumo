@@ -2406,9 +2406,9 @@ fn recover_shells(
                 .axes
                 .as_ref()
                 .map_or_else(Matrix3::identity, axes_matrix);
-            for d in 0..3 {
+            for (d, condition) in support.conditions.iter().take(3).enumerate() {
                 if matches!(
-                    support.conditions[d],
+                    condition,
                     SupportCondition::Fixed | SupportCondition::Spring { .. }
                 ) {
                     let row = axes.row(d).transpose();
