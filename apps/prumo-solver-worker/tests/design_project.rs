@@ -792,8 +792,8 @@ fn wind(zones: Value, natural: f64) -> Value {
         "factors":[{"name":"topografia","coefficient":c(1.1)}],
         "profile":{"table":{"points":[[5.0, 0.8],[10.0, 1.0]],"interpolation":"stepped"}},"profile_origin":origin(),"ground_z_m":0.0,
         "directions":[{"id":"+X","azimuth_deg":0.0},{"id":"+Y","azimuth_deg":90.0}],"zones":zones,
-        "internal":[{"id":"fechado","permeability":"faces estanques","coefficients":{"+X":c(0.0),"+Y":c(0.0)}},
-            {"id":"aberto","permeability":"abertura dominante a barlavento","dominant_opening":{"zone":"face","area_m2":4.0,"description":"porta"},"coefficients":{"+X":c(0.6),"+Y":c(-0.4)}}],
+        "internal":[{"id":"fechado","permeability":"faces estanques","coefficients":[{"direction":"+X","coefficient":c(0.0)},{"direction":"+Y","coefficient":c(0.0)}]},
+            {"id":"aberto","permeability":"abertura dominante a barlavento","dominant_opening":{"zone":"face","area_m2":4.0,"description":"porta"},"coefficients":[{"direction":"+X","coefficient":c(0.6)},{"direction":"+Y","coefficient":c(-0.4)}]}],
         "static_domain":{"minimum_frequency_hz":c(1.0),"natural_frequency":{"value_hz":natural,"origin":origin()}}})
 }
 
@@ -807,7 +807,7 @@ fn wind_on_a_column_closes_with_the_pressures() {
     let (column, base, top) = member(&host, "column", ids, at([0.0; 3]), at([0.0, 0.0, 10.0]));
     support(&host, base, [true; 6]);
     // Face x = −0,2, largura 4 m, normal externa −X.
-    let external = |x: f64, y: f64| json!({"+X":{"coefficient":{"value":c(x)}},"+Y":{"coefficient":{"value":c(y)}}});
+    let external = |x: f64, y: f64| json!([{"direction":"+X","pressure":{"coefficient":{"value":c(x)}}},{"direction":"+Y","pressure":{"coefficient":{"value":c(y)}}}]);
     let face = |target: Value| {
         json!([{"id":"face","polygon_m":[[-0.2, 2.0, 0.0],[-0.2, -2.0, 0.0],[-0.2, -2.0, 10.0],[-0.2, 2.0, 10.0]],
         "height_rule":{"strips":{"height_m":1.0}},"external":external(0.8, -0.9),"internal_applies":true,"target":target}])

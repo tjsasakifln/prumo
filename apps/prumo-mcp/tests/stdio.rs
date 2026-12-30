@@ -29,6 +29,8 @@ mod analysis_tests;
 mod authoring_tests;
 #[path = "stdio/coupling.rs"]
 mod coupling_tests;
+#[path = "stdio/design.rs"]
+mod design_tests;
 #[path = "stdio/ifc.rs"]
 mod ifc_tests;
 #[path = "stdio/loads.rs"]

@@ -354,6 +354,23 @@ impl AnalysisArgs {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WindArgs {
+    wind_id: Uuid,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesignArgs {
+    expected_revision: u64,
+    request: prumo_app::design::DesignRequest,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesignLastArgs {
+    kind: prumo_app::design::DesignKind,
+}
+
 pub(super) enum Operation {
     IfcInspect(Box<IfcInspectArgs>),
     IfcDiff(Option<Uuid>, String),
@@ -391,6 +408,10 @@ pub(super) enum Operation {
     NonlinearRun(u64, Box<prumo_app::NonlinearAnalysisOptions>),
     NonlinearLast,
     LoadBalance,
+    DesignBasis,
+    WindPreview(Uuid),
+    DesignRun(u64, Box<prumo_app::design::DesignRequest>),
+    DesignLast(prumo_app::design::DesignKind),
 }
 impl Operation {
     pub(super) fn parse(name: &str, args: Value) -> Option<Result<Self, ErrorData>> {
@@ -466,6 +487,11 @@ impl Operation {
             "prumo.analysis.nonlinear_run" => decode::<NonlinearArgs>(args)
                 .map(|a| Self::NonlinearRun(a.expected_revision, Box::new(a.options))),
             "prumo.analysis.nonlinear_last" => decode::<Empty>(args).map(|_| Self::NonlinearLast),
+            "prumo.design.inspect" => decode::<Empty>(args).map(|_| Self::DesignBasis),
+            "prumo.design.wind" => decode::<WindArgs>(args).map(|a| Self::WindPreview(a.wind_id)),
+            "prumo.design.run" => decode::<DesignArgs>(args)
+                .map(|a| Self::DesignRun(a.expected_revision, Box::new(a.request))),
+            "prumo.design.last" => decode::<DesignLastArgs>(args).map(|a| Self::DesignLast(a.kind)),
             "prumo.analysis.load_balance" => decode::<Empty>(args).map(|_| Self::LoadBalance),
             _ => return None,
         })
@@ -482,6 +508,9 @@ impl Operation {
             | Self::MeshStudyLast
             | Self::NonlinearRun(..)
             | Self::NonlinearLast
+            | Self::WindPreview(_)
+            | Self::DesignRun(..)
+            | Self::DesignLast(_)
             | Self::LoadBalance => AccessScope::Calculation,
             _ => AccessScope::Read,
         }
@@ -552,6 +581,12 @@ impl Operation {
                 serde_json::to_value(service.run_nonlinear_analysis(revision, *options, cancel)?)?
             }
             Self::NonlinearLast => serde_json::to_value(service.last_nonlinear_analysis()?)?,
+            Self::DesignBasis => serde_json::to_value(service.design_basis()?)?,
+            Self::WindPreview(id) => serde_json::to_value(service.wind_preview(id)?)?,
+            Self::DesignRun(revision, request) => {
+                serde_json::to_value(service.run_design(revision, *request, cancel)?)?
+            }
+            Self::DesignLast(kind) => serde_json::to_value(service.last_design(kind)?)?,
             Self::LoadBalance => serde_json::to_value(service.last_load_balance()?)?,
             Self::MeshStudy(revision, options) => {
                 serde_json::to_value(service.run_mesh_study(revision, *options, cancel)?)?
@@ -636,6 +671,13 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
         "vertices_m":{"type":"array","minItems":3,"maxItems":512,"items":point},"expected_normal":point
     }});
     let mut result = vec![
+        definition(
+            "prumo.design.inspect",
+            "Consulta as bases de cálculo gravadas (ações, grupos de simultaneidade, regras de combinação, leis no tempo, etapas construtivas, vento e sismo) e o que ainda impede a análise: valor sugerido sem confirmação, ação sem carga, categoria exigida ausente, peso próprio contado duas vezes ou ação nodal fora das bases. Não calcula.",
+            json!({}),
+            &[],
+            true,
+        ),
         definition(
             "prumo.ifc.inspect",
             "Consulta os conjuntos de referência IFC importados: schema, unidade, georreferência, pavimentos, perdas conhecidas, dados ausentes, elementos por GUID (paginados) e estado das promoções. Referência arquitetônica nunca é modelo analítico validado.",
@@ -894,6 +936,27 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
             "Consulta o último resultado de análise não linear desta sessão e se ele ainda corresponde ao modelo, às leis e seções de fibras usadas, às molas, aos apoios e às ações atuais.",
             json!({}),
             &[],
+            true,
+        ));
+        result.push(definition(
+            "prumo.design.wind",
+            "Mostra, sem calcular a estrutura, as pressões de um vento cadastrado por zona, faixa, direção e hipótese de pressão interna, as resultantes de força e momento, as forças por pavimento e a conferência do domínio do método estático.",
+            json!({"wind_id":id}),
+            &["wind_id"],
+            true,
+        ));
+        result.push(definition(
+            "prumo.design.run",
+            "Executa num processo isolado, sobre as bases de cálculo gravadas, um destes pedidos: combinations (regras com coeficientes referenciados, lista auditável de combinações e envelopes com a combinação governante e os esforços concomitantes; com base.second_order cada combinação é resolvida como caso próprio), stages (etapas construtivas com ativação, escoramento, fluência e retração), gust (resposta longitudinal a rajadas), tunnel (históricos de túnel de vento em escala real) ou seismic (método estático equivalente ou espectral, regularidade, torção acidental e deslocamentos). Recusas trazem código e nenhum resultado parcial. Não dimensiona e não libera emissão.",
+            json!({"expected_revision":{"type":"integer","minimum":1},"request":super::design_basis_schema::design_request()}),
+            &["expected_revision", "request"],
+            false,
+        ));
+        result.push(definition(
+            "prumo.design.last",
+            "Consulta o último resultado de um tipo de pedido das bases de cálculo nesta sessão e se ele ainda corresponde ao modelo e às bases atuais.",
+            json!({"kind":{"type":"string","enum":["combinations","stages","gust","tunnel","seismic"]}}),
+            &["kind"],
             true,
         ));
         result.push(definition(

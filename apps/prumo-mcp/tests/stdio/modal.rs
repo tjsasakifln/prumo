@@ -47,7 +47,7 @@ fn modal(extra: Value) -> Value {
     base
 }
 
-fn calculation(path: &std::path::Path) -> ProjectService {
+pub(crate) fn calculation(path: &std::path::Path) -> ProjectService {
     ProjectService::open_scoped(
         path,
         prumo_app::ProjectGrant {

@@ -5,7 +5,7 @@
 //! zone is q·(Cpe − Cpi) and pushes against its outward normal when positive.
 use crate::declared::{Coefficient, Refusal, ValueOrigin, refusal, text};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 pub const MAX_ZONES: usize = 500;
 pub const MAX_DIRECTIONS: usize = 72;
@@ -125,6 +125,29 @@ pub enum ExternalPressure {
     },
 }
 
+/// Pressure of a zone for one direction id.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectionPressure {
+    pub direction: String,
+    pub pressure: ExternalPressure,
+}
+
+/// Coefficient for one direction id.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectionCoefficient {
+    pub direction: String,
+    pub coefficient: Coefficient,
+}
+
+/// The entries name every direction exactly once.
+fn covers<'a>(entries: impl Iterator<Item = &'a String>, directions: &BTreeSet<&str>) -> bool {
+    let names: Vec<&str> = entries.map(String::as_str).collect();
+    let unique: BTreeSet<&str> = names.iter().copied().collect();
+    unique.len() == names.len() && unique == *directions
+}
+
 /// Where the force of a zone goes.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -164,8 +187,8 @@ pub struct WindZone {
     /// Planar convex polygon, counter-clockwise seen from outside.
     pub polygon_m: Vec<V3>,
     pub height_rule: HeightRule,
-    /// One entry per direction id.
-    pub external: BTreeMap<String, ExternalPressure>,
+    /// One entry per direction.
+    pub external: Vec<DirectionPressure>,
     /// Whether the inner face is exposed to the internal pressure.
     pub internal_applies: bool,
     pub target: WindTarget,
@@ -180,8 +203,8 @@ pub struct InternalCase {
     pub permeability: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dominant_opening: Option<DominantOpening>,
-    /// Cpi per direction id, positive pushing outwards.
-    pub coefficients: BTreeMap<String, Coefficient>,
+    /// Cpi of each direction, positive pushing outwards.
+    pub coefficients: Vec<DirectionCoefficient>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -456,18 +479,14 @@ impl WindDefinition {
                     i.id
                 ));
             }
-            if i.coefficients
-                .keys()
-                .map(String::as_str)
-                .ne(ids.iter().copied())
-            {
+            if !covers(i.coefficients.iter().map(|c| &c.direction), &ids) {
                 return bad(format!(
                     "pressão interna '{}': informe um coeficiente para cada direção",
                     i.id
                 ));
             }
-            for c in i.coefficients.values() {
-                if let Some(e) = c.error("Cpi", -10.0, 10.0) {
+            for c in &i.coefficients {
+                if let Some(e) = c.coefficient.error("Cpi", -10.0, 10.0) {
                     return bad(e);
                 }
             }
@@ -518,15 +537,11 @@ impl WindDefinition {
                 return Some("polígono não convexo; divida a zona".into());
             }
         }
-        if z.external
-            .keys()
-            .map(String::as_str)
-            .ne(directions.iter().copied())
-        {
+        if !covers(z.external.iter().map(|p| &p.direction), directions) {
             return Some("informe a pressão externa de cada direção, inclusive as nulas".into());
         }
-        for p in z.external.values() {
-            match p {
+        for p in &z.external {
+            match &p.pressure {
                 ExternalPressure::Coefficient { value } => {
                     if let Some(e) = value.error("Cpe", -10.0, 10.0) {
                         return Some(e);
@@ -603,9 +618,16 @@ impl WindDefinition {
             .iter()
             .find(|i| i.id == internal)
             .ok_or_else(|| unknown("pressão interna"))?;
-        let cpi = i.coefficients[direction].value;
+        let cpi = i
+            .coefficients
+            .iter()
+            .find(|c| c.direction == direction)
+            .map_or(0.0, |c| c.coefficient.value);
         let mut out = Vec::new();
         for z in &self.zones {
+            let Some(external) = z.external.iter().find(|p| p.direction == direction) else {
+                return Err(unknown("direção"));
+            };
             let (low, high) = z
                 .polygon_m
                 .iter()
@@ -689,7 +711,7 @@ impl WindDefinition {
                 };
                 let speed = self.speed(d, height)?;
                 let q = 0.5 * self.air_density_kg_per_m3.value * speed * speed;
-                let (cpe, cpi, net) = match &z.external[direction] {
+                let (cpe, cpi, net) = match &external.pressure {
                     ExternalPressure::Coefficient { value } => {
                         let inner = z.internal_applies.then_some(cpi);
                         (
@@ -806,6 +828,13 @@ mod tests {
         }
     }
 
+    fn at_x(pressure: ExternalPressure) -> DirectionPressure {
+        DirectionPressure {
+            direction: "x".into(),
+            pressure,
+        }
+    }
+
     /// Prédio de planta a × b e altura h girado de `turn` graus: quatro
     /// fachadas, vento local em +x (barlavento é a face x = 0).
     fn building(turn: f64, a: f64, b: f64, h: f64) -> WindDefinition {
@@ -820,11 +849,7 @@ mod tests {
                 p(from.0, from.1, h),
             ],
             height_rule: HeightRule::Strips { height_m: 0.5 },
-            external: [(
-                "x".to_owned(),
-                ExternalPressure::Coefficient { value: c(cpe) },
-            )]
-            .into(),
+            external: vec![at_x(ExternalPressure::Coefficient { value: c(cpe) })],
             internal_applies: true,
             target: WindTarget::Levels {
                 levels: vec![WindLevel {
@@ -866,7 +891,10 @@ mod tests {
                 id: "vazio".into(),
                 permeability: "quatro faces igualmente permeáveis".into(),
                 dominant_opening: None,
-                coefficients: [("x".to_owned(), c(0.2))].into(),
+                coefficients: vec![DirectionCoefficient {
+                    direction: "x".into(),
+                    coefficient: c(0.2),
+                }],
             }],
             static_domain: None,
         }
@@ -905,11 +933,7 @@ mod tests {
         let roof = |id: &str, p: [V3; 4], cpe: f64| WindZone {
             id: id.into(),
             polygon_m: p.to_vec(),
-            external: [(
-                "x".to_owned(),
-                ExternalPressure::Coefficient { value: c(cpe) },
-            )]
-            .into(),
+            external: vec![at_x(ExternalPressure::Coefficient { value: c(cpe) })],
             ..w.zones[0].clone()
         };
         let slopes = [
@@ -943,7 +967,10 @@ mod tests {
                 area_m2: 25.0,
                 description: "portão 5 × 5 m".into(),
             }),
-            coefficients: [("x".to_owned(), c(0.7))].into(),
+            coefficients: vec![DirectionCoefficient {
+                direction: "x".into(),
+                coefficient: c(0.7),
+            }],
         });
         for (case, cpi) in [("vazio", 0.2), ("portão aberto", 0.7)] {
             let r = resultant(&w.patches("x", case).unwrap());
@@ -1013,14 +1040,11 @@ mod tests {
             (0.980_665, PressureUnit::KPa),
             (100.0, PressureUnit::KgfPerM2),
         ] {
-            w.zones[0].external.insert(
-                "x".into(),
-                ExternalPressure::Measured {
-                    value,
-                    unit,
-                    origin: origin(),
-                },
-            );
+            w.zones[0].external = vec![at_x(ExternalPressure::Measured {
+                value,
+                unit,
+                origin: origin(),
+            })];
             assert!((force(&w) - 980.665 * 40.0).abs() < 1e-6);
         }
     }

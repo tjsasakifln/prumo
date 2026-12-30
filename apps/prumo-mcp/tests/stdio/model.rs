@@ -194,6 +194,7 @@ async fn ui_visual_object_then_real_mcp_typed_model_links_actions_and_restart() 
             "edit_ifc",
             "edit_layout",
             "edit_mechanics",
+            "edit_design_basis",
             "edit_patterns",
             "edit_references",
             "edit_review",
