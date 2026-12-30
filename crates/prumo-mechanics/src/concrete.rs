@@ -931,17 +931,39 @@ impl<'a> Section<'a> {
         if f(a) > SECTION_TOLERANCE * scale || f(b) < -SECTION_TOLERANCE * scale {
             return None;
         }
+        // Regula falsi with the Illinois correction; the force grows with ε₀.
+        let (mut fa, mut fb) = (f(a), f(b));
+        let mut found = if fa.abs() <= SECTION_TOLERANCE * scale {
+            a
+        } else {
+            b
+        };
+        let mut side = 0;
         for _ in 0..MAX_ITERATIONS {
-            let m = (a + b) / 2.0;
-            let v = f(m);
-            if v.abs() <= SECTION_TOLERANCE * scale || b - a < 1.0e-17 {
-                a = m;
-                b = m;
+            if fa.abs() <= SECTION_TOLERANCE * scale || fb.abs() <= SECTION_TOLERANCE * scale {
                 break;
             }
-            if v < 0.0 { a = m } else { b = m }
+            let m = (a * fb - b * fa) / (fb - fa);
+            let v = f(m);
+            found = m;
+            if v.abs() <= SECTION_TOLERANCE * scale || (b - a).abs() < 1.0e-17 {
+                break;
+            }
+            if v < 0.0 {
+                (a, fa) = (m, v);
+                if side == -1 {
+                    fb /= 2.0;
+                }
+                side = -1;
+            } else {
+                (b, fb) = (m, v);
+                if side == 1 {
+                    fa /= 2.0;
+                }
+                side = 1;
+            }
         }
-        let p = plane((a + b) / 2.0);
+        let p = plane(found);
         Some((self.internal(&p), p))
     }
 

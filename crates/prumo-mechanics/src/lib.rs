@@ -5,13 +5,20 @@
 //! solver (evaluation), so the domain does not depend on the solver.
 pub mod combinations;
 pub mod concrete;
+pub mod concrete_beam;
+pub mod concrete_column;
 pub mod constitutive;
 pub mod declared;
+pub mod deflection;
 pub mod fiber;
 pub mod gust;
+pub mod repeated;
 pub mod seismic;
+pub mod stability;
+pub mod thermal;
 pub mod time_dependent;
 pub mod tunnel;
+pub mod verification;
 pub mod wind;
 
 /// Limits of the declared hypotheses, shared by the domain and the solver.
