@@ -49,13 +49,7 @@ pub const MASS_COMPARISON_TOLERANCE: f64 = 1.0e-9;
 /// mode is reported as local (possibly non-physical).
 pub const LOCAL_MODE_SHARE: f64 = 0.9;
 
-/// Who gives a value and why. Both texts are mandatory and recorded.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ValueOrigin {
-    pub source: String,
-    pub justification: String,
-}
+pub use prumo_mechanics::declared::ValueOrigin;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
