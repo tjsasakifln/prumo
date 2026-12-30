@@ -363,6 +363,15 @@ fn verify(
             WorkerError::Protocol(format!("Análise modal não confere: {m}."))
         }
     })?;
+    // Dynamic answer (PRU-029): the unit modes against the shapes and the
+    // modal inertia, then spectra and histories recomputed from them.
+    crate::dynamics::recheck(input, result, cancel).map_err(|e| {
+        if cancel.load(Ordering::Acquire) {
+            WorkerError::Cancelled
+        } else {
+            WorkerError::Protocol(format!("Resposta dinâmica não confere: {e}."))
+        }
+    })?;
     if result.status == AnalysisStatus::Solved {
         // Every node and member of the input appears exactly once, and
         // reactions only name input nodes.

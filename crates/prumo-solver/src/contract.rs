@@ -351,6 +351,9 @@ pub struct SolverSettings {
     /// runs no modal analysis.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modal: Option<crate::modal_contract::ModalSettings>,
+    /// Response spectrum and time history over the modes (PRU-029).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic: Option<crate::dynamics::DynamicSettings>,
 }
 
 pub const DEFAULT_SHELL_DRILLING_FACTOR: f64 = 1.0;
@@ -381,6 +384,7 @@ impl Default for SolverSettings {
             shell_max_aspect_ratio: default_max_aspect(),
             nonlinear: None,
             modal: None,
+            dynamic: None,
         }
     }
 }
@@ -718,6 +722,9 @@ pub struct AnalysisResult {
     /// converged (then without modes, masses or participation).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modal: Option<crate::modal_contract::ModalReport>,
+    /// Present only when `settings.dynamic` is set and everything was solved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic: Option<crate::dynamics::DynamicReport>,
     /// Always false: a linear analysis never approves an engineering design.
     pub engineering_release: bool,
 }

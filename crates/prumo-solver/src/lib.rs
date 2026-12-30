@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 //! Prumo structural engine: linear statics (PRU-021 to PRU-025), geometric
 //! second order, stability and state-dependent members (PRU-026), physical
-//! nonlinearity (PRU-027) and natural modes, masses and modal participation
-//! (PRU-028).
+//! nonlinearity (PRU-027), natural modes, masses and modal participation
+//! (PRU-028) and dynamic response by modal superposition (PRU-029).
 //!
 //! Pure Rust, independent of the BIM model: the product translates an immutable
 //! project snapshot into [`AnalysisInput`] and receives an [`AnalysisResult`]
@@ -17,6 +17,7 @@ pub mod contract;
 pub mod convergence;
 pub mod corotational;
 pub mod coupling;
+pub mod dynamics;
 pub mod element;
 pub mod geometric;
 pub mod grillage;
@@ -38,5 +39,9 @@ pub use analysis::{
 };
 pub use contract::*;
 pub use coupling::*;
+pub use dynamics::{
+    Damping, DirectionSpectrum, DirectionalCombination, DynamicReport, DynamicSettings, Excitation,
+    HistoryRequest, ModalCombination, Signal, SpectrumRequest,
+};
 pub use modal_contract::*;
 pub use nonlinear::contract::*;
