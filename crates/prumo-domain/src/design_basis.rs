@@ -645,9 +645,9 @@ pub fn validate_project(project: &Project) -> Result<(), DomainError> {
             return Err(DomainError::ModelLimit);
         }
         for l in &a.spec.loads {
-            pattern_error(l, &state, &known).map_err(&at)?;
+            pattern_error(l, &state, &known).map_err(at)?;
         }
-        compatibility(&a.spec).map_err(&at)?;
+        compatibility(&a.spec).map_err(at)?;
     }
     let (actions, groups) = state.combined();
     for g in &state.groups {
