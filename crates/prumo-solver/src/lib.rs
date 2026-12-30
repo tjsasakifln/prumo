@@ -2,7 +2,8 @@
 //! Prumo structural engine: linear statics (PRU-021 to PRU-025), geometric
 //! second order, stability and state-dependent members (PRU-026), physical
 //! nonlinearity (PRU-027), natural modes, masses and modal participation
-//! (PRU-028) and dynamic response by modal superposition (PRU-029).
+//! (PRU-028), dynamic response by modal superposition (PRU-029) and
+//! construction stages with creep and shrinkage (PRU-030).
 //!
 //! Pure Rust, independent of the BIM model: the product translates an immutable
 //! project snapshot into [`AnalysisInput`] and receives an [`AnalysisResult`]
@@ -32,6 +33,7 @@ pub mod shell;
 pub mod shell_analysis;
 pub mod sparse;
 pub mod stability;
+pub mod stages;
 
 pub use analysis::{
     ENGINE_NAME, ENGINE_VERSION, FreeSystem, analyse, analyse_capturing, analyse_with_cancel,
