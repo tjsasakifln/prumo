@@ -480,11 +480,10 @@ impl Builder<'_> {
         }
     }
 
+    /// `keys`: identificador, caso e origem da carga.
     fn nodal_force(
         &mut self,
-        id: &str,
-        case: &str,
-        origin: &str,
+        keys: (&str, &str, &str),
         label: String,
         node: &str,
         force: V3,
@@ -495,7 +494,7 @@ impl Builder<'_> {
             .get(node)
             .ok_or_else(|| format!("nó {node} fora da entrada do motor"))?;
         self.resolve(
-            (id, case, origin),
+            keys,
             label,
             (force, add(cross(at, force), moment)),
             solver::Load::Nodal {
@@ -642,9 +641,7 @@ impl Builder<'_> {
             level_forces(wind, &patches, &self.nodes).map_err(|m| bad("wind_level_missing", m))?;
         for (i, l) in levels.iter().enumerate() {
             self.nodal_force(
-                &format!("{case}-{k}-n{i}"),
-                &case,
-                "vento",
+                (&format!("{case}-{k}-n{i}"), &case, "vento"),
                 origin.clone(),
                 &l.node_id,
                 l.force_n,
@@ -766,9 +763,7 @@ pub(super) fn translate_actions(
                                     seismic_storey(f, *direction, *positive, *torsion);
                                 let case = a.id.to_string();
                                 if let Err(m) = builder.nodal_force(
-                                    &format!("{case}-{k}-{i}"),
-                                    &case,
-                                    "sismo",
+                                    (&format!("{case}-{k}-{i}"), &case, "sismo"),
                                     f.storey.clone(),
                                     &f.node_id,
                                     force,

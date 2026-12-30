@@ -179,6 +179,8 @@ fn places(cases: &[solver::CaseResult]) -> Places {
     }
 }
 
+/// Dono (barra ou nó) com os máximos e os mínimos das seis componentes.
+type OwnerExtremes = (String, [[Governing; 6]; 2]);
 type Extremes = [[Option<Governing>; 6]; 2];
 
 fn offer(e: &mut Extremes, component: usize, side: usize, candidate: Governing) {
@@ -209,7 +211,7 @@ fn envelope(
     ids: &[String],
     factors: &[Vec<(usize, f64)>],
     cancel: &AtomicBool,
-) -> Result<Vec<(String, [[Governing; 6]; 2])>, AppError> {
+) -> Result<Vec<OwnerExtremes>, AppError> {
     let mut out: Vec<(String, Extremes)> = Vec::new();
     for p in places {
         if cancel.load(Ordering::Acquire) {
@@ -254,7 +256,7 @@ fn envelope(
         .collect())
 }
 
-fn member_envelopes(v: Vec<(String, [[Governing; 6]; 2])>) -> Vec<MemberEnvelope> {
+fn member_envelopes(v: Vec<OwnerExtremes>) -> Vec<MemberEnvelope> {
     v.into_iter()
         .map(|(member, [maximum, minimum])| MemberEnvelope {
             member,
@@ -263,7 +265,7 @@ fn member_envelopes(v: Vec<(String, [[Governing; 6]; 2])>) -> Vec<MemberEnvelope
         })
         .collect()
 }
-fn node_envelopes(v: Vec<(String, [[Governing; 6]; 2])>) -> Vec<NodeEnvelope> {
+fn node_envelopes(v: Vec<OwnerExtremes>) -> Vec<NodeEnvelope> {
     v.into_iter()
         .map(|(node, [maximum, minimum])| NodeEnvelope {
             node,

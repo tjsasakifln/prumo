@@ -702,6 +702,9 @@ fn modal_load(case: &LoadCase, mode: &ModalMode) -> f64 {
         .sum()
 }
 
+/// Signal per step, modal forces per unit of signal and static correction.
+type Drive = (Vec<f64>, Vec<f64>, Option<Vec<f64>>);
+
 /// Dynamic response from the converged modes. `units` has the response to
 /// each unit mode and `statics` the static cases, in input order.
 pub fn solve(
@@ -952,7 +955,7 @@ fn history(
     };
     // Each drive: signal, modal forces per unit of signal and the static
     // correction, the static response minus its projection on the modes.
-    let drives: Vec<(Vec<f64>, Vec<f64>, Option<Vec<f64>>)> = match direction {
+    let drives: Vec<Drive> = match direction {
         Some(d) => vec![(
             signal_values(&r.signal, r.step_s, steps),
             modes.iter().map(|m| -m.participation_factor[d]).collect(),

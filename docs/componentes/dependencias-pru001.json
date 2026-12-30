@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "scope": "Full Cargo.lock metadata; notices cover normal/build graphs of distributed native targets and the prumo-web browser viewer, not only directly declared crates.",
-  "lock_sha256": "1d494a41cfb82042c69be9198b040936aebea1aebaf0d81a19f7ef0378bcae9d",
+  "lock_sha256": "ee75c80e534260554bce0141f6872130770e366159aba58d9fe717ac433db831",
   "native_targets": [
     "x86_64-unknown-linux-gnu",
     "x86_64-pc-windows-msvc"
