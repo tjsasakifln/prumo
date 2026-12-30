@@ -85,7 +85,7 @@ Superfícies e conjuntos usam metros nos campos com sufixo `_m`, dimensões loca
 
 | Ferramenta ou `edit` | Entrada | Comportamento |
 |---|---|---|
-| `edit_references` em `prumo.model.edit` (`command.operation`) | `import`, `set_unit`, `set_paper_scale`, `calibrate`, `place`, `move`, `set_layer_visibility`, `set_checks`, `accept_traces`, `convert`, `remove` | Importa DXF ASCII, PDF ou PNG enviado em `content_base64` (sem caminho de arquivo), preserva o original com SHA-256 e altera somente a extensão `prumo.references.v1`; `convert` exige `preview_sha256` vigente e cria peças "modeladas, não calculadas" com origem rastreada |
+| `edit_references` em `prumo.model.edit` (`command.operation`) | `import`, `set_unit`, `set_paper_scale`, `calibrate`, `place`, `move`, `set_layer_visibility`, `set_checks`, `accept_traces`, `convert`, `remove` | Importa DXF ASCII, PDF, PNG ou JPEG enviado em `content_base64` (sem caminho de arquivo), preserva o original com SHA-256 e altera somente a extensão `prumo.references.v1`; `convert` exige `preview_sha256` vigente e cria peças "modeladas, não calculadas" com origem rastreada |
 | `prumo.references.inspect` | `reference_id` ou `null` | Visão geral ou inspeção de uma referência: estado `reference`, `calculable: false`, camadas, escala, histórico de posições, conferências de cotas e entidades em coordenadas do projeto |
 | `prumo.references.calibrate_preview` | `reference_id`, `calibration` | Escala por direção, desvio entre direções e avisos acima dos limites fixados, sem gravar |
 | `prumo.references.vectorize` | `reference_id`, `options` | Propostas de traços de imagem com confiança e diferença geométrica; `applied: false` sempre |

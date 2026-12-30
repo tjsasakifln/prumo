@@ -199,7 +199,7 @@ impl ReferencePanel {
     }
 
     fn import_form(&mut self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
-        ui.strong("Importar referência (DXF ASCII, PDF ou PNG, até 1 MiB)");
+        ui.strong("Importar referência (DXF ASCII, PDF, PNG ou JPEG, até 1 MiB)");
         text_field(ui, "Arquivo de referência no computador", &mut self.path);
         text_field(ui, "Nome da referência", &mut self.name);
         egui::ComboBox::from_label("Unidade do DXF sem $INSUNITS")

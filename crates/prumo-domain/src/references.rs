@@ -339,6 +339,7 @@ pub enum ReferenceFormat {
     Dxf,
     Pdf,
     Png,
+    Jpeg,
 }
 impl ReferenceFormat {
     pub fn detect(bytes: &[u8]) -> Result<Self, DomainError> {
@@ -352,9 +353,7 @@ impl ReferenceFormat {
             return Ok(Self::Pdf);
         }
         if bytes.starts_with(b"\xff\xd8\xff") {
-            return Err(invalid(
-                "JPEG ainda não é aceito como referência; converta para PNG sem perdas adicionais.",
-            ));
+            return Ok(Self::Jpeg);
         }
         let head = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
         let mut lines = head.lines().map(str::trim).filter(|l| !l.is_empty());
@@ -365,7 +364,7 @@ impl ReferenceFormat {
             return Ok(Self::Dxf);
         }
         Err(invalid(
-            "Formato de referência não reconhecido. Aceitos: DXF ASCII, PDF e PNG.",
+            "Formato de referência não reconhecido. Aceitos: DXF ASCII, PDF, PNG e JPEG.",
         ))
     }
     pub const fn media_type(self) -> &'static str {
@@ -373,6 +372,7 @@ impl ReferenceFormat {
             Self::Dxf => "image/vnd.dxf",
             Self::Pdf => "application/pdf",
             Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
         }
     }
 }
@@ -908,6 +908,7 @@ fn parse_bytes(format: ReferenceFormat, bytes: &[u8], page: usize) -> Result<Par
         ReferenceFormat::Dxf => dxf::parse(bytes, &LIMITS),
         ReferenceFormat::Pdf => pdf::parse(bytes, page.saturating_sub(1), &LIMITS),
         ReferenceFormat::Png => raster::parse_png(bytes, &LIMITS),
+        ReferenceFormat::Jpeg => raster::parse_jpeg(bytes, &LIMITS),
     }
     .map_err(invalid)
 }

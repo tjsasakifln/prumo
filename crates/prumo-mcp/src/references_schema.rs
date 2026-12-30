@@ -90,7 +90,7 @@ pub(super) fn reference_edit() -> Value {
     let import = object(
         json!({"name":name(),"file_name":name(),
             "content_base64":{"type":"string","minLength":4,"maxLength":crate::MAX_REQUEST_BYTES,
-                "description":"Conteúdo do arquivo DXF ASCII, PDF ou PNG em base64 padrão. Limitado pela mensagem MCP de 64 KiB e pelo domínio a 1 MiB."},
+                "description":"Conteúdo do arquivo DXF ASCII, PDF, PNG ou JPEG em base64 padrão. Limitado pela mensagem MCP de 64 KiB e pelo domínio a 1 MiB."},
             "unit":{"oneOf":[{"type":"null"},drawing_unit()]},
             "paper_scale_denominator":{"type":["number","null"],"exclusiveMinimum":0},
             "page":{"type":["integer","null"],"minimum":1},

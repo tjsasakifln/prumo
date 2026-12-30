@@ -18,6 +18,7 @@ geo = { workspace = true, features = ["earcut"] }
 robust = "=1.2.0"
 flate2.workspace = true
 png.workspace = true
+zune-jpeg.workspace = true
 
 [lints]
 workspace = true

@@ -1508,3 +1508,240 @@ fn repeated_image_drawing_decodes_once_and_total_pixels_are_bounded() {
         inspection.warnings
     );
 }
+
+// ---------------------------------------------------------------- JPEG
+//
+// Files written by Pillow, not by Prumo: a 160 × 80 px white sheet with a
+// horizontal band (rows 16-23, columns 16-143) and a vertical band (columns
+// 32-39, rows 8-71).
+const JPEG_GRAY: &[u8] = include_bytes!("fixtures/jpeg/cinza.jpg");
+const JPEG_COLOR: &[u8] = include_bytes!("fixtures/jpeg/cor-progressivo-420.jpg");
+const JPEG_CMYK: &[u8] = include_bytes!("fixtures/jpeg/cmyk.jpg");
+const JPEG_TURNED: &[u8] = include_bytes!("fixtures/jpeg/foto-exif-6.jpg");
+/// Chroma subsampling and quantisation move an edge by at most one pixel.
+const JPEG_EDGE_PX: f64 = 1.0;
+
+/// (direction, start, end, thickness) of each proposed band.
+fn bands(project: &Project, id: Uuid) -> Vec<(TraceDirection, [f64; 2], [f64; 2], u32)> {
+    vectorize(project, id, VectorizeOptions::default())
+        .unwrap()
+        .proposals
+        .iter()
+        .map(|p| (p.direction, p.a, p.b, p.thickness_px))
+        .collect()
+}
+
+#[test]
+fn jpeg_photos_are_read_in_the_displayed_position_with_known_bands() {
+    for (name, bytes) in [
+        ("cinza", JPEG_GRAY),
+        ("cor", JPEG_COLOR),
+        ("girada", JPEG_TURNED),
+    ] {
+        let mut project = empty();
+        let id = import_ref(&mut project, import(name, bytes));
+        let inspection = inspect(&project, id).unwrap();
+        assert!(
+            matches!(
+                inspection.native,
+                NativeUnits::Pixel {
+                    width: 160,
+                    height: 80
+                }
+            ),
+            "{name}"
+        );
+        assert_eq!(inspection.scale, ScaleBasis::Unknown {}, "{name}");
+        assert_eq!(
+            inspection.warnings.iter().any(|w| w.contains("EXIF")),
+            name == "girada"
+        );
+        // The expected positions are those of the PNG with the same drawing.
+        let mut gray = vec![255u8; 160 * 80];
+        for y in 0..80 {
+            for x in 0..160 {
+                if ((16..24).contains(&y) && (16..144).contains(&x))
+                    || ((32..40).contains(&x) && (8..72).contains(&y))
+                {
+                    gray[y * 160 + x] = 0;
+                }
+            }
+        }
+        let mut exact = empty();
+        let png = import_ref(&mut exact, import("exata", &png_bytes(160, 80, &gray)));
+        let (found, expected) = (bands(&project, id), bands(&exact, png));
+        assert_eq!(expected.len(), 2);
+        assert_eq!(found.len(), 2, "{name}: {found:?}");
+        for (f, e) in found.iter().zip(&expected) {
+            assert_eq!(f.0, e.0, "{name}");
+            for k in 0..2 {
+                near(f.1[k], e.1[k], JPEG_EDGE_PX);
+                near(f.2[k], e.2[k], JPEG_EDGE_PX);
+            }
+            assert!(f.3.abs_diff(e.3) <= 2, "{name}: {f:?} {e:?}");
+        }
+        assert!(project.objects.is_empty(), "foto não cria peças");
+    }
+}
+
+#[test]
+fn broken_or_unsupported_jpeg_is_refused_without_changes() {
+    for (bytes, reason) in [
+        (JPEG_CMYK.to_vec(), "espaço de cor"),
+        (JPEG_GRAY[..JPEG_GRAY.len() / 2].to_vec(), "malformado"),
+        (b"\xff\xd8\xff\xe0lixo".to_vec(), "malformado"),
+        (enlarged(JPEG_GRAY), "limite"),
+    ] {
+        let mut project = empty();
+        let before = project.clone();
+        let error = try_ref(
+            &mut project,
+            ReferenceEdit::Import {
+                id: Uuid::new_v4(),
+                reference: Box::new(import("ruim", &bytes)),
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains(reason), "{reason}: {error}");
+        assert_eq!(project, before);
+    }
+}
+
+/// Same file with 65 500 × 65 500 px declared in the frame header.
+fn enlarged(jpeg: &[u8]) -> Vec<u8> {
+    let mut out = jpeg.to_vec();
+    let frame = out.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
+    for at in [frame + 5, frame + 7] {
+        out[at..at + 2].copy_from_slice(&65_500u16.to_be_bytes());
+    }
+    out
+}
+
+/// PDF page with one image of 160 × 80 px drawn on 320 × 160 pt.
+fn pdf_image(entries: &str, data: &[u8]) -> Vec<u8> {
+    pdf_with(
+        &[
+            (b"q 320 0 0 160 0 0 cm /Im1 Do Q".to_vec(), None, false),
+            (
+                format!("<< /Type /XObject /Subtype /Image /Width 160 /Height 80 {entries} /Length {} >>", data.len())
+                    .into_bytes(),
+                Some(data.to_vec()),
+                false,
+            ),
+        ],
+        b"/XObject << /Im1 5 0 R >>",
+        b"",
+        b"",
+    )
+}
+
+#[test]
+fn scanned_pdf_with_jpeg_is_vectorised_on_the_page() {
+    let color = "/ColorSpace /DeviceGray /BitsPerComponent 8";
+    let plain = pdf_image(&format!("{color} /Filter /DCTDecode"), JPEG_GRAY);
+    let wrapped = pdf_image(
+        &format!("{color} /Filter [/FlateDecode /DCTDecode]"),
+        &zlib(JPEG_GRAY),
+    );
+    for bytes in [plain, wrapped] {
+        let mut project = empty();
+        let id = import_ref(&mut project, import("escaneado", &bytes));
+        let found = bands(&project, id);
+        assert_eq!(found.len(), 2);
+        let (_, a, b, _) = found
+            .iter()
+            .find(|f| f.0 == TraceDirection::Horizontal)
+            .unwrap();
+        // By hand, 2 pt per pixel: columns 16 to 144, centre row 20 of 80.
+        near(a[0], 32.0, 2.0 * JPEG_EDGE_PX);
+        near(b[0], 288.0, 2.0 * JPEG_EDGE_PX);
+        near(a[1], 160.0 - 40.0, 2.0 * JPEG_EDGE_PX);
+    }
+    // Undecodable image: kept as a reference, with the reason.
+    let bytes = pdf_image(
+        "/ColorSpace /DeviceCMYK /BitsPerComponent 8 /Filter /DCTDecode",
+        JPEG_CMYK,
+    );
+    let mut project = empty();
+    let id = import_ref(&mut project, import("cmyk", &bytes));
+    let inspection = inspect(&project, id).unwrap();
+    assert_eq!(inspection.counts.get("image"), Some(&1));
+    assert!(
+        inspection
+            .warnings
+            .iter()
+            .any(|w| w.contains("espaço de cor"))
+    );
+}
+
+/// Scanners store black and white pages inverted, with `/Decode [1 0]`.
+#[test]
+fn inverted_decode_array_of_a_scan_is_applied() {
+    let ink = |x: usize, y: usize| (16..24).contains(&y) && (16..144).contains(&x);
+    let pack = |ink_bit: bool| {
+        let mut data = vec![0u8; 20 * 80];
+        for y in 0..80 {
+            for x in 0..160 {
+                if ink(x, y) == ink_bit {
+                    data[y * 20 + x / 8] |= 0x80 >> (x % 8);
+                }
+            }
+        }
+        zlib(&data)
+    };
+    let entries = "/ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /FlateDecode";
+    let mut results = Vec::new();
+    // Usual: 0 is black. Inverted: 1 is black.
+    for (extra, data) in [("", pack(false)), (" /Decode [1 0]", pack(true))] {
+        let mut project = empty();
+        let bytes = pdf_image(&format!("{entries}{extra}"), &data);
+        let id = import_ref(&mut project, import("pb", &bytes));
+        results.push(bands(&project, id));
+    }
+    assert_eq!(results[0].len(), 1);
+    assert_eq!(results[0], results[1]);
+}
+
+/// A landscape sheet stored in portrait is read the way viewers show it.
+#[test]
+fn rotated_and_scaled_pages_are_read_in_displayed_coordinates() {
+    // Sheet [0 0 842 595]; segment from (100, 50) to (300, 50).
+    // Clockwise quarter turn: (x, y) → (y, 842 − x); half: (842 − x, 595 − y);
+    // three quarters: (595 − y, x).
+    for (attributes, a, b) in [
+        ("", [100.0, 50.0], [300.0, 50.0]),
+        ("/Rotate 90", [50.0, 742.0], [50.0, 542.0]),
+        ("/Rotate 180", [742.0, 545.0], [542.0, 545.0]),
+        ("/Rotate 270", [545.0, 100.0], [545.0, 300.0]),
+        ("/Rotate -90", [545.0, 100.0], [545.0, 300.0]),
+        ("/UserUnit 2", [200.0, 100.0], [600.0, 100.0]),
+        ("/Rotate 90 /UserUnit 2", [100.0, 1484.0], [100.0, 1084.0]),
+    ] {
+        let mut project = empty();
+        let id = import_ref(&mut project, import("prancha", &turned_page(attributes)));
+        let points = inspect(&project, id).unwrap().entities[0]
+            .primitive
+            .key_points();
+        for (point, expected) in points.iter().zip([a, b]) {
+            near(point[0], expected[0], EPS);
+            near(point[1], expected[1], EPS);
+        }
+    }
+    let mut project = empty();
+    let error = try_ref(
+        &mut project,
+        ReferenceEdit::Import {
+            id: Uuid::new_v4(),
+            reference: Box::new(import("torta", &turned_page("/Rotate 45"))),
+        },
+    )
+    .unwrap_err();
+    assert!(error.contains("/Rotate"), "{error}");
+}
+
+fn turned_page(attributes: &str) -> Vec<u8> {
+    // Closes the resource dictionary of the fixture page and adds attributes.
+    let page = format!(">> {attributes} /PieceInfo <<");
+    let content = (b"100 50 m 300 50 l S".to_vec(), None, false);
+    pdf_with(&[content], page.as_bytes(), b"", b"")
+}

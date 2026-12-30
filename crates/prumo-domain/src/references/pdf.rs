@@ -569,8 +569,17 @@ impl Document {
     }
 
     fn decode(&self, stream: &Stream, budget: &mut usize) -> Result<Vec<u8>, String> {
+        self.decode_filters(stream, &self.filters(&stream.dict), budget)
+    }
+
+    fn decode_filters(
+        &self,
+        stream: &Stream,
+        filters: &[(String, Option<Dict>)],
+        budget: &mut usize,
+    ) -> Result<Vec<u8>, String> {
         let mut data = stream.data.clone();
-        for (filter, parms) in self.filters(&stream.dict) {
+        for (filter, parms) in filters {
             data = match filter.as_str() {
                 "FlateDecode" | "Fl" => {
                     let inflated = inflate(&data, budget)?;
@@ -585,6 +594,10 @@ impl Document {
         }
         Ok(data)
     }
+}
+
+fn is_flate((filter, _): &(String, Option<Dict>)) -> bool {
+    matches!(filter.as_str(), "FlateDecode" | "Fl")
 }
 
 fn inflate(data: &[u8], budget: &mut usize) -> Result<Vec<u8>, String> {
@@ -993,6 +1006,18 @@ impl Interpreter<'_> {
         Ok(())
     }
 
+    /// Keeps a decoded image once per stream and counts it in the pixel limit.
+    fn keep(&mut self, key: usize, mut raster: Raster, inverted: bool) -> usize {
+        if inverted {
+            raster.gray.iter_mut().for_each(|g| *g = 255 - *g);
+        }
+        self.decoded_pixels += raster.gray.len();
+        self.rasters.push(raster);
+        let index = self.rasters.len() - 1;
+        self.raster_cache.insert(key, index);
+        index
+    }
+
     fn image(&mut self, stream: &Stream, ctm: Affine, layer: &str) -> Result<(), String> {
         let document = self.document;
         let get = |key: &str| {
@@ -1018,6 +1043,14 @@ impl Interpreter<'_> {
         let key = std::ptr::from_ref(stream) as usize;
         let pixels = (width as usize).saturating_mul(height as usize);
         let mut raster = self.raster_cache.get(&key).copied();
+        // Decode [1 0]: the samples are stored inverted (usual in scans).
+        let inverted = match stream.dict.get("Decode").map(|x| document.resolve(x)) {
+            Some(Obj::Array(range)) => matches!(
+                (range.first().and_then(Obj::number), range.get(1).and_then(Obj::number)),
+                (Some(low), Some(high)) if low > high
+            ),
+            _ => false,
+        };
         if raster.is_some() {
             // Already decoded: reuse it.
         } else if self.decoded_pixels.saturating_add(pixels) > self.limits.max_pixels {
@@ -1025,10 +1058,31 @@ impl Interpreter<'_> {
                 "Imagens do PDF excedem {} px decodificados no total; as excedentes foram registradas sem decodificação.",
                 self.limits.max_pixels
             ));
-        } else if let Some((filter, _)) = filters
-            .iter()
-            .find(|(f, _)| f != "FlateDecode" && f != "Fl")
-        {
+        } else if let Some((_, before)) = filters.split_last().filter(|((last, _), before)| {
+            matches!(last.as_str(), "DCTDecode" | "DCT") && before.iter().all(is_flate)
+        }) {
+            let mut budget = self.budget;
+            let data = document.decode_filters(stream, before, &mut budget)?;
+            self.budget = budget;
+            // The page places the stored samples; EXIF orientation is not
+            // part of the PDF image model.
+            match super::raster::jpeg_gray(&data, self.limits) {
+                Ok((decoded, _)) if (decoded.width, decoded.height) == (width, height) => {
+                    raster = Some(self.keep(key, decoded, inverted));
+                }
+                Ok((decoded, _)) => {
+                    self.warnings.insert(format!(
+                        "Imagem JPEG do PDF com {}×{} px, diferente dos {width}×{height} px declarados, foi registrada sem decodificação.",
+                        decoded.width, decoded.height
+                    ));
+                }
+                Err(reason) => {
+                    self.warnings.insert(format!(
+                        "Imagem do PDF registrada sem decodificação; a vetorização assistida não está disponível para ela. {reason}"
+                    ));
+                }
+            }
+        } else if let Some((filter, _)) = filters.iter().find(|f| !is_flate(f)) {
             self.warnings.insert(format!(
                 "Imagem do PDF compactada com {filter} foi registrada sem decodificação; a vetorização assistida não está disponível para ela."
             ));
@@ -1095,14 +1149,12 @@ impl Interpreter<'_> {
                         });
                     }
                 }
-                self.rasters.push(Raster {
+                let decoded = Raster {
                     width,
                     height,
                     gray,
-                });
-                raster = Some(self.rasters.len() - 1);
-                self.raster_cache.insert(key, self.rasters.len() - 1);
-                self.decoded_pixels += pixels;
+                };
+                raster = Some(self.keep(key, decoded, inverted));
             }
         }
         self.push(
@@ -1152,6 +1204,54 @@ fn text(bytes: &[u8]) -> String {
     } else {
         clean
     }
+}
+
+/// Page user space → displayed page in points: `/Rotate` turns the sheet the
+/// way every viewer shows it, `/UserUnit` corrects the size of large formats.
+/// Without them, user space coordinates are kept unchanged.
+fn page_transform(document: &Document, page: &Dict) -> Result<Affine, String> {
+    let number = |key: &str| {
+        inherited(document, page, key)
+            .map(|x| document.resolve(x))
+            .and_then(Obj::number)
+    };
+    let turns = number("Rotate").unwrap_or(0.0) / 90.0;
+    if turns.fract() != 0.0 || turns.abs() > 1_000.0 {
+        return Err("Giro de página /Rotate do PDF não é múltiplo de 90 graus.".into());
+    }
+    // UserUnit is a page attribute, never inherited.
+    let unit = page
+        .get("UserUnit")
+        .map(|x| document.resolve(x))
+        .and_then(Obj::number)
+        .unwrap_or(1.0);
+    if !(unit > 0.0 && unit <= 75_000.0) {
+        return Err("Unidade de página /UserUnit do PDF fora do domínio.".into());
+    }
+    let turns = (turns as i64).rem_euclid(4);
+    let turned = if turns == 0 {
+        Affine::IDENTITY
+    } else {
+        let sheet: Vec<f64> =
+            match inherited(document, page, "MediaBox").map(|x| document.resolve(x)) {
+                Some(Obj::Array(items)) => items
+                    .iter()
+                    .filter_map(|x| document.resolve(x).number())
+                    .collect(),
+                _ => vec![],
+            };
+        let [a, b, c, d] = sheet.as_slice() else {
+            return Err("Página girada do PDF sem /MediaBox válida.".into());
+        };
+        let (left, right) = (a.min(*c), a.max(*c));
+        let (bottom, top) = (b.min(*d), b.max(*d));
+        match turns {
+            1 => Affine([0.0, -1.0, 1.0, 0.0, -bottom, right]),
+            2 => Affine([-1.0, 0.0, 0.0, -1.0, right, top]),
+            _ => Affine([0.0, 1.0, -1.0, 0.0, top, -left]),
+        }
+    };
+    Ok(turned.then(Affine::scale(unit, unit)))
 }
 
 pub(super) fn parse(bytes: &[u8], page_index: usize, limits: &Limits) -> Result<Parsed, String> {
@@ -1217,6 +1317,7 @@ pub(super) fn parse(bytes: &[u8], page_index: usize, limits: &Limits) -> Result<
         content.extend(document.decode(stream, &mut budget)?);
         content.push(b'\n');
     }
+    let transform = page_transform(&document, page)?;
     let mut interpreter = Interpreter {
         document: &document,
         limits,
@@ -1232,7 +1333,7 @@ pub(super) fn parse(bytes: &[u8], page_index: usize, limits: &Limits) -> Result<
         text_objects: 0,
         forms: Vec::new(),
     };
-    interpreter.run(&content, resources.as_ref(), Affine::IDENTITY, 0)?;
+    interpreter.run(&content, resources.as_ref(), transform, 0)?;
     let mut warnings: Vec<String> = interpreter.warnings.into_iter().collect();
     if interpreter.text_objects > 0 {
         warnings.push(format!(

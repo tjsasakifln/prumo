@@ -1,4 +1,4 @@
-//! PNG references and assisted vectorisation of raster samples.
+//! PNG and JPEG references and assisted vectorisation of raster samples.
 //!
 //! The detector is deliberately simple and auditable: dark pixels below a
 //! threshold form horizontal and vertical runs; runs in adjacent rows (or
@@ -63,7 +63,155 @@ pub(super) fn parse_png(bytes: &[u8], limits: &Limits) -> Result<Parsed, String>
             gray.push(((value * alpha + 255 * (255 - alpha)) / 255) as u8);
         }
     }
-    Ok(Parsed {
+    Ok(image_only(Raster {
+        width,
+        height,
+        gray,
+    }))
+}
+
+/// JPEG as gray samples. The decoder runs without its SIMD paths, so the same
+/// file gives the same samples on every platform; strict mode refuses
+/// truncated data instead of filling it. CMYK is refused: whether its samples
+/// are inverted depends on application markers this reader does not guess.
+pub(super) fn jpeg_gray(bytes: &[u8], limits: &Limits) -> Result<(Raster, u8), String> {
+    use zune_jpeg::JpegDecoder;
+    use zune_jpeg::zune_core::{
+        bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions,
+    };
+    let options = DecoderOptions::new_safe()
+        .set_strict_mode(true)
+        .set_max_width(limits.max_raster_side as usize)
+        .set_max_height(limits.max_raster_side as usize)
+        .jpeg_set_max_scans(32);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    let malformed = |e| format!("JPEG malformado ou fora dos limites: {e:?}.");
+    decoder.decode_headers().map_err(malformed)?;
+    let (width, height) = decoder
+        .dimensions()
+        .ok_or("JPEG sem dimensões declaradas.")?;
+    if width == 0 || height == 0 || width.saturating_mul(height) > limits.max_pixels {
+        return Err(format!(
+            "Imagem {width}×{height} fora do limite ({} px por lado, {} px no total).",
+            limits.max_raster_side, limits.max_pixels
+        ));
+    }
+    let channels = match decoder.input_colorspace() {
+        Some(ColorSpace::Luma) => 1,
+        Some(ColorSpace::YCbCr | ColorSpace::RGB) => 3,
+        other => {
+            return Err(format!(
+                "JPEG com espaço de cor {other:?} não suportado; converta para RGB ou tons de cinza."
+            ));
+        }
+    };
+    let output = if channels == 1 {
+        ColorSpace::Luma
+    } else {
+        ColorSpace::RGB
+    };
+    decoder.set_options(options.jpeg_set_out_colorspace(output));
+    let samples = decoder.decode().map_err(malformed)?;
+    if samples.len() != width * height * channels {
+        return Err("JPEG com quantidade de amostras diferente das dimensões.".into());
+    }
+    let orientation = decoder.exif().map_or(1, |exif| exif_orientation(exif));
+    let gray = if channels == 1 {
+        samples
+    } else {
+        samples.chunks_exact(3).map(|p| luma(p) as u8).collect()
+    };
+    Ok((
+        Raster {
+            width: width as u32,
+            height: height as u32,
+            gray,
+        },
+        orientation,
+    ))
+}
+
+pub(super) fn parse_jpeg(bytes: &[u8], limits: &Limits) -> Result<Parsed, String> {
+    let (raster, orientation) = jpeg_gray(bytes, limits)?;
+    let mut parsed = image_only(upright(raster, orientation));
+    if orientation != 1 {
+        parsed.warnings.push(format!(
+            "A foto declara orientação EXIF {orientation}: foi lida na posição de exibição."
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Orientation (tag 0x0112, 1 to 8) of the first image directory of an EXIF
+/// block. Absent, malformed or out of range values mean "as stored".
+fn exif_orientation(exif: &[u8]) -> u8 {
+    let read = || {
+        let tiff = exif.strip_prefix(b"Exif\0\0").unwrap_or(exif);
+        let little = match tiff.get(..2)? {
+            b"II" => true,
+            b"MM" => false,
+            _ => return None,
+        };
+        let short = |at: usize| {
+            let b: [u8; 2] = tiff.get(at..at.checked_add(2)?)?.try_into().ok()?;
+            Some(if little {
+                u16::from_le_bytes(b)
+            } else {
+                u16::from_be_bytes(b)
+            })
+        };
+        let b: [u8; 4] = tiff.get(4..8)?.try_into().ok()?;
+        let directory = if little {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        } as usize;
+        (0..usize::from(short(directory)?)).find_map(|i| {
+            let entry = directory.checked_add(2 + 12 * i)?;
+            (short(entry)? == 0x0112).then(|| short(entry + 8))?
+        })
+    };
+    match read() {
+        Some(value @ 1..=8) => value as u8,
+        _ => 1,
+    }
+}
+
+/// Raster turned to the position in which viewers show it.
+fn upright(raster: Raster, orientation: u8) -> Raster {
+    let (w, h) = (raster.width as usize, raster.height as usize);
+    // Stored sample shown at (x, y), for each EXIF orientation.
+    let source = |x: usize, y: usize| match orientation {
+        2 => (w - 1 - x, y),
+        3 => (w - 1 - x, h - 1 - y),
+        4 => (x, h - 1 - y),
+        5 => (y, x),
+        6 => (y, h - 1 - x),
+        7 => (w - 1 - y, h - 1 - x),
+        8 => (w - 1 - y, x),
+        _ => (x, y),
+    };
+    if orientation == 1 {
+        return raster;
+    }
+    let (width, height) = if orientation >= 5 { (h, w) } else { (w, h) };
+    let mut gray = Vec::with_capacity(w * h);
+    for y in 0..height {
+        for x in 0..width {
+            let (column, row) = source(x, y);
+            gray.push(raster.gray[row * w + column]);
+        }
+    }
+    Raster {
+        width: width as u32,
+        height: height as u32,
+        gray,
+    }
+}
+
+fn image_only(raster: Raster) -> Parsed {
+    let Raster { width, height, .. } = raster;
+    Parsed {
         entities: vec![ParsedEntity {
             index: 0,
             layer: "Imagem".into(),
@@ -83,16 +231,12 @@ pub(super) fn parse_png(bytes: &[u8], limits: &Limits) -> Result<Parsed, String>
             declared: false,
         }],
         native: NativeUnits::Pixel { width, height },
-        rasters: vec![Raster {
-            width,
-            height,
-            gray,
-        }],
+        rasters: vec![raster],
         warnings: vec![
             "Imagem sem escala: calibre por duas distâncias conhecidas antes de medir ou converter."
                 .into(),
         ],
-    })
+    }
 }
 
 fn luma(p: &[u8]) -> u32 {
