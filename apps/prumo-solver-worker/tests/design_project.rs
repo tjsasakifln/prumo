@@ -818,22 +818,29 @@ fn wind_on_a_column_closes_with_the_pressures() {
         wind(face(json!({"member":{"member_id":column}})), 2.0),
     );
     let load = |d: &str, i: &str| json!([{"wind":{"wind_id":wind_id,"direction":d,"internal":i}}]);
-    put(
-        &host,
-        "action",
-        action("Vento +X", "wind", "variable", load("+X", "fechado")),
-    );
-    put(
-        &host,
-        "action",
-        action("Vento +X aberto", "wind", "variable", load("+X", "aberto")),
-    );
-    put(
-        &host,
-        "action",
-        action("Vento +Y", "wind", "variable", load("+Y", "aberto")),
-    );
+    let winds = [
+        ("Vento +X", "+X", "fechado"),
+        ("Vento +X aberto", "+X", "aberto"),
+        ("Vento +Y", "+Y", "aberto"),
+    ]
+    .map(|(name, d, i)| {
+        put(
+            &host,
+            "action",
+            action(name, "wind", "variable", load(d, i)),
+        )
+    });
     put(&host, "rule", rule("última"));
+    // Ventos de direções diferentes não se somam sem que ninguém perceba.
+    assert_eq!(
+        codes(&combine(&host, Enumeration::Full)),
+        ["wind_actions_not_exclusive"]
+    );
+    put(
+        &host,
+        "group",
+        json!({"name":"Direções do vento","kind":"exclusive","action_ids":winds}),
+    );
     // q = ½·1,2·(40·1,1·S)², 4 m de largura, 5 m com S = 0,8 e 5 m com 1,0.
     let q = |s: f64| 0.6 * (44.0 * s) * (44.0 * s);
     let force = |cp: f64| cp * 4.0 * 5.0 * (q(0.8) + q(1.0));

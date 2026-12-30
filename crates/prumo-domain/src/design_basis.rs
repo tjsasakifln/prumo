@@ -933,6 +933,21 @@ pub fn review(project: &Project) -> Result<Vec<BasisIssue>, DomainError> {
             ),
         }
     }
+    // Two winds never blow at the same time: without an exclusive group the
+    // generator would add them.
+    let winds: BTreeSet<Uuid> = state
+        .actions
+        .iter()
+        .filter(|a| a.spec.category == ActionCategory::Wind)
+        .map(|a| a.id)
+        .collect();
+    let exclusive = state.groups.iter().any(|g| {
+        g.spec.kind == Simultaneity::Exclusive
+            && winds.iter().all(|id| g.spec.action_ids.contains(id))
+    });
+    if winds.len() > 1 && !exclusive {
+        add("wind_actions_not_exclusive", "Há mais de uma ação de vento e nenhuma regra que impeça a soma. Reúna todas num grupo de simultaneidade exclusivo.".into(), winds.into_iter().collect());
+    }
     for c in state.scope.iter().flat_map(|s| &s.required) {
         if !state.actions.iter().any(|a| a.spec.category == *c) {
             add(
