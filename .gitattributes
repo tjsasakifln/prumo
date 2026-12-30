@@ -1,0 +1,2 @@
+# Arquivos de terceiros: os bytes originais fazem parte da evidência.
+crates/prumo-domain/fixtures/ifc/real/*.ifc -text

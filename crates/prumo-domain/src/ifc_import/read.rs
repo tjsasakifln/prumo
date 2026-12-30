@@ -376,9 +376,52 @@ fn length_unit(file: &StepFile, project: &Record) -> Result<LengthUnitInfo, IfcE
     }
 }
 
-fn is_rooted(record: &Record) -> bool {
-    matches!(record.attr(0), Value::Text(text) if text.len() == 22)
-        && matches!(record.attr(1), Value::Reference(_) | Value::Null)
+/// Entities outside IfcRoot whose first four attributes can all be texts or
+/// absent, exactly like those of an IfcRoot without OwnerHistory (IFC4 on).
+const TEXT_LED_WITHOUT_ROOT: &[&str] = &[
+    "IFCPERSON",
+    "IFCORGANIZATION",
+    "IFCPROJECTEDCRS",
+    "IFCGEOGRAPHICCRS",
+    "IFCCLASSIFICATION",
+    "IFCCLASSIFICATIONREFERENCE",
+    "IFCDOCUMENTREFERENCE",
+    "IFCDOCUMENTINFORMATION",
+    "IFCLIBRARYREFERENCE",
+    "IFCLIBRARYINFORMATION",
+    "IFCEXTERNALLYDEFINEDHATCHSTYLE",
+    "IFCEXTERNALLYDEFINEDSURFACESTYLE",
+    "IFCEXTERNALLYDEFINEDTEXTFONT",
+    "IFCAPPROVAL",
+    "IFCREGULARTIMESERIES",
+    "IFCIRREGULARTIMESERIES",
+];
+
+/// Whether the record is an IfcRoot, decided by the attributes that every
+/// IfcRoot has: GlobalId, OwnerHistory, Name, Description. The length of the
+/// first text alone is not enough: material, property and person names with 22
+/// characters are common in real files. A record with an owner history, or of a
+/// product type known to this reader, is rooted even when its GlobalId is
+/// malformed, so the file is refused instead of losing the element in silence.
+fn is_rooted(file: &StepFile, record: &Record) -> bool {
+    let text_or_absent = |index| matches!(record.attr(index), Value::Text(_) | Value::Null);
+    if record.params.len() < 4
+        || !text_or_absent(2)
+        || !text_or_absent(3)
+        || TEXT_LED_WITHOUT_ROOT.contains(&record.name.as_str())
+    {
+        return false;
+    }
+    match record.attr(1) {
+        Value::Reference(owner) => file
+            .simple(*owner)
+            .is_some_and(|owner| owner.name == "IFCOWNERHISTORY"),
+        Value::Null => {
+            category(&record.name).1
+                || matches!(record.attr(0), Value::Text(text) if text.len() == 22)
+        }
+        _ => false,
+    }
 }
 
 /// Rooted entities consumed as definitions instead of reference elements.
@@ -822,6 +865,8 @@ pub fn interpret(content: &str, limits: StepLimits) -> Result<InterpretedFile, I
     let mut psets: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let mut types: BTreeMap<u64, u64> = BTreeMap::new();
     let mut voids: BTreeMap<u64, usize> = BTreeMap::new();
+    // Opening → element it voids: an opening has no spatial container of its own.
+    let mut void_host: BTreeMap<u64, u64> = BTreeMap::new();
     let related = |record: &Record, index: usize| -> Vec<u64> {
         let value = record.attr(index);
         match value {
@@ -883,6 +928,9 @@ pub fn interpret(content: &str, limits: StepLimits) -> Result<InterpretedFile, I
                 _ => {
                     if let Some(host) = record.attr(4).reference() {
                         *voids.entry(host).or_default() += 1;
+                        if let Some(opening) = record.attr(5).reference() {
+                            void_host.insert(opening, host);
+                        }
                     }
                 }
             }
@@ -896,7 +944,7 @@ pub fn interpret(content: &str, limits: StepLimits) -> Result<InterpretedFile, I
         let Instance::Simple(record) = instance else {
             continue;
         };
-        if !is_rooted(record) {
+        if !is_rooted(&file, record) {
             continue;
         }
         let guid = guid_of(*id, record)?;
@@ -1046,7 +1094,10 @@ pub fn interpret(content: &str, limits: StepLimits) -> Result<InterpretedFile, I
                 storey_guid = guids.get(p).cloned();
                 break;
             }
-            cursor = parent.get(&current).copied();
+            cursor = parent
+                .get(&current)
+                .or_else(|| void_host.get(&current))
+                .copied();
         }
         let type_id = types.get(id).copied();
         let mut material = None;

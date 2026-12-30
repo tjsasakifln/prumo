@@ -1,0 +1,438 @@
+{
+ "constructivity-ifc4-column.ifc": {
+  "metres_per_unit": 0.0254,
+  "objects": {
+   "0M0akNk9f3hOH9u2awmtre": {
+    "is_element": false,
+    "position_m": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "storey": null,
+    "type": "IFCSITE"
+   },
+   "2WUGYBphrFv8aLIFJCmiIk": {
+    "is_element": true,
+    "position_m": [
+     10.9728,
+     7.3152,
+     1.2192
+    ],
+    "storey": null,
+    "type": "IFCCOLUMN"
+   }
+  },
+  "sha256": "58bb9b2cae96edf2c368de95f526650f3f282e4e7fc37c0065c501bdbeed00a1"
+ },
+ "geometry-gym-ifc4-basin.ifc": {
+  "metres_per_unit": 0.001,
+  "objects": {
+   "0MRYiPpfn0RRBz4hjR$d0R": {
+    "is_element": false,
+    "position_m": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "storey": null,
+    "type": "IFCBUILDING"
+   },
+   "0Zk2_ch2P32wrl1QuECi58": {
+    "is_element": true,
+    "position_m": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "storey": null,
+    "type": "IFCSANITARYTERMINAL"
+   }
+  },
+  "sha256": "7278769ec5ef35d388819d2f197519061c7f0f68dd43a733f333ddeb74578121"
+ },
+ "rdf-ifc-engine-ifc4-wall.ifc": {
+  "metres_per_unit": 0.001,
+  "objects": {
+   "0AqAhXVxvCy9m0OX1nxY1A": {
+    "is_element": false,
+    "position_m": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "storey": null,
+    "type": "IFCBUILDING"
+   },
+   "0tA4DSHd50le6Ov9Yu0I9X": {
+    "is_element": true,
+    "position_m": [
+     1.0,
+     0.05,
+     0.5
+    ],
+    "storey": "2GNgSHJ5j9BRUjqT$7tE8w",
+    "type": "IFCWINDOW"
+   },
+   "1cwlDi_hLEvPsClAelBNnz": {
+    "is_element": false,
+    "position_m": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "storey": null,
+    "type": "IFCSITE"
+   },
+   "2GNgSHJ5j9BRUjqT$7tE8w": {
+    "is_element": false,
+    "position_m": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "storey": null,
+    "type": "IFCBUILDINGSTOREY"
+   },
+   "2bJiss68D6hvLKV8O1xmqJ": {
+    "is_element": true,
+    "position_m": [
+     1.0,
+     0.0,
+     0.5
+    ],
+    "storey": "2GNgSHJ5j9BRUjqT$7tE8w",
+    "type": "IFCOPENINGELEMENT"
+   },
+   "3ZYW59sxj8lei475l7EhLU": {
+    "is_element": true,
+    "position_m": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "storey": "2GNgSHJ5j9BRUjqT$7tE8w",
+    "type": "IFCWALL"
+   }
+  },
+  "sha256": "73b0e45d931d5dc13bfee5fdc7bd80f796526445458b2de74c4168d209097832"
+ },
+ "sketchup-ifc-manager-ifc2x3-structural.ifc": {
+  "metres_per_unit": 0.001,
+  "objects": {
+   "0DyViLJJ175RvWQi1rE7a6": {
+    "is_element": true,
+    "position_m": [
+     3.200000199,
+     8.900000178,
+     0.0
+    ],
+    "storey": "1Ano2ZUxnEIvVQ_beukl8b",
+    "type": "IFCWALL"
+   },
+   "0Lvk$Qa81D5et3l3a4S9Vk": {
+    "is_element": true,
+    "position_m": [
+     6.823223199,
+     4.900000178,
+     3.26967
+    ],
+    "storey": null,
+    "type": "IFCBEAM"
+   },
+   "0c$N1CTon2BB2Sp89385G8": {
+    "is_element": false,
+    "position_m": [
+     3.000000199,
+     3.000000178,
+     0.0
+    ],
+    "storey": null,
+    "type": "IFCBUILDING"
+   },
+   "0fqX614OH1YO1Njdxms2$Q": {
+    "is_element": true,
+    "position_m": [
+     7.748223199,
+     4.900000178,
+     2.34467
+    ],
+    "storey": null,
+    "type": "IFCBEAM"
+   },
+   "0kNW_gyKT7mgsI4WnaPU0I": {
+    "is_element": true,
+    "position_m": [
+     7.783579199,
+     7.600000178,
+     2.309315
+    ],
+    "storey": null,
+    "type": "IFCBUILDINGELEMENTPROXY"
+   },
+   "0pFmhV8oD1dB40_b4pscr8": {
+    "is_element": true,
+    "position_m": [
+     3.000000199,
+     3.000000178,
+     -0.5
+    ],
+    "storey": "1Ano2ZUxnEIvVQ_beukl8b",
+    "type": "IFCFOOTING"
+   },
+   "0rh7bRO0L9fg1NzgGKU$Ut": {
+    "is_element": true,
+    "position_m": [
+     5.968934199,
+     3.100000178,
+     4.123959
+    ],
+    "storey": null,
+    "type": "IFCBEAM"
+   },
+   "1Ano2ZUxnEIvVQ_beukl8b": {
+    "is_element": false,
+    "position_m": [
+     3.000000199,
+     3.000000178,
+     0.0
+    ],
+    "storey": null,
+    "type": "IFCBUILDINGSTOREY"
+   },
+   "23sFQGRy90RxVbRHD9iSE2": {
+    "is_element": false,
+    "position_m": [
+     -28.841016,
+     -14.2,
+     -1.3
+    ],
+    "storey": null,
+    "type": "IFCSITE"
+   },
+   "2F44QMqSH3TOkM$SZoqCBe": {
+    "is_element": true,
+    "position_m": [
+     2.77e-07,
+     4.67e-07,
+     0.0
+    ],
+    "storey": null,
+    "type": "IFCBUILDINGELEMENTPROXY"
+   },
+   "2ddLgAnQf4mBfh5IpUp54U": {
+    "is_element": true,
+    "position_m": [
+     5.050000199,
+     3.100000178,
+     5.025736
+    ],
+    "storey": null,
+    "type": "IFCBEAM"
+   },
+   "2fjJuPht9EIQaZQYZfC1Op": {
+    "is_element": true,
+    "position_m": [
+     4.231066199,
+     3.100000178,
+     4.123959
+    ],
+    "storey": null,
+    "type": "IFCBEAM"
+   },
+   "2iPwJwpPDCSgMheXwk9cBT": {
+    "is_element": true,
+    "position_m": [
+     3.000000199,
+     3.000000178,
+     1.8
+    ],
+    "storey": null,
+    "type": "IFCROOF"
+   },
+   "37GxndZsXCwBzM0QrdRDLo": {
+    "is_element": true,
+    "position_m": [
+     7.100000199,
+     4.900000178,
+     0.0
+    ],
+    "storey": "1Ano2ZUxnEIvVQ_beukl8b",
+    "type": "IFCWALL"
+   },
+   "38dURdIk57HPT_EckeLnt6": {
+    "is_element": true,
+    "position_m": [
+     7.783579199,
+     8.300000178,
+     2.309315
+    ],
+    "storey": null,
+    "type": "IFCBUILDINGELEMENTPROXY"
+   },
+   "3Fbgsvr8nAYfGs9y5keub0": {
+    "is_element": true,
+    "position_m": [
+     7.700000199,
+     8.300000178,
+     0.0
+    ],
+    "storey": "1Ano2ZUxnEIvVQ_beukl8b",
+    "type": "IFCBUILDINGELEMENTPROXY"
+   },
+   "3Fit2Fad92zf2f6aWdJtF5": {
+    "is_element": true,
+    "position_m": [
+     -28.841016,
+     -14.2,
+     -1.3
+    ],
+    "storey": null,
+    "type": "IFCBUILDINGELEMENTPROXY"
+   },
+   "3SGBcf7Lv0r80vKtUCgOpf": {
+    "is_element": true,
+    "position_m": [
+     3.000000199,
+     3.000000178,
+     0.0
+    ],
+    "storey": "1Ano2ZUxnEIvVQ_beukl8b",
+    "type": "IFCWALL"
+   },
+   "3oNJ9yHi5FJuFnK8yg68Yt": {
+    "is_element": true,
+    "position_m": [
+     8.400000199,
+     4.900000178,
+     0.0
+    ],
+    "storey": "1Ano2ZUxnEIvVQ_beukl8b",
+    "type": "IFCWALL"
+   },
+   "3roxUKbVv98xiUcl22_T07": {
+    "is_element": true,
+    "position_m": [
+     7.748223199,
+     8.300000178,
+     2.34467
+    ],
+    "storey": null,
+    "type": "IFCBEAM"
+   }
+  },
+  "sha256": "25c09f1ea35dbf51e88b8829c423b9ce13a8264e69c620e932859772937aa25b"
+ },
+ "sketchup-ifc-manager-ifc4x3-hvac.ifc": {
+  "metres_per_unit": 0.001,
+  "objects": {
+   "0c$N1CTon2BB2Sp89385G8": {
+    "is_element": false,
+    "position_m": [
+     3.000000151,
+     3.0,
+     0.0
+    ],
+    "storey": null,
+    "type": "IFCBUILDING"
+   },
+   "1Ano2ZUxnEIvVQ_beukl8b": {
+    "is_element": false,
+    "position_m": [
+     3.000000151,
+     3.0,
+     0.0
+    ],
+    "storey": null,
+    "type": "IFCBUILDINGSTOREY"
+   },
+   "1Pbuu0tu59NfhrTsztVBK1": {
+    "is_element": false,
+    "position_m": [
+     5.800000151,
+     5.8,
+     -1.3
+    ],
+    "storey": null,
+    "type": "IFCSITE"
+   },
+   "23sFQGRy90RxVbRHD9iSE2": {
+    "is_element": false,
+    "position_m": [
+     -28.841016,
+     -14.2,
+     -1.3
+    ],
+    "storey": null,
+    "type": "IFCSITE"
+   },
+   "23uPJWDfXEcwHH3kdFgV9c": {
+    "is_element": true,
+    "position_m": [
+     7.700000151,
+     8.3,
+     4.7
+    ],
+    "storey": "1Ano2ZUxnEIvVQ_beukl8b",
+    "type": "IFCAIRTERMINAL"
+   },
+   "2F44QMqSH3TOkM$SZoqCBe": {
+    "is_element": true,
+    "position_m": [
+     1.51e-07,
+     -0.0,
+     0.0
+    ],
+    "storey": null,
+    "type": "IFCBUILDINGELEMENTPROXY"
+   },
+   "2jrWSvrRvERBuat2Z0kgJ9": {
+    "is_element": false,
+    "position_m": null,
+    "storey": null,
+    "type": "IFCDISTRIBUTIONSYSTEM"
+   },
+   "34Y6EIt3nDCAS1k$kPGOKm": {
+    "is_element": true,
+    "position_m": [
+     7.750000151,
+     8.236038,
+     0.7
+    ],
+    "storey": "1Ano2ZUxnEIvVQ_beukl8b",
+    "type": "IFCAIRTERMINAL"
+   },
+   "38WbwIGD90nB_3T2BTU5Ed": {
+    "is_element": true,
+    "position_m": [
+     7.900000151,
+     7.95,
+     0.9
+    ],
+    "storey": "1Ano2ZUxnEIvVQ_beukl8b",
+    "type": "IFCDUCTSEGMENT"
+   },
+   "3Fbgsvr8nAYfGs9y5keub0": {
+    "is_element": true,
+    "position_m": [
+     7.700000151,
+     8.3,
+     0.0
+    ],
+    "storey": "1Ano2ZUxnEIvVQ_beukl8b",
+    "type": "IFCCHIMNEY"
+   },
+   "3Fit2Fad92zf2f6aWdJtF5": {
+    "is_element": true,
+    "position_m": [
+     -28.841016,
+     -14.2,
+     -1.3
+    ],
+    "storey": null,
+    "type": "IFCBUILDINGELEMENTPROXY"
+   }
+  },
+  "sha256": "22891586f153793d098811caec8a510cd404f6c2f1979fb329eeeebc3f475642"
+ }
+}

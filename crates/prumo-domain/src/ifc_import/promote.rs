@@ -105,6 +105,48 @@ fn describe(element: &ReferenceElement) -> String {
     )
 }
 
+/// Corners closer than this, or off square by less than this, count as exact:
+/// far below any construction tolerance and above export rounding.
+const RECTANGLE_TOLERANCE_M: f64 = 1e-6;
+
+/// Rectangle in profile axes: its two unit side directions and lengths, centred
+/// at the profile origin. Exporters write the same wall either as a rectangle
+/// profile or as a closed polyline, possibly turned in the profile plane and
+/// with extra points along a side. Anything else returns `None`.
+fn plan_rectangle(profile: &IfcProfile) -> Option<([f64; 2], [f64; 2], f64, f64)> {
+    let points = match profile {
+        IfcProfile::Rectangle { x_dim_m, y_dim_m } => {
+            return Some(([1.0, 0.0], [0.0, 1.0], *x_dim_m, *y_dim_m));
+        }
+        IfcProfile::Polygon { points_m } => points_m,
+        _ => return None,
+    };
+    let side = |a: [f64; 2], b: [f64; 2]| {
+        let d = [b[0] - a[0], b[1] - a[1]];
+        let length = d[0].hypot(d[1]);
+        (length > RECTANGLE_TOLERANCE_M).then(|| ([d[0] / length, d[1] / length], length))
+    };
+    // Keep the corners: points whose offset from the neighbours' line matters.
+    let n = points.len();
+    let mut corners = Vec::new();
+    for i in 0..n {
+        let (before, here, after) = (points[(i + n - 1) % n], points[i], points[(i + 1) % n]);
+        let (u, _) = side(before, after)?;
+        let offset = (here[0] - before[0]) * u[1] - (here[1] - before[1]) * u[0];
+        if offset.abs() > RECTANGLE_TOLERANCE_M {
+            corners.push(here);
+        }
+    }
+    let [a, b, c, d] = corners.as_slice() else {
+        return None;
+    };
+    let ((u, length), (v, width)) = (side(*a, *b)?, side(*b, *c)?);
+    // A right angle at b plus d = a + c − b fixes the rectangle.
+    let skew = (u[0] * v[0] + u[1] * v[1]).abs() * length.max(width);
+    let gap = (a[0] + c[0] - b[0] - d[0]).hypot(a[1] + c[1] - b[1] - d[1]);
+    (skew <= RECTANGLE_TOLERANCE_M && gap <= RECTANGLE_TOLERANCE_M).then_some((u, v, length, width))
+}
+
 pub(super) fn object_digest(
     project: &Project,
     record: &PromotionRecord,
@@ -559,17 +601,18 @@ fn build_surface(
             )
         }
         ElementCategory::Wall => {
-            let IfcProfile::Rectangle { x_dim_m, y_dim_m } = g.profile else {
+            let Some((along, across, a, b)) = plan_rectangle(&g.profile) else {
                 return Err(invalid(format!(
                     "{}: parede promovida exige perfil retangular em planta.",
                     describe(element)
                 )));
             };
-            let (axis, length, thickness) = if x_dim_m >= y_dim_m {
-                (px, x_dim_m, y_dim_m)
+            let (side, length, thickness) = if a >= b {
+                (along, a, b)
             } else {
-                (py, y_dim_m, x_dim_m)
+                (across, b, a)
             };
+            let axis = px * side[0] + py * side[1];
             hypotheses.push(format!(
                 "Superfície média da parede pelo centro do perfil; comprimento {length:.4} m, espessura {thickness:.4} m, altura {:.4} m.",
                 g.depth_m
@@ -980,4 +1023,49 @@ pub fn preview_promotion(
             .filter(|id| !before_levels.contains(id))
             .collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn polygon(points: &[[f64; 2]]) -> IfcProfile {
+        IfcProfile::Polygon {
+            points_m: points.to_vec(),
+        }
+    }
+
+    #[test]
+    fn plan_rectangle_accepts_turned_outlines_and_refuses_other_shapes() {
+        // 5 × 0.2 m turned by the 3-4-5 angle, with one extra point on a side.
+        let at = |x: f64, y: f64| [0.8 * x - 0.6 * y, 0.6 * x + 0.8 * y];
+        let turned = [
+            at(-2.5, -0.1),
+            at(1.0, -0.1),
+            at(2.5, -0.1),
+            at(2.5, 0.1),
+            at(-2.5, 0.1),
+        ];
+        let (u, v, a, b) = plan_rectangle(&polygon(&turned)).unwrap();
+        assert!((a - 5.0).abs() < 1e-12 && (b - 0.2).abs() < 1e-12);
+        assert!((u[0] - 0.8).abs() < 1e-12 && (u[1] - 0.6).abs() < 1e-12);
+        assert!((v[0] + 0.6).abs() < 1e-12 && (v[1] - 0.8).abs() < 1e-12);
+        for refused in [
+            // trapezoid, parallelogram, L shape, triangle
+            &[[0.0, 0.0], [5.0, 0.0], [4.9, 0.2], [0.0, 0.2]][..],
+            &[[0.0, 0.0], [5.0, 0.0], [5.1, 0.2], [0.1, 0.2]],
+            &[
+                [0.0, 0.0],
+                [5.0, 0.0],
+                [5.0, 0.2],
+                [0.2, 0.2],
+                [0.2, 3.0],
+                [0.0, 3.0],
+            ],
+            &[[0.0, 0.0], [5.0, 0.0], [0.0, 0.2]],
+        ] {
+            assert!(plan_rectangle(&polygon(refused)).is_none(), "{refused:?}");
+        }
+        assert!(plan_rectangle(&IfcProfile::Circle { radius_m: 0.2 }).is_none());
+    }
 }
