@@ -2946,6 +2946,7 @@ dependencies = [
  "nalgebra",
  "prumo-app",
  "prumo-domain",
+ "prumo-mechanics",
  "prumo-solver",
  "serde_json",
  "tempfile",

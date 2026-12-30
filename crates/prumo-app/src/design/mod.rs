@@ -216,6 +216,12 @@ pub(crate) fn common_refusals(base: &LinearAnalysisOptions, modal: bool) -> Vec<
 }
 
 fn basis_sources(project: &Project, sources: &mut BTreeSet<SourceKey>) -> Result<(), AppError> {
+    if !project
+        .extensions
+        .contains_key(design_basis::DESIGN_BASIS_KEY)
+    {
+        return Ok(());
+    }
     for id in design_basis::active_values(project)
         .map_err(invalid_input)?
         .into_keys()

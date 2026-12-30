@@ -10,6 +10,7 @@ prumo-solver.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+prumo-mechanics.workspace = true
 prumo-app.workspace = true
 prumo-domain.workspace = true
 uuid.workspace = true
