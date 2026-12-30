@@ -163,6 +163,7 @@ impl ProjectGrant {
             | ModelEdit::EditSurfaces { .. }
             | ModelEdit::EditAssemblies { .. }
             | ModelEdit::EditMechanics { .. }
+            | ModelEdit::EditDesignBasis { .. }
             | ModelEdit::EditPatterns { .. }
             | ModelEdit::EditReview { .. }
             | ModelEdit::EditReferences {

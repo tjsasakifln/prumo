@@ -181,6 +181,9 @@ pub enum ModelEdit {
     EditMechanics {
         command: crate::mechanics::MechanicsEdit,
     },
+    EditDesignBasis {
+        command: crate::design_basis::DesignBasisEdit,
+    },
     EditPatterns {
         command: crate::patterns::PatternEdit,
     },

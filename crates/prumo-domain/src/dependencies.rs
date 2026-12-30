@@ -36,6 +36,9 @@ pub enum SourceKind {
     Layout,
     AnalyticalRegion,
     MechanicalHypothesis,
+    /// Declared actions, rules, stages, wind and seismic data (PRU-030 to
+    /// PRU-035); under the identity of the project, their scope and order.
+    DesignBasis,
     ParametricSet,
     ReviewAcknowledgement,
     DrawingReference,
@@ -142,6 +145,8 @@ pub enum InspectionPayload {
     /// Summary of a physically nonlinear analysis (PRU-027), with its own
     /// method, controls and hypotheses: never shown as a linear analysis.
     PhysicalNonlinearAnalysis(Box<PhysicalNonlinearSummary>),
+    /// Summary of a run over the design basis (PRU-030 to PRU-035).
+    DesignBasisRun(Box<DesignBasisRunSummary>),
     /// Metadata for future producers; no public command accepts or approves this evidence.
     ExternalEvidence {
         artifact_sha256: String,
@@ -304,6 +309,37 @@ impl PhysicalNonlinearSummary {
     }
 }
 
+/// Record of a run over the design basis: combinations, construction stages,
+/// gust response, tunnel data or seismic action. The complete report is
+/// identified by `result_sha256`; no state approves a design.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesignBasisRunSummary {
+    /// `combinations`, `stages`, `gust`, `tunnel` or `seismic`.
+    pub run: String,
+    pub status: String,
+    pub result_sha256: String,
+    pub request_sha256: String,
+    pub engine_version: String,
+    /// Combinations, stages, modes, channels or storeys.
+    pub items: usize,
+}
+
+impl DesignBasisRunSummary {
+    fn validate(&self) -> Result<(), DomainError> {
+        validate_hash(&self.result_sha256)?;
+        validate_hash(&self.request_sha256)?;
+        validate_name(&self.status)?;
+        validate_name(&self.engine_version)?;
+        if !["combinations", "stages", "gust", "tunnel", "seismic"].contains(&self.run.as_str())
+            || self.items > 10_000_000
+        {
+            return Err(invalid("Resumo de análise das bases de cálculo inválido."));
+        }
+        Ok(())
+    }
+}
+
 impl SecondOrderSummary {
     fn validate(&self) -> Result<(), DomainError> {
         validate_hash(&self.settings_sha256)?;
@@ -449,6 +485,10 @@ impl InspectionPayload {
                 {
                     return Err(invalid("Resumo de análise linear inválido."));
                 }
+                None
+            }
+            Self::DesignBasisRun(summary) => {
+                summary.validate()?;
                 None
             }
             Self::PhysicalNonlinearAnalysis(summary) => {
@@ -987,7 +1027,9 @@ pub fn record_linear_analysis(
 ) -> Result<Uuid, DomainError> {
     if !matches!(
         payload,
-        InspectionPayload::LinearAnalysis { .. } | InspectionPayload::PhysicalNonlinearAnalysis(_)
+        InspectionPayload::LinearAnalysis { .. }
+            | InspectionPayload::PhysicalNonlinearAnalysis(_)
+            | InspectionPayload::DesignBasisRun(_)
     ) || sources.is_empty()
     {
         return Err(invalid(

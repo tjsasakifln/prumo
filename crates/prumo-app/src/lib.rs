@@ -7,6 +7,7 @@ pub mod access;
 pub mod analysis;
 mod authoring;
 mod deductions;
+pub mod design;
 pub mod ledger;
 pub mod loads;
 pub mod shells;
@@ -74,6 +75,7 @@ pub struct ProjectService {
     last_analysis: Arc<Mutex<Option<analysis::LinearAnalysisReport>>>,
     last_nonlinear: Arc<Mutex<Option<nonlinear::NonlinearAnalysisReport>>>,
     last_study: Arc<Mutex<Option<shells::MeshStudyReport>>>,
+    last_design: Arc<Mutex<std::collections::BTreeMap<design::DesignKind, design::DesignReport>>>,
     #[cfg(test)]
     fault: Option<storage::SavePhase>,
 }
@@ -192,6 +194,7 @@ impl ProjectService {
             last_analysis: Arc::new(Mutex::new(None)),
             last_nonlinear: Arc::new(Mutex::new(None)),
             last_study: Arc::new(Mutex::new(None)),
+            last_design: Arc::default(),
             #[cfg(test)]
             fault: None,
         })

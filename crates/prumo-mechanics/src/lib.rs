@@ -3,8 +3,15 @@
 //! laws and their validation, fiber sections and the moment-curvature study.
 //! Used by the domain (validation of the declared hypotheses) and by the
 //! solver (evaluation), so the domain does not depend on the solver.
+pub mod combinations;
 pub mod constitutive;
+pub mod declared;
 pub mod fiber;
+pub mod gust;
+pub mod seismic;
+pub mod time_dependent;
+pub mod tunnel;
+pub mod wind;
 
 /// Limits of the declared hypotheses, shared by the domain and the solver.
 pub mod limits {

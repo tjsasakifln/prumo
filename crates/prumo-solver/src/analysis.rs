@@ -97,6 +97,7 @@ pub(crate) fn empty_result(input: &AnalysisInput) -> AnalysisResult {
         shell_mesh: None,
         nonlinear: None,
         modal: None,
+        dynamic: None,
         engineering_release: false,
     }
 }
@@ -138,7 +139,15 @@ pub fn analyse_with_cancel(input: &AnalysisInput, cancel: &AtomicBool) -> Analys
 pub(crate) struct AssemblyCapture {
     pub(crate) only: bool,
     pub(crate) modal: Option<crate::modal::ModalSystem>,
+    /// Trailing empty load cases that receive the unit modes (PRU-029), and
+    /// the response recovered for each.
+    pub(crate) unit_cases: usize,
+    pub(crate) units: Vec<crate::dynamics::UnitResponse>,
 }
+
+/// Room for modes returned beyond the request to complete a multiple
+/// eigenvalue, when their unit responses are recovered.
+const EXTRA_UNIT_CASES: usize = 12;
 
 /// Validates and assembles the stiffness and mass of the free equations
 /// exactly as the analysis does, without factorizing (PRU-028 client).
@@ -153,7 +162,7 @@ pub fn modal_system_with_cancel(
 ) -> Result<crate::modal::ModalSystem, String> {
     let mut assembly = AssemblyCapture {
         only: true,
-        modal: None,
+        ..AssemblyCapture::default()
     };
     let result = run(input, cancel, &mut None, &mut assembly);
     assembly.modal.ok_or_else(|| {
@@ -178,6 +187,13 @@ fn run(
 ) -> AnalysisResult {
     // Second order, stability and state-dependent members (PRU-026).
     if input.settings.nonlinear.is_some() || input.physical.is_some() {
+        if input.settings.dynamic.is_some() {
+            let mut result = empty_result(input);
+            result.status = AnalysisStatus::Refused;
+            result.diagnostics.push(diagnostic(Severity::Error, "dynamic_nonlinear_analysis_present", "A resposta dinâmica por superposição modal é linear e não é combinada com segunda ordem, estados de barra ou não linearidade física.".into()));
+            crate::modal::block(input, &mut result);
+            return result;
+        }
         let mut result = crate::nonlinear::run(input, cancel);
         crate::modal::block(input, &mut result);
         return result;
@@ -192,14 +208,56 @@ fn run(
         crate::modal::block(input, &mut result);
         return result;
     }
-    let outcome = solve(
-        input,
+    if let Some(dynamic) = &input.settings.dynamic
+        && let Err(crate::dynamics::DynamicError::Refused(code, message)) =
+            crate::dynamics::validate(input, dynamic)
+    {
+        diagnostics.push(diagnostic(Severity::Error, code, message));
+        diagnostics.sort_by_key(|d| d.severity);
+        result.diagnostics = diagnostics;
+        result.status = AnalysisStatus::Refused;
+        crate::modal::block(input, &mut result);
+        return result;
+    }
+    // The unit modes are recovered as trailing load cases of a copy of the
+    // input; hash, settings and returned cases are those of the original.
+    let extended = (input.settings.dynamic.is_some() && !assembly.only).then(|| {
+        let mut copy = input.clone();
+        let modes = input
+            .settings
+            .modal
+            .as_ref()
+            .map_or(0, |m| m.modes as usize);
+        assembly.unit_cases = modes + EXTRA_UNIT_CASES;
+        copy.load_cases
+            .extend((0..assembly.unit_cases).map(|_| LoadCase {
+                id: String::new(),
+                loads: Vec::new(),
+            }));
+        copy
+    });
+    let mut outcome = solve(
+        extended.as_ref().unwrap_or(input),
         cancel,
         &mut diagnostics,
         &mut result,
         capture,
         assembly,
     );
+    if outcome == AnalysisStatus::Solved
+        && !assembly.only
+        && let (Some(dynamic), Some(modal)) = (&input.settings.dynamic, &result.modal)
+    {
+        let units = std::mem::take(&mut assembly.units);
+        match crate::dynamics::solve(input, dynamic, modal, units, &result.cases, cancel) {
+            Ok(report) => result.dynamic = Some(report),
+            Err(crate::dynamics::DynamicError::Cancelled) => outcome = AnalysisStatus::Cancelled,
+            Err(crate::dynamics::DynamicError::Refused(code, message)) => {
+                diagnostics.push(diagnostic(Severity::Error, code, message));
+                outcome = AnalysisStatus::Refused;
+            }
+        }
+    }
     result.status = outcome;
     if outcome != AnalysisStatus::Solved {
         result.cases.clear();
@@ -1825,7 +1883,33 @@ fn solve(
     // Load vectors and solution per case.
     let norm_k = kff.norm_inf();
     let mut cases = Vec::new();
+    let real_cases = input.load_cases.len() - assembly.unit_cases;
+    let unit_modes: Vec<Vec<f64>> = match (&modal_system, &result.modal) {
+        (Some(system), Some(report)) if assembly.unit_cases > 0 => {
+            if report.modes.len() > assembly.unit_cases {
+                diagnostics.push(diagnostic(Severity::Error, "dynamic_modes_limit", format!("{} modos devolvidos para completar um autovalor múltiplo, acima dos {} previstos; peça mais modos.", report.modes.len(), assembly.unit_cases)));
+                return AnalysisStatus::Refused;
+            }
+            let vectors: Result<Vec<_>, String> = report
+                .modes
+                .iter()
+                .map(|mode| system.vector(&mode.shape))
+                .collect();
+            match vectors {
+                Ok(vectors) => vectors,
+                Err(e) => {
+                    diagnostics.push(diagnostic(Severity::Error, "dynamic_mode_shape", e));
+                    return AnalysisStatus::IllConditioned;
+                }
+            }
+        }
+        _ => Vec::new(),
+    };
     for (case_index, case) in input.load_cases.iter().enumerate() {
+        let unit = case_index.checked_sub(real_cases);
+        if unit.is_some_and(|k| k >= unit_modes.len()) {
+            break;
+        }
         let mut load = vec![0.0; total + dependent];
         let mut imposed = vec![0.0; prescribed];
         for item in &case.loads {
@@ -1882,7 +1966,9 @@ fn solve(
                 }
             }
         }
-        if let Some(system) = capture.as_mut() {
+        if let Some(k) = unit {
+            rhs = kff.multiply(&unit_modes[k]);
+        } else if let Some(system) = capture.as_mut() {
             system.rhs.push(rhs.clone());
         }
         let mut condensed_work = None;
@@ -1969,7 +2055,7 @@ fn solve(
             let (t, r) = to_global(i, v);
             [t[0], t[1], t[2], r[0], r[1], r[2]]
         };
-        let displacements = (0..model.user_nodes)
+        let displacements: Vec<NodeDisplacement> = (0..model.user_nodes)
             .map(|i| {
                 let v = node_displacement(i);
                 NodeDisplacement {
@@ -2063,6 +2149,14 @@ fn solve(
                 end_forces_local: ends,
                 stations,
             });
+        }
+        if unit.is_some() {
+            assembly.units.push(crate::dynamics::UnitResponse::new(
+                &displacements,
+                &reactions,
+                &members,
+            ));
+            continue;
         }
         // Scale of the equivalent nodal actions (includes self-equilibrated
         // thermal and imposed-strain actions, whose resultant is zero).

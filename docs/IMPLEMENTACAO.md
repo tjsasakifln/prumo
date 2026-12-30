@@ -30,9 +30,16 @@ O planejamento integral permanece nas 250 issues. Esta página identifica o incr
 | PRU-024 | Diafragmas, vínculos multiponto e condensação, com recusa de vínculo não rígido (incremento na branch, issue aberta) | [Matriz PRU-024](evidencias/PRU-024.md) |
 | PRU-025 | Transferência de cargas entre componentes, deduções e livro de balanço (incremento na branch, issue aberta) | [Matriz PRU-025](evidencias/PRU-025.md) |
 | PRU-026 | Segunda ordem geométrica, instabilidade com contagem de Sturm e imperfeições (incremento na branch, issue aberta) | [Matriz PRU-026](evidencias/PRU-026.md) |
-| PRU-027 | Não linearidade física: leis uniaxiais com origem declarada, seções de fibras, barras por fibras e molas, Newton com controle de carga ou de deslocamento, convergência por resíduo, deslocamento e energia, trajetórias sem superposição; integrada sobre a PRU-026 na branch de trabalho, ainda não na principal (incremento na branch, issue aberta) | [Matriz PRU-027](evidencias/PRU-027.md) |
+| PRU-027 | Não linearidade física: leis uniaxiais com origem declarada, seções de fibras, barras por fibras e molas, Newton com controle de carga ou de deslocamento, convergência por resíduo, deslocamento e energia, trajetórias sem superposição; integrada pela PR #265 (issue aberta) | [Matriz PRU-027](evidencias/PRU-027.md) |
 | PRU-028 | Modos próprios, massas com origem declarada, participação modal, Sturm e reconferência no cliente, por serviço, MCP e painel (incremento na branch, issue aberta) | [Matriz PRU-028](evidencias/PRU-028.md) |
-| Demais PRU-021 a PRU-250 | Planejadas ou em incremento nas suas branches | [Roadmap](../ROADMAP.md) |
+| PRU-029 | Espectro de resposta e histórico no tempo sobre os modos, com amortecimento e combinação declarados (incremento na branch, issue aberta) | [Matriz PRU-029](evidencias/PRU-029.md) |
+| PRU-030 | Etapas construtivas com ativação, escoramento, fluência e retração em barras (incremento na branch, issue aberta) | [Matriz PRU-030](evidencias/PRU-030.md) |
+| PRU-031 | Ações com categoria, duração, origem e confirmação nominal, e bloqueio do que falta ou se contradiz (incremento na branch, issue aberta) | [Matriz PRU-031](evidencias/PRU-031.md) |
+| PRU-032 | Combinações com coeficientes referenciados, envelopes com esforços simultâneos e enumeração completa ou otimizada (incremento na branch, issue aberta) | [Matriz PRU-032](evidencias/PRU-032.md) |
+| PRU-033 | Vento estático por zonas e direções, com pressão interna e resultantes conferidas (incremento na branch, issue aberta) | [Matriz PRU-033](evidencias/PRU-033.md) |
+| PRU-034 | Domínio do método estático, resposta longitudinal a rajadas e históricos de túnel (incremento na branch, issue aberta) | [Matriz PRU-034](evidencias/PRU-034.md) |
+| PRU-035 | Ação sísmica estática equivalente e espectral, com regularidade e pendências de ductilidade (incremento na branch, issue aberta) | [Matriz PRU-035](evidencias/PRU-035.md) |
+| Demais PRU-036 a PRU-250 | Planejadas ou em incremento nas suas branches | [Roadmap](../ROADMAP.md) |
 
 O primeiro incremento das PRU-011 a PRU-015 foi integrado pela PR #259. A PR #262 consolidou a base e os aceites das PRU-006 a PRU-010. A [PR #263](https://github.com/tjsasakifln/prumo/pull/263) e o [registro conjunto PRU-011 a PRU-015](evidencias/PRU-011-015.md) distinguem a matriz inicial, as correções e os ensaios da versão revisada. A ordem de aceite segue os estados registrados nas issues.
 

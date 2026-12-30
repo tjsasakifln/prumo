@@ -1252,3 +1252,141 @@ fn modal_panel_drives_nodal_masses_and_iterations_through_the_service() {
     );
     assert!(harness.query_by_label(&line).is_some(), "{line}");
 }
+
+/// PRU-029: o painel modal pede o espectro pelo mesmo serviço e mostra que o
+/// envelope não é simultâneo.
+#[test]
+fn modal_panel_runs_the_dynamic_response_through_the_service() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("dinamica.prumo");
+    let (host, _, _) = cantilever(&path);
+    drop(host);
+    let mut desktop = Desktop::new(path);
+    let origin = json!({"source":"Ensaio","justification":"Valor do teste."});
+    desktop.view.analysis.dynamic = json!({"damping":{"uniform":{"ratio":0.05,"origin":origin}},
+        "spectra":[{"id":"espectro","spectra":[{"direction":"y","points":[[0.0, 2.0],[10.0, 2.0]]}],
+            "modal_combination":"cqc","directional_combination":"srss","origin":origin}]})
+    .to_string();
+    assert!(modal_panel(&mut desktop, true, "Resposta dinâmica"));
+    let report = desktop.view.analysis.report.clone().unwrap();
+    let dynamic = &report["result"]["dynamic"];
+    let modes = report["result"]["modal"]["modes"].as_array().unwrap();
+    // Sa constante: força de cada modo = massa efetiva × 2 m/s².
+    for (m, s) in modes
+        .iter()
+        .zip(dynamic["spectra"][0]["modes"].as_array().unwrap())
+    {
+        let expected = 2.0 * m["effective_mass_kg"][1].as_f64().unwrap();
+        assert!((s["base_shear_n"].as_f64().unwrap() - expected).abs() <= 1e-9 * expected.max(1.0));
+    }
+    assert_eq!(dynamic["spectra"][0]["concurrent"], false);
+}
+
+/// PRU-031 e PRU-032 pelo painel: cadastro, motivo de bloqueio visível,
+/// combinação com o processo real e obsolescência ao retirar uma ação.
+#[test]
+fn design_panel_registers_combines_and_marks_a_changed_basis() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("bases.prumo");
+    let (host, _, _) = cantilever(&path);
+    let project = host.read().unwrap();
+    let member = project.model.analytical_members[0].id;
+    let nodal: Vec<_> = project
+        .model
+        .actions
+        .iter()
+        .map(|a| json!({"nodal_action":{"action_id":a.id}}))
+        .collect();
+    drop(host);
+    let mut desktop = Desktop::new(path);
+    let c = |v: f64| json!({"value":v,"reference":{"norm":"Norma fictícia","edition":"ensaio","item":"tabela 0","condition":"teste","informed_by":"teste"}});
+    let action = |name: &str, status: serde_json::Value, loads: serde_json::Value| {
+        json!({"name":name,"category":"occupancy","variability":"variable","duration":"short",
+        "origin":{"source":"Ensaio","justification":"Teste."},"status":status,"loads":loads})
+    };
+    let confirmed = json!({"confirmed":{"responsible":"Eng. Ensaio"}});
+    let load = json!([{"member_line":{"member_id":member,"start_m":0.0,"end_m":4.0,"start_n_per_m":[0,0,-1000.0],"end_n_per_m":[0,0,-1000.0]}}]);
+    let live = Uuid::new_v4();
+    let apply = |desktop: &mut Desktop, command: serde_json::Value| {
+        desktop.view.design.command = command.to_string();
+        let mut harness = Harness::builder()
+            .with_size(eframe::egui::vec2(1400.0, 4000.0))
+            .build_ui(|ui| desktop.render(ui));
+        harness.get_by_label("Bases de cálculo").click();
+        harness.run();
+        harness.get_by_label("Aplicar às bases de cálculo").click();
+        harness.run();
+        drop(harness);
+        assert!(
+            !desktop.view.is_error,
+            "{} | {}",
+            desktop.view.notice, desktop.view.design.message
+        );
+    };
+    apply(
+        &mut desktop,
+        json!({"operation":"put_action","id":Uuid::new_v4(),"action":action("Nodais", confirmed.clone(), json!(nodal))}),
+    );
+    apply(
+        &mut desktop,
+        json!({"operation":"put_action","id":live,"action":action("Uso", json!({"suggested":{}}), load.clone())}),
+    );
+    apply(
+        &mut desktop,
+        json!({"operation":"put_rule","id":Uuid::new_v4(),"rule":{"name":"soma","kind":"service_rare","permanent_grouping":"together",
+            "permanent":[],"variable":[{"category":"occupancy","leading":[c(1.0)],"companion":[c(0.5)]}]}}),
+    );
+    {
+        let mut harness = Harness::builder()
+            .with_size(eframe::egui::vec2(1400.0, 4000.0))
+            .build_ui(|ui| desktop.render(ui));
+        harness.get_by_label("Bases de cálculo").click();
+        harness.run();
+        assert!(harness.query_by_label("sugestão, não confirmada").is_some());
+        assert!(
+            harness
+                .query_all_by_label_contains("action_not_confirmed")
+                .next()
+                .is_some()
+        );
+    }
+    apply(
+        &mut desktop,
+        json!({"operation":"put_action","id":live,"action":action("Uso", confirmed, load)}),
+    );
+    {
+        let mut harness = Harness::builder()
+            .with_size(eframe::egui::vec2(1400.0, 5000.0))
+            .build_ui(|ui| desktop.render(ui));
+        harness.get_by_label("Bases de cálculo").click();
+        harness.run();
+        assert!(
+            harness
+                .query_by_label("Ações completas para análise.")
+                .is_some()
+        );
+        harness.get_by_label("Executar análise das bases").click();
+        harness.step();
+        let expected = "Análise das bases concluída. Confira hipóteses, coeficientes e limites.";
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while harness.query_by_label(expected).is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            harness.step();
+        }
+        assert!(harness.query_by_label(expected).is_some());
+        harness.get_by_label("Coeficientes de soma").click();
+        harness.run();
+        assert!(
+            harness
+                .query_all_by_label_contains("Norma fictícia ensaio, tabela 0")
+                .next()
+                .is_some()
+        );
+    }
+    assert!(!desktop.view.is_error, "{}", desktop.view.notice);
+    assert!(desktop.view.design.current);
+    let report = desktop.view.design.report.clone().unwrap();
+    assert_eq!(report["engineering_release"], false);
+    apply(&mut desktop, json!({"operation":"remove","id":live}));
+    assert!(!desktop.view.design.current);
+}

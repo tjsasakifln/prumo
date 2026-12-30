@@ -211,6 +211,77 @@ fn modal_schema() -> serde_json::Value {
     }}]})
 }
 
+/// Esquema da resposta dinâmica (PRU-029). O motor confere de novo os limites.
+fn dynamic_schema() -> serde_json::Value {
+    use prumo_solver::MAX_JUSTIFICATION_CHARACTERS;
+    use prumo_solver::dynamics::{
+        MAX_DAMPING_RATIO, MAX_DYNAMIC_REQUESTS, MAX_MONITORED_NODES, MAX_SIGNAL_POINTS,
+    };
+    let object = |properties: serde_json::Value, required: &[&str]| json!({"type":"object","additionalProperties":false,"properties":properties,"required":required});
+    let single = |name: &str, body: serde_json::Value| object(json!({ name: body }), &[name]);
+    let text = json!({"type":"string","minLength":1,"maxLength":MAX_JUSTIFICATION_CHARACTERS});
+    let origin = object(
+        json!({"source":text,"justification":text}),
+        &["source", "justification"],
+    );
+    let id = json!({"type":"string","minLength":1,"maxLength":prumo_solver::MAX_ID_CHARACTERS});
+    let direction = json!({"type":"string","enum":["x","y","z"]});
+    let ratio = json!({"type":"number","minimum":0,"maximum":MAX_DAMPING_RATIO});
+    let positive = json!({"type":"number","exclusiveMinimum":0});
+    let non_negative = json!({"type":"number","minimum":0});
+    let points = |description: &str| {
+        json!({"type":"array","minItems":2,"maxItems":MAX_SIGNAL_POINTS,"description":description,
+        "items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}}})
+    };
+    let damping = json!({"oneOf":[
+        single("uniform", object(json!({"ratio":ratio,"origin":origin}), &["ratio","origin"])),
+        single("per_mode", object(json!({"ratios":{"type":"array","minItems":1,"items":ratio},"origin":origin}), &["ratios","origin"])),
+        single("rayleigh", object(json!({"mass_per_s":non_negative,"stiffness_s":non_negative,"origin":origin}), &["mass_per_s","stiffness_s","origin"]))
+    ],"description":"Amortecimento declarado com fonte; o Prumo não sugere valor. Rayleigh: ξ = α/(2ω) + β·ω/2."});
+    let spectrum = object(
+        json!({"id":id,"origin":origin,
+            "spectra":{"type":"array","minItems":1,"maxItems":3,"items":object(json!({"direction":direction,
+                "points":points("[período em s, pseudoaceleração em m/s²], períodos crescentes; interpolação linear, sem extrapolar.")}), &["direction","points"])},
+            "modal_combination":{"type":"string","enum":["srss","cqc"],
+                "description":"srss é recusado quando há modos próximos (razão de frequências acima de 0,9)."},
+            "directional_combination":{"oneOf":[{"type":"string","const":"srss"},
+                single("percentage", object(json!({"fraction":{"type":"number","minimum":0,"maximum":1}}), &["fraction"]))]}}),
+        &[
+            "id",
+            "origin",
+            "spectra",
+            "modal_combination",
+            "directional_combination",
+        ],
+    );
+    let history = object(
+        json!({"id":id,"origin":origin,
+            "excitation":{"oneOf":[
+                single("base_acceleration", object(json!({"direction":direction}), &["direction"])),
+                single("load_case", object(json!({"case":{"type":"string","const":prumo_app::analysis::ACTIONS_CASE_ID}}), &["case"]))]},
+            "signal":{"oneOf":[
+                single("points", object(json!({"points":points("[tempo em s, valor] a partir de t = 0, sobre múltiplos do passo; zero depois do último.")}), &["points"])),
+                single("harmonic", object(json!({"amplitude":{"type":"number"},"angular_frequency_rad_per_s":positive,"phase_rad":{"type":"number"}}),
+                    &["amplitude","angular_frequency_rad_per_s","phase_rad"]))]},
+            "step_s":positive,"duration_s":positive,
+            "monitor":{"type":"array","maxItems":MAX_MONITORED_NODES,"items":{"type":"string","format":"uuid"},
+                "description":"Nós com o histórico completo devolvido."}}),
+        &[
+            "id",
+            "origin",
+            "excitation",
+            "signal",
+            "step_s",
+            "duration_s",
+            "monitor",
+        ],
+    );
+    json!({"oneOf":[{"type":"null"},object(json!({"damping":damping,
+        "spectra":{"type":"array","maxItems":MAX_DYNAMIC_REQUESTS,"items":spectrum},
+        "histories":{"type":"array","maxItems":MAX_DYNAMIC_REQUESTS,"items":history}}), &["damping"])],
+        "description":"Resposta dinâmica linear por superposição dos modos pedidos em modal, com o critério de participação atendido. O envelope espectral não tem sinal nem simultaneidade; cada extremo do histórico traz os esforços concomitantes."})
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AnalysisArgs {
@@ -239,6 +310,9 @@ struct AnalysisArgs {
     /// Modos próprios, massas e participação modal (PRU-028).
     #[serde(default)]
     modal: Option<prumo_app::ModalOptions>,
+    /// Espectro e histórico no tempo (PRU-029).
+    #[serde(default)]
+    dynamic: Option<prumo_solver::DynamicSettings>,
     /// Ações transferidas aos elementos (PRU-025).
     #[serde(default)]
     loads: Option<prumo_app::loads::LoadModelOptions>,
@@ -273,10 +347,28 @@ impl AnalysisArgs {
                 second_order: self.second_order,
                 member_states: self.member_states,
                 modal: self.modal,
+                dynamic: self.dynamic,
                 loads: self.loads.unwrap_or(defaults.loads),
             },
         )
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WindArgs {
+    wind_id: Uuid,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesignArgs {
+    expected_revision: u64,
+    request: prumo_app::design::DesignRequest,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesignLastArgs {
+    kind: prumo_app::design::DesignKind,
 }
 
 pub(super) enum Operation {
@@ -316,6 +408,10 @@ pub(super) enum Operation {
     NonlinearRun(u64, Box<prumo_app::NonlinearAnalysisOptions>),
     NonlinearLast,
     LoadBalance,
+    DesignBasis,
+    WindPreview(Uuid),
+    DesignRun(u64, Box<prumo_app::design::DesignRequest>),
+    DesignLast(prumo_app::design::DesignKind),
 }
 impl Operation {
     pub(super) fn parse(name: &str, args: Value) -> Option<Result<Self, ErrorData>> {
@@ -391,6 +487,11 @@ impl Operation {
             "prumo.analysis.nonlinear_run" => decode::<NonlinearArgs>(args)
                 .map(|a| Self::NonlinearRun(a.expected_revision, Box::new(a.options))),
             "prumo.analysis.nonlinear_last" => decode::<Empty>(args).map(|_| Self::NonlinearLast),
+            "prumo.design.inspect" => decode::<Empty>(args).map(|_| Self::DesignBasis),
+            "prumo.design.wind" => decode::<WindArgs>(args).map(|a| Self::WindPreview(a.wind_id)),
+            "prumo.design.run" => decode::<DesignArgs>(args)
+                .map(|a| Self::DesignRun(a.expected_revision, Box::new(a.request))),
+            "prumo.design.last" => decode::<DesignLastArgs>(args).map(|a| Self::DesignLast(a.kind)),
             "prumo.analysis.load_balance" => decode::<Empty>(args).map(|_| Self::LoadBalance),
             _ => return None,
         })
@@ -407,6 +508,9 @@ impl Operation {
             | Self::MeshStudyLast
             | Self::NonlinearRun(..)
             | Self::NonlinearLast
+            | Self::WindPreview(_)
+            | Self::DesignRun(..)
+            | Self::DesignLast(_)
             | Self::LoadBalance => AccessScope::Calculation,
             _ => AccessScope::Read,
         }
@@ -477,6 +581,12 @@ impl Operation {
                 serde_json::to_value(service.run_nonlinear_analysis(revision, *options, cancel)?)?
             }
             Self::NonlinearLast => serde_json::to_value(service.last_nonlinear_analysis()?)?,
+            Self::DesignBasis => serde_json::to_value(service.design_basis()?)?,
+            Self::WindPreview(id) => serde_json::to_value(service.wind_preview(id)?)?,
+            Self::DesignRun(revision, request) => {
+                serde_json::to_value(service.run_design(revision, *request, cancel)?)?
+            }
+            Self::DesignLast(kind) => serde_json::to_value(service.last_design(kind)?)?,
             Self::LoadBalance => serde_json::to_value(service.last_load_balance()?)?,
             Self::MeshStudy(revision, options) => {
                 serde_json::to_value(service.run_mesh_study(revision, *options, cancel)?)?
@@ -561,6 +671,13 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
         "vertices_m":{"type":"array","minItems":3,"maxItems":512,"items":point},"expected_normal":point
     }});
     let mut result = vec![
+        definition(
+            "prumo.design.inspect",
+            "Consulta as bases de cálculo gravadas (ações, grupos de simultaneidade, regras de combinação, leis no tempo, etapas construtivas, vento e sismo) e o que ainda impede a análise: valor sugerido sem confirmação, ação sem carga, categoria exigida ausente, peso próprio contado duas vezes ou ação nodal fora das bases. Não calcula.",
+            json!({}),
+            &[],
+            true,
+        ),
         definition(
             "prumo.ifc.inspect",
             "Consulta os conjuntos de referência IFC importados: schema, unidade, georreferência, pavimentos, perdas conhecidas, dados ausentes, elementos por GUID (paginados) e estado das promoções. Referência arquitetônica nunca é modelo analítico validado.",
@@ -772,6 +889,7 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
                 "description":"Subsistemas condensados na solução (superelementos); os nós internos são recuperados após a solução do contorno."},
             "second_order": second_order_schema(),
             "modal": modal_schema(),
+            "dynamic": dynamic_schema(),
             "member_states":{"type":"array","maxItems":prumo_app::MAX_MEMBER_STATES,"items":{"type":"object","additionalProperties":false,
                 "required":["member_id","behavior","justification"],
                 "properties":{
@@ -818,6 +936,27 @@ pub(super) fn tool_catalog(grant: &ProjectGrant) -> Vec<Tool> {
             "Consulta o último resultado de análise não linear desta sessão e se ele ainda corresponde ao modelo, às leis e seções de fibras usadas, às molas, aos apoios e às ações atuais.",
             json!({}),
             &[],
+            true,
+        ));
+        result.push(definition(
+            "prumo.design.wind",
+            "Mostra, sem calcular a estrutura, as pressões de um vento cadastrado por zona, faixa, direção e hipótese de pressão interna, as resultantes de força e momento, as forças por pavimento e a conferência do domínio do método estático.",
+            json!({"wind_id":id}),
+            &["wind_id"],
+            true,
+        ));
+        result.push(definition(
+            "prumo.design.run",
+            "Executa num processo isolado, sobre as bases de cálculo gravadas, um destes pedidos: combinations (regras com coeficientes referenciados, lista auditável de combinações e envelopes com a combinação governante e os esforços concomitantes; com base.second_order cada combinação é resolvida como caso próprio), stages (etapas construtivas com ativação, escoramento, fluência e retração), gust (resposta longitudinal a rajadas), tunnel (históricos de túnel de vento em escala real) ou seismic (método estático equivalente ou espectral, regularidade, torção acidental e deslocamentos). Recusas trazem código e nenhum resultado parcial. Não dimensiona e não libera emissão.",
+            json!({"expected_revision":{"type":"integer","minimum":1},"request":super::design_basis_schema::design_request()}),
+            &["expected_revision", "request"],
+            false,
+        ));
+        result.push(definition(
+            "prumo.design.last",
+            "Consulta o último resultado de um tipo de pedido das bases de cálculo nesta sessão e se ele ainda corresponde ao modelo e às bases atuais.",
+            json!({"kind":{"type":"string","enum":["combinations","stages","gust","tunnel","seismic"]}}),
+            &["kind"],
             true,
         ));
         result.push(definition(

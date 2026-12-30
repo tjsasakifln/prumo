@@ -244,6 +244,7 @@ pub fn source_index_unchecked(
     metadata_extensions.remove(crate::catalogue::CATALOGUE_KEY);
     metadata_extensions.remove(crate::layout::LAYOUT_KEY);
     metadata_extensions.remove(crate::mechanics::MECHANICS_KEY);
+    metadata_extensions.remove(crate::design_basis::DESIGN_BASIS_KEY);
     metadata_extensions.remove(crate::patterns::PATTERNS_KEY);
     metadata_extensions.remove(crate::review::REVIEW_KEY);
     for (id, value) in crate::patterns::active_values(project)? {
@@ -262,6 +263,16 @@ pub fn source_index_unchecked(
     }
     for (id, value) in crate::mechanics::active_values(project)? {
         add(&mut index, SourceKind::MechanicalHypothesis, id, &value)?;
+    }
+    if project
+        .extensions
+        .contains_key(crate::design_basis::DESIGN_BASIS_KEY)
+    {
+        for (id, value) in crate::design_basis::active_values(project)? {
+            add(&mut index, SourceKind::DesignBasis, id, &value)?;
+        }
+        let scope = crate::design_basis::scope_value(project)?;
+        add(&mut index, SourceKind::DesignBasis, project.id, &scope)?;
     }
     for (id, value) in crate::layout::active_values(project)? {
         add(&mut index, SourceKind::Layout, id, &value)?;

@@ -91,6 +91,11 @@ pub struct LinearAnalysisOptions {
     /// análise modal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modal: Option<ModalOptions>,
+    /// Espectro de resposta e histórico no tempo sobre os modos (PRU-029).
+    /// Exige `modal`; os nós acompanhados são os identificadores do modelo e o
+    /// caso de carga aceito é `acoes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic: Option<solver::DynamicSettings>,
     /// Ações transferidas aos elementos (PRU-025). Vazio: só ações nodais.
     #[serde(
         default,
@@ -228,6 +233,7 @@ impl Default for LinearAnalysisOptions {
             second_order: None,
             member_states: Vec::new(),
             modal: None,
+            dynamic: None,
             loads: crate::loads::LoadModelOptions::default(),
         }
     }
@@ -439,6 +445,18 @@ pub(crate) fn translate_base(
     project: &Project,
     options: &LinearAnalysisOptions,
     extra: Vec<crate::loads::ResolvedLoad>,
+    cancel: &AtomicBool,
+) -> Result<Translation, AppError> {
+    translate_with_cases(project, options, extra, None, cancel)
+}
+
+/// `nodal_cases` diz em que caso entra cada ação nodal do modelo (PRU-031);
+/// sem ele todas formam o caso `acoes`.
+pub(crate) fn translate_with_cases(
+    project: &Project,
+    options: &LinearAnalysisOptions,
+    extra: Vec<crate::loads::ResolvedLoad>,
+    nodal_cases: Option<&BTreeMap<Uuid, String>>,
     cancel: &AtomicBool,
 ) -> Result<Translation, AppError> {
     let mut issues = Vec::new();
@@ -768,11 +786,18 @@ pub(crate) fn translate_base(
         sources.insert(key(SourceKind::Action, action.id));
         let (force_n, moment_nm) =
             force_and_couple_in_engineering(project, action).map_err(invalid_input)?;
+        let case = match nodal_cases {
+            None => ACTIONS_CASE_ID,
+            Some(cases) => match cases.get(&action.id) {
+                Some(case) => case.as_str(),
+                None => continue,
+            },
+        };
         let node = action.application_node_id.to_string();
         let p = positions.get(&node).copied().unwrap_or([0.0; 3]);
         let mut record = crate::loads::new_record(
             action.id.to_string(),
-            ACTIONS_CASE_ID,
+            case,
             "acao_nodal",
             action.name.clone(),
             "no",
@@ -813,10 +838,13 @@ pub(crate) fn translate_base(
         nodes,
         members,
         supports,
-        load_cases: vec![solver::LoadCase {
-            id: ACTIONS_CASE_ID.into(),
-            loads: Vec::new(),
-        }],
+        load_cases: match nodal_cases {
+            None => vec![solver::LoadCase {
+                id: ACTIONS_CASE_ID.into(),
+                loads: Vec::new(),
+            }],
+            Some(_) => Vec::new(),
+        },
         settings,
         shells: surface_translation.shells,
         coupling,
@@ -852,6 +880,14 @@ pub(crate) fn translate_base(
         &mut issues,
         cancel,
     )?;
+    if options.dynamic.is_some() && options.modal.is_none() {
+        issues.push(issue(
+            "dynamic_requires_modes",
+            "A resposta dinâmica usa os modos próprios: peça também a análise modal.",
+            &[],
+        ));
+    }
+    input.settings.dynamic = options.dynamic.clone();
     if let Some(modal) = &options.modal {
         let settings = modal_settings(project, modal, &mut issues);
         if modal.material_density {

@@ -119,6 +119,11 @@ pub(super) fn edit_schema() -> Value {
             &["command"],
         ),
         edit(
+            "edit_design_basis",
+            json!({"command":super::design_basis_schema::design_basis_edit()}),
+            &["command"],
+        ),
+        edit(
             "edit_review",
             json!({"command":{"oneOf":[
                 {"type":"object","additionalProperties":false,"required":["operation","id","fingerprint","justification"],"properties":{

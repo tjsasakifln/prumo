@@ -2803,6 +2803,7 @@ version = "0.1.0"
 dependencies = [
  "prumo-components",
  "prumo-domain",
+ "prumo-mechanics",
  "prumo-registry",
  "prumo-solver",
  "prumo-storage",
@@ -2945,6 +2946,7 @@ dependencies = [
  "nalgebra",
  "prumo-app",
  "prumo-domain",
+ "prumo-mechanics",
  "prumo-solver",
  "serde_json",
  "tempfile",

@@ -109,6 +109,7 @@ fn active_values(project: &Project) -> Result<BTreeMap<Uuid, serde_json::Value>,
     values.extend(crate::surfaces::active_values(project)?);
     values.extend(crate::assemblies::active_values(project)?);
     values.extend(crate::mechanics::active_values(project)?);
+    values.extend(crate::design_basis::active_values(project)?);
     values.extend(crate::patterns::active_values(project)?);
     values.extend(crate::review::active_values(project)?);
     values.extend(crate::references::active_values(project)?);
@@ -184,6 +185,9 @@ fn edit_inner(
         }
         ModelEdit::EditMechanics { command } => {
             crate::mechanics::apply(project, command, actor, revision)?;
+        }
+        ModelEdit::EditDesignBasis { command } => {
+            crate::design_basis::apply(project, command, actor, revision)?;
         }
         ModelEdit::EditPatterns { command } => {
             crate::patterns::apply(project, command, actor, revision)?;

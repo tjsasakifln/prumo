@@ -817,7 +817,7 @@ fn local_to_world(frame: &surfaces::SurfaceFrame, p: V2) -> V3 {
     add(add(o, scale(frame.u, p[0])), scale(frame.v, p[1]))
 }
 
-fn world_to_local(frame: &surfaces::SurfaceFrame, p: V3) -> (V2, f64) {
+pub(crate) fn world_to_local(frame: &surfaces::SurfaceFrame, p: V3) -> (V2, f64) {
     let d = sub(p, frame.origin_m.as_array());
     ([dot(d, frame.u), dot(d, frame.v)], dot(d, frame.normal()))
 }

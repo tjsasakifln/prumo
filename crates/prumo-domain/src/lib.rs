@@ -13,6 +13,7 @@ pub mod canonical;
 pub mod catalogue;
 pub mod components;
 pub mod dependencies;
+pub mod design_basis;
 pub mod framing;
 pub mod geometry;
 pub mod identity;
@@ -411,6 +412,7 @@ impl Project {
         surfaces::register_ids(self, &mut all_ids)?;
         assemblies::register_ids(self, &mut all_ids)?;
         mechanics::register_ids(self, &mut all_ids)?;
+        design_basis::register_ids(self, &mut all_ids)?;
         patterns::register_ids(self, &mut all_ids)?;
         review::register_ids(self, &mut all_ids)?;
         references::register_ids(self, &mut all_ids)?;
@@ -422,6 +424,7 @@ impl Project {
         surfaces::validate_project(self)?;
         assemblies::validate_project(self)?;
         mechanics::validate_project(self)?;
+        design_basis::validate_project(self)?;
         patterns::validate_project(self)?;
         review::validate_project(self)?;
         references::validate_project(self)?;

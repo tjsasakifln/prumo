@@ -29,6 +29,8 @@ mod analysis_tests;
 mod authoring_tests;
 #[path = "stdio/coupling.rs"]
 mod coupling_tests;
+#[path = "stdio/design.rs"]
+mod design_tests;
 #[path = "stdio/ifc.rs"]
 mod ifc_tests;
 #[path = "stdio/loads.rs"]
@@ -143,6 +145,7 @@ fn assert_default_tool_catalog(value: &Value, writable: bool) {
         "prumo.catalogue.read",
         "prumo.components.list",
         "prumo.components.qualify",
+        "prumo.design.inspect",
         "prumo.geometry.audit",
         "prumo.geometry.face",
         "prumo.model.history",

@@ -91,6 +91,60 @@
     "member_end_moment": 0.05
    },
    "rationale": "Mesma malha e mesmo tipo de elemento (MITC4), com tratamentos próprios de membrana, giro no plano e carga; a tolerância cobre essa diferença de formulação, não a de discretização."
+  },
+  "modal-nodal-mass": {
+   "engines": [
+    "opensees"
+   ],
+   "tolerances": {
+    "frequency": 1e-06,
+    "effective_mass": 1e-06
+   },
+   "rationale": "Só massas nodais: a mesma matriz de rigidez e de massa nos dois motores."
+  },
+  "modal-consistent": {
+   "engines": [
+    "opensees"
+   ],
+   "tolerances": {
+    "frequency": 1e-06,
+    "effective_mass": 1e-06
+   },
+   "rationale": "Massa consistente de Hermite com quatro trechos por barra nos dois motores; seção circular, em que J é a inércia polar."
+  },
+  "second-order-p-delta": {
+   "engines": [
+    "opensees"
+   ],
+   "tolerances": {
+    "translation": 0.005,
+    "rotation": 0.005,
+    "reaction_force": 0.005,
+    "reaction_moment": 0.005
+   },
+   "rationale": "Formulações geométricas diferentes (matriz geométrica consistente e P-Delta de corda) com 16 trechos por barra; a tolerância cobre a diferença de discretização."
+  },
+  "second-order-corotational": {
+   "engines": [
+    "opensees"
+   ],
+   "tolerances": {
+    "translation": 0.005,
+    "rotation": 0.005,
+    "reaction_force": 0.005,
+    "reaction_moment": 0.005
+   },
+   "rationale": "Corrotacionais independentes com 16 trechos por barra e deslocamentos da ordem de um centésimo da altura ou maiores."
+  },
+  "history-base": {
+   "engines": [
+    "opensees"
+   ],
+   "tolerances": {
+    "history_displacement": 0.001,
+    "history_base_force": 0.002
+   },
+   "rationale": "Integração direta de Newmark com aceleração média (erro de ordem 2 no tempo) no OpenSees contra superposição de todos os modos com integração exata; a tolerância cobre o alongamento de período do Newmark."
   }
  }
 }

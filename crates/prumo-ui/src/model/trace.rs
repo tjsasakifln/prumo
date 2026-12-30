@@ -93,6 +93,10 @@ impl TraceView {
                         ui.label(format!("Tolerâncias: força {:.1e}, deslocamento {:.1e}, energia {:.1e}. {}",summary.force_tolerance,summary.displacement_tolerance,summary.energy_tolerance,if summary.path_dependent {"Depende do caminho de carga."} else {"Sem dependência de caminho."}));
                         ui.small(format!("Hipóteses SHA-256 {} | resultado SHA-256 {}. Sem dimensionamento nem liberação de engenharia.",summary.hypotheses_sha256,summary.result_sha256));
                     }
+                    InspectionPayload::DesignBasisRun(summary)=>{
+                        ui.label(format!("Bases de cálculo ({}): {} | {} itens | motor {}",summary.run,summary.status,summary.items,summary.engine_version));
+                        ui.small(format!("Resultado SHA-256 {}. Não libera dimensionamento nem emissão.",summary.result_sha256));
+                    }
                     InspectionPayload::ExternalEvidence {artifact_sha256,media_type}=>{ui.label(format!("Referência externa: {media_type}, SHA-256 {artifact_sha256}"));}
                 }
                 ui.small(format!("Produtor: {} | entrada da revisão {} | resultado {}",result.producer,result.input_revision,result.id));

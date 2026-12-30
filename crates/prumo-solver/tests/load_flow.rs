@@ -224,3 +224,102 @@ fn rectangular_plate_centre_agrees_with_the_navier_series() {
     assert!((fx - mx).abs() <= NAVIER_MOMENT_TOLERANCE * mx);
     assert!((fy - my).abs() <= NAVIER_MOMENT_TOLERANCE * my);
 }
+
+/// Regressão: com a barra subdividida (opção modal), a ponta livre soma zero e
+/// a conferência comparava arredondamento com arredondamento: 32 trechos
+/// bastavam para recusar uma resposta correta. A adulteração de 1 N na mesma
+/// barra continua recusada.
+#[test]
+fn subdivided_bar_with_a_free_end_is_accepted_and_tampering_is_not() {
+    use SupportCondition::Fixed as F;
+    let origin = ValueOrigin {
+        source: "ensaio".into(),
+        justification: "ensaio".into(),
+    };
+    for segments in [2, 32, 200] {
+        let mut input = plate(1.0, 1.0, 1, 1);
+        input.shells.clear();
+        input.nodes = vec![
+            Node {
+                id: "a".into(),
+                position_m: [0.0; 3],
+            },
+            Node {
+                id: "b".into(),
+                position_m: [4.0, 0.0, 0.0],
+            },
+        ];
+        input.supports = vec![Support {
+            node: "a".into(),
+            axes: None,
+            conditions: [F; 6],
+        }];
+        input.members = vec![Member {
+            id: "m".into(),
+            start_node: "a".into(),
+            end_node: "b".into(),
+            local_y: [0.0, 1.0, 0.0],
+            behavior: MemberBehavior::Frame,
+            formulation: Formulation::EulerBernoulli,
+            formulation_justification: None,
+            torsion: TorsionModel::SaintVenant,
+            material: MaterialProperties {
+                elastic_modulus_pa: 200.0e9,
+                shear_modulus_pa: 77.0e9,
+                thermal_expansion_per_k: None,
+            },
+            section: SectionDefinition::Constant {
+                properties: SectionProperties {
+                    area_m2: 0.08,
+                    iy_m4: 1.0667e-3,
+                    iz_m4: 2.6667e-4,
+                    torsion_j_m4: 7.0e-4,
+                    shear_area_y_m2: None,
+                    shear_area_z_m2: None,
+                    depth_y_m: None,
+                    depth_z_m: None,
+                },
+            },
+            releases: [[EndCondition::Continuous; 6]; 2],
+            offsets_m: [[0.0; 3]; 2],
+        }];
+        let q = [0.0, 0.0, -6.0e3];
+        input.load_cases[0].loads = vec![Load::Distributed {
+            member: "m".into(),
+            frame: LoadFrame::Global,
+            start_n_per_m: q,
+            end_n_per_m: q,
+        }];
+        input.settings.modal = Some(ModalSettings {
+            modes: 1,
+            mass_matrix: MassMatrixKind::Consistent,
+            segments_per_member: segments,
+            max_iterations: 200,
+            participation: ParticipationCriterion {
+                directions: vec![Direction::Y],
+                minimum_ratio: 0.1,
+                origin: origin.clone(),
+            },
+            mass: MassModel {
+                density: vec![DensityMass {
+                    id: "d".into(),
+                    target: MassTarget::Member("m".into()),
+                    density_kg_per_m3: 7850.0,
+                    origin: origin.clone(),
+                }],
+                ..MassModel::default()
+            },
+        });
+        let result = analyse(&input);
+        assert!(result.solved(), "{:#?}", result.diagnostics);
+        load_flow::recheck_load_flow(&input, &result).unwrap();
+        for end in 0..2 {
+            let mut tampered = result.clone();
+            tampered.cases[0].members[0].end_forces_local[end][2] += 1.0;
+            assert!(
+                load_flow::recheck_load_flow(&input, &tampered).is_err(),
+                "{segments} trechos, extremidade {end}"
+            );
+        }
+    }
+}

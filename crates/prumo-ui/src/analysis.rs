@@ -29,6 +29,8 @@ pub struct AnalysisRequest {
     pub second_order: Option<SecondOrderRequest>,
     /// Análise modal (PRU-028); `None` = sem modos.
     pub modal: Option<ModalRequest>,
+    /// Resposta dinâmica (contrato `DynamicSettings` do serviço, PRU-029).
+    pub dynamic: Option<Value>,
     /// Ações transferidas (contrato `LoadModelOptions` do serviço, PRU-025).
     pub loads: Value,
 }
@@ -155,6 +157,8 @@ pub struct AnalysisPanel {
     pub modal_actions_justification: String,
     pub modal_excludes_self_weight: bool,
     pub modal_iterations: String,
+    /// Espectros e históricos em JSON; vazio não calcula resposta dinâmica.
+    pub dynamic: String,
     /// Massas nodais: "nó: kg; nó: kg".
     pub modal_nodal: String,
     pub modal_nodal_source: String,
@@ -273,6 +277,7 @@ impl AnalysisPanel {
             }
             let second_order = self.second_order_controls(ui);
             let modal = self.modal_controls(ui, project);
+            let dynamic = self.dynamic_controls(ui);
             if !self.message.is_empty() {
                 ui.colored_label(Color32::LIGHT_RED, &self.message);
             }
@@ -284,8 +289,8 @@ impl AnalysisPanel {
                         actions.push(UiAction::CancelAnalysis);
                     }
                 });
-            } else if let (Ok(mesh_size_m), Ok(second_order), Ok(modal), Ok(loads)) =
-                (mesh_size_m, second_order, modal, loads)
+            } else if let (Ok(mesh_size_m), Ok(second_order), Ok(modal), Ok(dynamic), Ok(loads)) =
+                (mesh_size_m, second_order, modal, dynamic, loads)
             {
                 let justification = self.justification.trim();
                 let request = |mesh_study, condensed_nodes: Vec<uuid::Uuid>| AnalysisRequest {
@@ -297,6 +302,7 @@ impl AnalysisPanel {
                     mesh_study,
                     second_order: second_order.clone(),
                     modal: modal.clone(),
+                    dynamic: dynamic.clone(),
                     condensed_nodes,
                     section_connection: self.section_connection,
                     loads: loads.clone(),
@@ -495,6 +501,7 @@ impl AnalysisPanel {
             show_shells(ui, report, result);
             show_second_order(ui, project, result);
             show_modal(ui, project, result);
+            show_dynamic(ui, result);
             show_ledger(ui, project, &report["load_balance"], self.current);
             ui.collapsing("Diagnósticos do motor", |ui| {
                 for diagnostic in result["diagnostics"].as_array().into_iter().flatten() {
@@ -603,6 +610,33 @@ impl AnalysisPanel {
 }
 
 impl AnalysisPanel {
+    /// Espectros e históricos no mesmo JSON do MCP; só com a análise modal.
+    fn dynamic_controls(&mut self, ui: &mut egui::Ui) -> Result<Option<Value>, ()> {
+        if !self.modal {
+            return Ok(None);
+        }
+        let label = ui.label("Resposta dinâmica (JSON de `dynamic`: damping, spectra, histories; vazio não calcula):");
+        ui.add(
+            egui::TextEdit::multiline(&mut self.dynamic)
+                .desired_rows(2)
+                .code_editor(),
+        )
+        .labelled_by(label.id);
+        if self.dynamic.trim().is_empty() {
+            return Ok(None);
+        }
+        match serde_json::from_str::<Value>(&self.dynamic) {
+            Ok(value) if value.is_object() => Ok(Some(value)),
+            _ => {
+                ui.colored_label(
+                    Color32::LIGHT_RED,
+                    "Resposta dinâmica inválida: informe um objeto JSON com amortecimento, espectros ou históricos e a origem de cada um.",
+                );
+                Err(())
+            }
+        }
+    }
+
     /// Controles da análise modal; `Err` quando um texto é inválido.
     fn modal_controls(
         &mut self,
@@ -792,6 +826,77 @@ fn plain(text: &str) -> String {
         .replace('⁻', "^-")
         .replace('‖', "|")
         .replace('\u{304}', "")
+}
+
+/// Espectros (sem sinal nem simultaneidade) e históricos (extremos com o
+/// instante) sobre os modos (PRU-029).
+fn show_dynamic(ui: &mut egui::Ui, result: &Value) {
+    let report = &result["dynamic"];
+    if !report.is_object() {
+        return;
+    }
+    let number = |v: &Value| v.as_f64().unwrap_or(f64::NAN);
+    ui.label(RichText::new("Resposta dinâmica").strong());
+    ui.small(report["method"].as_str().unwrap_or(""));
+    ui.label(format!(
+        "{} modos; massa omitida em X, Y, Z: {:.4}, {:.4}, {:.4}",
+        report["modes_used"],
+        number(&report["omitted_mass_ratio"][0]),
+        number(&report["omitted_mass_ratio"][1]),
+        number(&report["omitted_mass_ratio"][2]),
+    ));
+    for s in report["spectra"].as_array().into_iter().flatten() {
+        ui.label(format!(
+            "Espectro {}: força na base ({:.4e}; {:.4e}; {:.4e}) N. Envelope sem sinal e não simultâneo.",
+            s["id"].as_str().unwrap_or(""),
+            number(&s["base_force_n"][0]),
+            number(&s["base_force_n"][1]),
+            number(&s["base_force_n"][2]),
+        ));
+        for m in s["modes"].as_array().into_iter().flatten() {
+            ui.small(format!(
+                "Modo {} em {}: T = {:.4} s, ξ = {:.4}, Sa = {:.4} m/s², força {:.4e} N",
+                m["mode"],
+                m["direction"].as_str().unwrap_or(""),
+                number(&m["period_s"]),
+                number(&m["damping_ratio"]),
+                number(&m["pseudo_acceleration_m_per_s2"]),
+                number(&m["base_shear_n"]),
+            ));
+        }
+    }
+    for h in report["histories"].as_array().into_iter().flatten() {
+        ui.label(format!(
+            "Histórico {}: {} passos de {:.5} s",
+            h["id"].as_str().unwrap_or(""),
+            h["steps"],
+            number(&h["step_s"]),
+        ));
+        for (k, axis) in ["X", "Y", "Z"].iter().enumerate() {
+            let f = &h["base_force"][k];
+            ui.small(format!(
+                "Maior força na base em {axis}: {:.4e} N em t = {:.4} s",
+                number(&f["value"]),
+                number(&f["time_s"]),
+            ));
+        }
+        for n in h["nodes"].as_array().into_iter().flatten().take(20) {
+            let range = |k: usize| {
+                format!(
+                    "{:.4e} a {:.4e}",
+                    number(&n["minimum"][k]["value"]),
+                    number(&n["maximum"][k]["value"])
+                )
+            };
+            ui.small(format!(
+                "Nó {}: ux {} m, uy {} m, uz {} m",
+                n["node"].as_str().unwrap_or(""),
+                range(0),
+                range(1),
+                range(2),
+            ));
+        }
+    }
 }
 
 /// Relatório modal: massas declaradas por origem, frequências, períodos,
