@@ -29,6 +29,9 @@ pub const NODE_BALANCE_TOLERANCE: f64 = 1.0e-6;
 /// arredondamento. Com a tolerância acima, o resíduo absoluto admitido num
 /// nó descarregado é 1e-12 da maior força nodal do modelo.
 pub const NODE_BALANCE_FLOOR: f64 = 1.0e-6;
+/// Arredondamento admitido na recuperação dos esforços de extremidade de uma
+/// barra subdividida, em unidades de ε·max|K|·max|u| do trecho de extremidade.
+const ROUNDING_UNITS: f64 = 16.0;
 /// Concordância exigida entre os esforços de extremidade declarados pelo
 /// processo isolado e os recalculados no cliente (relativa ao maior valor).
 pub const MEMBER_FORCE_TOLERANCE: f64 = 1.0e-9;
@@ -312,6 +315,7 @@ fn flow_and_member_check(input: &AnalysisInput, result: &AnalysisResult) -> Resu
         let mut element_flows = Vec::new();
         let mut on_node = vec![[Vector3::zeros(); 2]; user];
         let mut gross = vec![[0.0_f64; 2]; user];
+        let mut hidden = vec![[0.0_f64; 2]; user];
         let mut apply = |nodes: &[usize],
                          forces: &DVector<f64>,
                          fixed: &DVector<f64>,
@@ -414,6 +418,22 @@ fn flow_and_member_check(input: &AnalysisInput, result: &AnalysisResult) -> Resu
                     forces.rows_mut(6 * end + 3, 3).copy_from(&m);
                 }
                 let (list, _, _) = apply(&ends, &forces, &DVector::zeros(12), false);
+                // The declared end forces are already the difference of the
+                // terms that a single-segment bar adds to the scale one by
+                // one: the span loads and K·u of the end segments. Without
+                // them a free end, whose total is zero, compares rounding
+                // with rounding.
+                let moved = ends
+                    .iter()
+                    .flat_map(|n| disp[*n])
+                    .fold(0.0_f64, |m, v| m.max(v.abs()));
+                for (node, segment) in ends.iter().zip([first, last]) {
+                    let rounding =
+                        ROUNDING_UNITS * f64::EPSILON * segment.stiffness().amax() * moved
+                            / NODE_BALANCE_TOLERANCE;
+                    hidden[*node][0] += rounding;
+                    hidden[*node][1] += rounding;
+                }
                 let mut af = Vector3::zeros();
                 let mut am = Vector3::zeros();
                 for s in &mm.segments {
@@ -421,6 +441,10 @@ fn flow_and_member_check(input: &AnalysisInput, result: &AnalysisResult) -> Resu
                     let fixed = seg.fixed_end_forces(c);
                     for (k, n) in seg.nodes().iter().enumerate() {
                         let ff = -slice3(&fixed, 6 * k);
+                        for node in &ends {
+                            hidden[*node][0] += ff.norm();
+                            hidden[*node][1] += slice3(&fixed, 6 * k + 3).norm();
+                        }
                         af += ff;
                         am += (model.positions[*n] - reference).cross(&ff)
                             - slice3(&fixed, 6 * k + 3);
@@ -479,8 +503,8 @@ fn flow_and_member_check(input: &AnalysisInput, result: &AnalysisResult) -> Resu
         let totals: Vec<[f64; 2]> = (0..user)
             .map(|i| {
                 [
-                    gross[i][0] + nodal[i][0].norm() + reaction[i][0].norm(),
-                    gross[i][1] + nodal[i][1].norm() + reaction[i][1].norm(),
+                    gross[i][0] + hidden[i][0] + nodal[i][0].norm() + reaction[i][0].norm(),
+                    gross[i][1] + hidden[i][1] + nodal[i][1].norm() + reaction[i][1].norm(),
                 ]
             })
             .collect();

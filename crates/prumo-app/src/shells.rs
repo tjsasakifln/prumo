@@ -1184,7 +1184,7 @@ impl ProjectService {
             report.translation_issues.push(issue("invalid_mesh_options", format!("O estudo usa os níveis n, n+1 e n+2; o nível de partida deve ser no máximo {}.", MAX_REFINEMENT_LEVEL - 2), &[]));
             return Ok(report);
         }
-        if options.modal.is_some() {
+        if options.modal.is_some() || options.dynamic.is_some() {
             report.translation_issues.push(issue("modal_mesh_study_not_supported", "O estudo de malha compara grandezas estáticas; a convergência dos modos é estudada pela opção modal com subelementos por barra e níveis de refinamento em análises separadas.", &[]));
             return Ok(report);
         }

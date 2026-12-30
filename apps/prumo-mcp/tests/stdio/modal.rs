@@ -426,3 +426,103 @@ async fn self_mass_is_the_deducted_self_weight_of_the_load_ledger() {
     );
     client.cancel().await.unwrap();
 }
+
+/// PRU-029: espectro e histórico pelo processo MCP, com a carga nodal do
+/// modelo, contra valores à mão e o mesmo serviço da interface.
+#[tokio::test]
+async fn dynamic_response_through_mcp_matches_hand_values_and_the_ui_service() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("dinamica.prumo");
+    let (host, _, tip) = cantilever(&path);
+    let revision = host.read().unwrap().revision;
+    let client = sdk_options(&path, &["--scopes", "read,calculation"], false).await;
+    let sa = 2.0;
+    let period = 2.0 * PI_2 / omega(ei_strong());
+    let step = 1.0e-4;
+    let steps = (1.5 * period / step).ceil();
+    let duration = steps * step;
+    let dynamic = json!({"damping":{"uniform":{"ratio":0.0,"origin":origin("Ensaio")}},
+        "spectra":[{"id":"plano","origin":origin("Curva do ensaio"),
+            "spectra":[{"direction":"z","points":[[0,sa],[5,sa]]}],
+            "modal_combination":"cqc","directional_combination":"srss"}],
+        "histories":[{"id":"degrau","origin":origin("Degrau do ensaio"),
+            "excitation":{"load_case":{"case":"acoes"}},
+            "signal":{"points":{"points":[[0,1],[duration,1]]}},
+            "step_s":step,"duration_s":duration,"monitor":[tip]}]});
+    let report = call(
+        &client,
+        "prumo.analysis.run",
+        json!({"expected_revision":revision,"modal":modal(json!({"segments_per_member":32})),"dynamic":dynamic}),
+    )
+    .await;
+    assert_eq!(report["status"], "solved", "{report}");
+    let result = &report["result"];
+    let answer = &result["dynamic"];
+    let spectrum = &answer["spectra"][0];
+    assert_eq!(spectrum["concurrent"], false);
+    // Massa efetiva do primeiro modo do balanço: 0,6131·ρAL. A massa do
+    // trecho junto ao engaste, em graus restringidos, não participa: com 16
+    // trechos o desvio é 1,4e-4 e com 32 fica abaixo da tolerância.
+    let shear = spectrum["modes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["base_shear_n"].as_f64().unwrap())
+        .fold(0.0, f64::max);
+    let expected = 0.613_076 * RHO * AREA * L * sa;
+    assert!(
+        (shear - expected).abs() <= 1.0e-4 * expected,
+        "{shear} {expected}"
+    );
+    // Degrau sem amortecimento: o modo dominante dobra e os omitidos entram
+    // estáticos; o pico fica entre 1,9 e 2 vezes o deslocamento estático.
+    let find = |list: &Value, key: &str| {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d[key] == tip.to_string())
+            .unwrap()
+            .clone()
+    };
+    let still = find(&result["cases"][0]["displacements"], "node")["translation_m"][2]
+        .as_f64()
+        .unwrap();
+    let history = &answer["histories"][0];
+    assert_eq!(history["static_correction"], true);
+    let peak = find(&history["nodes"], "node")["minimum"][2]["value"]
+        .as_f64()
+        .unwrap();
+    let ratio = peak / still;
+    assert!((1.9..=2.0).contains(&ratio), "{ratio}");
+    let options: prumo_app::LinearAnalysisOptions = serde_json::from_value(json!({
+        "formulation":"euler_bernoulli","modal":modal(json!({"segments_per_member":32})),"dynamic":dynamic}))
+    .unwrap();
+    let direct = calculation(&path)
+        .run_linear_analysis(
+            host.read().unwrap().revision,
+            options,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(direct.result.unwrap().dynamic).unwrap(),
+        *answer
+    );
+    // Sem modos, a resposta dinâmica é recusada antes do cálculo.
+    let revision = host.read().unwrap().revision;
+    let refused = call(
+        &client,
+        "prumo.analysis.run",
+        json!({"expected_revision":revision,"dynamic":dynamic}),
+    )
+    .await;
+    assert_eq!(refused["status"], "refused_by_translation");
+    assert!(
+        refused["translation_issues"]
+            .to_string()
+            .contains("dynamic_requires_modes")
+    );
+    client.cancel().await.unwrap();
+}
+
+const PI_2: f64 = std::f64::consts::PI;

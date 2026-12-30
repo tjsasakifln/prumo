@@ -91,6 +91,11 @@ pub struct LinearAnalysisOptions {
     /// análise modal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modal: Option<ModalOptions>,
+    /// Espectro de resposta e histórico no tempo sobre os modos (PRU-029).
+    /// Exige `modal`; os nós acompanhados são os identificadores do modelo e o
+    /// caso de carga aceito é `acoes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic: Option<solver::DynamicSettings>,
     /// Ações transferidas aos elementos (PRU-025). Vazio: só ações nodais.
     #[serde(
         default,
@@ -228,6 +233,7 @@ impl Default for LinearAnalysisOptions {
             second_order: None,
             member_states: Vec::new(),
             modal: None,
+            dynamic: None,
             loads: crate::loads::LoadModelOptions::default(),
         }
     }
@@ -852,6 +858,14 @@ pub(crate) fn translate_base(
         &mut issues,
         cancel,
     )?;
+    if options.dynamic.is_some() && options.modal.is_none() {
+        issues.push(issue(
+            "dynamic_requires_modes",
+            "A resposta dinâmica usa os modos próprios: peça também a análise modal.",
+            &[],
+        ));
+    }
+    input.settings.dynamic = options.dynamic.clone();
     if let Some(modal) = &options.modal {
         let settings = modal_settings(project, modal, &mut issues);
         if modal.material_density {

@@ -242,6 +242,53 @@ fn corotational_portal_matches_opensees() {
     compare("second-order-corotational");
 }
 
+/// Superposição de todos os modos contra integração direta de Newmark.
+#[test]
+fn base_motion_history_of_the_portal_matches_opensees() {
+    let name = "history-base";
+    let tolerances = json("protocol.json")["cases"][name]["tolerances"].clone();
+    let reference = json(&format!("{name}.opensees.json"));
+    let every = reference["every"].as_f64().unwrap() as usize;
+    let result = solve(name);
+    let report = &result.dynamic.as_ref().unwrap().histories[0];
+    let rows = |v: &Value| -> Vec<Vec<f64>> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                r.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.as_f64().unwrap())
+                    .collect()
+            })
+            .collect()
+    };
+    let (mut worst, mut scale) = (0.0_f64, 0.0_f64);
+    for node in &report.monitored {
+        let expected = rows(&reference["displacement"][&node.node]);
+        assert_eq!(expected.len(), report.steps / every + 1);
+        for (k, row) in expected.iter().enumerate() {
+            for (a, b) in node.displacement[k * every].iter().zip(row) {
+                worst = worst.max((a - b).abs());
+                scale = scale.max(b.abs());
+            }
+        }
+    }
+    // A referência é amostrada a cada `every` passos; o extremo do Prumo é o
+    // de todos os passos, logo nunca menor.
+    let base = rows(&reference["base_force"])
+        .iter()
+        .fold(0.0_f64, |m, r| m.max(r[0].abs()));
+    let ours = report.base_force[0].value.abs();
+    println!(
+        "{name} deslocamento {:.3e} força na base {ours} {base}",
+        worst / scale
+    );
+    assert!(worst / scale <= tolerances["history_displacement"].as_f64().unwrap());
+    assert!(ours >= base * (1.0 - tolerances["history_base_force"].as_f64().unwrap()));
+}
+
 /// O protocolo cobre todos os arquivos de entrada e nenhum caso sem motor.
 #[test]
 fn protocol_lists_every_versioned_model() {

@@ -480,3 +480,59 @@ fn damping_reduces_the_response_and_rayleigh_ratios_follow_the_formula() {
         assert!((ratio - (alpha / (2.0 * w) + beta * w / 2.0)).abs() < 1e-9);
     }
 }
+
+/// O cliente refaz espectro e histórico a partir das respostas unitárias, e
+/// confere estas contra as formas modais e a inércia.
+#[test]
+fn altered_answers_are_refused_by_the_client() {
+    let step = 2.0 * PI / omega(2.0 * INERTIA) / 20.0;
+    let signal = Signal::Points {
+        points: vec![[0.0, 1.0], [step, 1.0]],
+    };
+    let mut settings = one(
+        uniform(0.05),
+        history(load_case(), signal, step, 30.0 * step),
+    );
+    settings.spectra = spectrum(
+        vec![curve(Direction::X, &[[0.0, 1.0], [10.0, 1.0]])],
+        ModalCombination::Cqc,
+        DirectionalCombination::Srss,
+    )
+    .spectra;
+    let data = with(mast(2.0 * INERTIA), settings);
+    let honest = analyse(&data);
+    let check = |result: &AnalysisResult| {
+        recheck(&data, result, &std::sync::atomic::AtomicBool::new(false))
+    };
+    check(&honest).unwrap();
+    type Change = fn(&mut DynamicReport);
+    let changes: [(&str, Change); 7] = [
+        ("envelope", |r| {
+            r.spectra[0].envelope.displacements[1][0] *= 0.99
+        }),
+        ("cortante", |r| r.spectra[0].modes[0].base_shear_n *= 0.99),
+        ("instante", |r| {
+            r.histories[0].nodes[1].maximum[0].time_s += 0.01
+        }),
+        ("amostra", |r| {
+            r.histories[0].monitored[0].displacement[7][0] *= 1.01
+        }),
+        ("concomitante", |r| {
+            r.histories[0].members[4].concurrent[0][4] += 50.0
+        }),
+        ("reação unitária", |r| {
+            r.unit_responses[0].reactions[0][0] *= 0.9
+        }),
+        ("forma unitária", |r| {
+            r.unit_responses[0].displacements[1][0] *= 1.001
+        }),
+    ];
+    for (name, change) in changes {
+        let mut altered = honest.clone();
+        change(altered.dynamic.as_mut().unwrap());
+        assert!(check(&altered).is_err(), "{name}");
+    }
+    let mut missing = honest.clone();
+    missing.dynamic = None;
+    assert!(check(&missing).is_err());
+}

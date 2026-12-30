@@ -185,9 +185,9 @@ pub fn check_options(options: &NonlinearAnalysisOptions) -> Result<(), AppError>
     }
     // Análise modal (PRU-028): parte da rigidez elástica linear e não se
     // combina com nenhuma análise não linear.
-    if options.base.modal.is_some() {
+    if options.base.modal.is_some() || options.base.dynamic.is_some() {
         return refuse(
-            "modal_nonlinear_analysis_present: a análise modal parte da rigidez elástica linear e não é combinada com a análise não linear física; retire `base.modal` e peça os modos na análise linear.".into(),
+            "modal_nonlinear_analysis_present: a análise modal parte da rigidez elástica linear e não é combinada com a análise não linear física; retire `base.modal` e `base.dynamic` e peça os modos e a resposta dinâmica na análise linear.".into(),
         );
     }
     // Ações transferidas da PRU-025 (peso próprio, cargas de área, linha,
