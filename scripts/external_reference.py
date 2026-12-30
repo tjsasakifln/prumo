@@ -1,10 +1,11 @@
-"""Referência numérica externa das PRU-021, PRU-022, PRU-023 e PRU-025.
+"""Referência numérica externa das PRU-021, PRU-022, PRU-023, PRU-025, PRU-026 e PRU-028.
 
 Ferramenta de manutenção, fora do runtime do produto (REQ-15). Escreve modelos no
 contrato JSON público `AnalysisInput` e os resolve com motores de terceiros que
 não compartilham código com o Prumo:
 
-- OpenSees (openseespy 3.8.0.0), pórticos, treliças, molas e cascas;
+- OpenSees (openseespy 3.8.0.0), pórticos, treliças, molas, cascas, modos próprios
+  e segunda ordem geométrica;
 - PyNite (PyNiteFEA 3.4.0, MIT), pórticos Euler-Bernoulli, como segunda opinião.
 
 Nenhum dos dois é distribuído nem ligado ao produto: só números de saída entram
@@ -254,6 +255,87 @@ def floor(step, lateral):
     return model("Pavimento em L com abertura", p, m, supports, loads, shells)
 
 
+def shaft(d):
+    """Seção circular: J = Iy + Iz, a mesma inércia polar de massa nos dois motores."""
+    a, i = math.pi * d**2 / 4, math.pi * d**4 / 64
+    return {
+        "area_m2": a,
+        "iy_m4": i,
+        "iz_m4": i,
+        "torsion_j_m4": 2 * i,
+        "shear_area_y_m2": None,
+        "shear_area_z_m2": None,
+        "depth_y_m": d,
+        "depth_z_m": d,
+    }
+
+
+def portal(section):
+    """Pórtico espacial de um pavimento, planta em trapézio, sem simetria."""
+    plan = {"a": (0.0, 0.0), "b": (5.0, 0.0), "c": (6.0, 4.0), "d": (0.0, 3.5)}
+    p = {k + "0": [x, y, 0.0] for k, (x, y) in plan.items()}
+    p |= {k + "1": [x, y, 4.0] for k, (x, y) in plan.items()}
+    pairs = [(k + "0", k + "1") for k in plan]
+    pairs += [("a1", "b1"), ("b1", "c1"), ("c1", "d1"), ("d1", "a1")]
+    m = [member(f"{a}-{b}", a, b, p, section, E_STEEL, G_STEEL) for a, b in pairs]
+    return p, m, {k + "0": FIXED for k in plan}
+
+
+ORIGIN = {"source": "Ensaio externo", "justification": "Valor fixado no protocolo."}
+DENSITY = 7850.0
+
+
+def modal_model(kind, segments):
+    p, m, supports = portal(shaft(0.2))
+    data = model("Modos do pórtico", p, m, supports, [nodal("a1", (1e3, 0, 0))])
+    nodal_mass = [
+        {"id": n, "node": n, "translational_kg": [w] * 3, "rotational_kg_m2": [0.0] * 3, "origin": ORIGIN}
+        for n, w in (("a1", 800.0), ("b1", 1500.0), ("c1", 1100.0), ("d1", 600.0))
+    ]
+    density = [
+        {"id": b["id"], "target": {"member": b["id"]}, "density_kg_per_m3": DENSITY, "origin": ORIGIN} for b in m
+    ]
+    data["settings"] = SETTINGS | {
+        "modal": {
+            "modes": 6,
+            "mass_matrix": kind,
+            "segments_per_member": segments,
+            "max_iterations": 200,
+            "participation": {"directions": ["x", "y"], "minimum_ratio": 0.5, "origin": ORIGIN},
+            "mass": {"density": density if kind == "consistent" else [], "nodal": nodal_mass, "load_cases": []},
+        }
+    }
+    return data
+
+
+def second_order(formulation, scale):
+    p, m, supports = portal(shaft(0.12))
+    loads = [
+        nodal("a1", (6e3 * scale, 2e3 * scale, -90e3 * scale)),
+        nodal("b1", (0, 0, -140e3 * scale)),
+        nodal("c1", (0, 3e3 * scale, -110e3 * scale)),
+        nodal("d1", (0, 0, -70e3 * scale)),
+    ]
+    data = model("Segunda ordem do pórtico", p, m, supports, loads)
+    data["settings"] = SETTINGS | {
+        "nonlinear": {
+            "formulation": formulation,
+            "segments_per_member": SEGMENTS,
+            "load_steps": 10,
+            "max_iterations": 50,
+            "force_tolerance": 1.0e-9,
+            "displacement_tolerance": 1.0e-9,
+            "energy_tolerance": 1.0e-14,
+            "max_active_set_iterations": 20,
+        }
+    }
+    return data
+
+
+#: Trechos por barra nos dois motores, na segunda ordem.
+SEGMENTS = 16
+
+
 def cases():
     """id -> (modelo, motores, tolerâncias relativas à maior grandeza do grupo, motivo)."""
     exact = "Mesma formulação discreta exata nos nós; só há arredondamento e solução linear."
@@ -263,6 +345,8 @@ def cases():
     )
     tight = {"translation": 1e-6, "rotation": 1e-6, "reaction_force": 1e-6, "reaction_moment": 1e-6, "member_end_force": 1e-6, "member_end_moment": 1e-6}
     shell = {"translation": 2e-2, "rotation": 2e-2, "reaction_force": 2e-2, "reaction_moment": 5e-2, "member_end_force": 2e-2, "member_end_moment": 5e-2}
+    modes = {"frequency": 1e-6, "effective_mass": 1e-6}
+    curved = {"translation": 5e-3, "rotation": 5e-3, "reaction_force": 5e-3, "reaction_moment": 5e-3}
     return {
         "frame-euler-bernoulli": (spatial_frame(False), ["opensees", "pynite"], tight, exact),
         "frame-timoshenko": (spatial_frame(True), ["opensees"], tight, exact),
@@ -270,6 +354,10 @@ def cases():
         "space-truss": (space_truss(), ["opensees"], tight, exact),
         "floor-gravity": (floor(0.5, False), ["opensees"], shell, plate),
         "floor-lateral": (floor(0.5, True), ["opensees"], shell, plate),
+        "modal-nodal-mass": (modal_model("lumped", 1), ["opensees"], modes, "Só massas nodais: a mesma matriz de rigidez e de massa nos dois motores."),
+        "modal-consistent": (modal_model("consistent", 4), ["opensees"], modes, "Massa consistente de Hermite com quatro trechos por barra nos dois motores; seção circular, em que J é a inércia polar."),
+        "second-order-p-delta": (second_order("p_delta", 1.0), ["opensees"], curved, "Formulações geométricas diferentes (matriz geométrica consistente e P-Delta de corda) com 16 trechos por barra; a tolerância cobre a diferença de discretização."),
+        "second-order-corotational": (second_order("corotational", 1.6), ["opensees"], curved, "Corrotacionais independentes com 16 trechos por barra e deslocamentos da ordem de um centésimo da altura ou maiores."),
     }
 
 
@@ -442,7 +530,85 @@ def solve_pynite(data):
     return {"displacements": displacements, "reactions": reactions, "member_end_forces": ends}
 
 
-ENGINES = {"opensees": solve_opensees, "pynite": solve_pynite}
+def subdivided(data, segments, transformation, rho=0.0, consistent=False):
+    """Pórtico de barras retas no OpenSees, com `segments` elementos por barra."""
+    import openseespy.opensees as ops
+
+    ops.wipe()
+    ops.model("basic", "-ndm", 3, "-ndf", 6)
+    tag = {n["id"]: i + 1 for i, n in enumerate(data["nodes"])}
+    p = {n["id"]: n["position_m"] for n in data["nodes"]}
+    for n, t in tag.items():
+        ops.node(t, *p[n])
+    for s in data["supports"]:
+        ops.fix(tag[s["node"]], *[int(c == "fixed") for c in s["conditions"]])
+    following, element = len(tag), 0
+    for i, m in enumerate(data["members"], 1):
+        ops.geomTransf(transformation, i, *local_axes(data, m)[2])
+        a, b = p[m["start_node"]], p[m["end_node"]]
+        chain = [tag[m["start_node"]]]
+        for k in range(1, segments):
+            following += 1
+            ops.node(following, *[u + (v - u) * k / segments for u, v in zip(a, b)])
+            chain.append(following)
+        chain.append(tag[m["end_node"]])
+        s = m["section"]["constant"]["properties"]
+        e, g = m["material"]["elastic_modulus_pa"], m["material"]["shear_modulus_pa"]
+        mass = ["-mass", rho * s["area_m2"], "-cMass"] if consistent else []
+        for u, v in zip(chain, chain[1:]):
+            element += 1
+            ops.element("elasticBeamColumn", element, u, v, s["area_m2"], e, g, s["torsion_j_m4"], s["iy_m4"], s["iz_m4"], i, *mass)
+    return ops, tag
+
+
+def solve_modes(data):
+    settings = data["settings"]["modal"]
+    consistent = settings["mass_matrix"] == "consistent"
+    ops, tag = subdivided(data, settings["segments_per_member"], "Linear", DENSITY, consistent)
+    for source in settings["mass"]["nodal"]:
+        ops.mass(tag[source["node"]], *source["translational_kg"], *source["rotational_kg_m2"])
+    values = ops.eigen("-genBandArpack", settings["modes"])
+    properties = ops.modalProperties("-return")
+    return {
+        "frequencies_hz": [math.sqrt(v) / (2 * math.pi) for v in values],
+        "effective_mass_kg": [list(row) for row in zip(*[properties[k] for k in ("partiMassMX", "partiMassMY", "partiMassMZ")])],
+    }
+
+
+def solve_second_order(data):
+    settings = data["settings"]["nonlinear"]
+    transformation = {"p_delta": "PDelta", "corotational": "Corotational"}[settings["formulation"]]
+    ops, tag = subdivided(data, settings["segments_per_member"], transformation)
+    ops.timeSeries("Linear", 1)
+    ops.pattern("Plain", 1, 1)
+    for load in data["load_cases"][0]["loads"]:
+        v = load["nodal"]
+        ops.load(tag[v["node"]], *v["force_n"], *v["moment_nm"])
+    ops.system("UmfPack")
+    ops.numberer("RCM")
+    ops.constraints("Plain")
+    ops.test("NormDispIncr", 1e-11, 50)
+    ops.integrator("LoadControl", 1 / settings["load_steps"])
+    ops.algorithm("Newton")
+    ops.analysis("Static")
+    if ops.analyze(settings["load_steps"]) != 0:
+        raise SystemExit("OpenSees não convergiu: " + data["label"])
+    ops.reactions()
+    return {
+        "displacements": {n: list(ops.nodeDisp(t)) for n, t in tag.items()},
+        "reactions": {s["node"]: list(ops.nodeReaction(tag[s["node"]])) for s in data["supports"]},
+    }
+
+
+def dispatch_opensees(data):
+    if "modal" in data["settings"]:
+        return solve_modes(data)
+    if "nonlinear" in data["settings"]:
+        return solve_second_order(data)
+    return solve_opensees(data)
+
+
+ENGINES = {"opensees": dispatch_opensees, "pynite": solve_pynite}
 
 
 def write(path, value):
@@ -459,6 +625,7 @@ def rounded(value):
 
 def main():
     action = sys.argv[1] if len(sys.argv) == 2 else ""
+    # Casos já registrados não são reescritos: o protocolo só cresce.
     if action == "protocol":
         OUT.mkdir(parents=True, exist_ok=True)
         protocol = {
@@ -467,7 +634,13 @@ def main():
             "engines": {"opensees": "openseespy 3.8.0.0", "pynite": "PyNiteFEA 3.4.0"},
             "cases": {},
         }
+        registered = {}
+        if (OUT / "protocol.json").exists():
+            registered = json.loads((OUT / "protocol.json").read_text(encoding="utf-8"))["cases"]
         for name, (data, engines, tolerances, reason) in cases().items():
+            if name in registered:
+                protocol["cases"][name] = registered[name]
+                continue
             write(OUT / f"{name}.input.json", data)
             protocol["cases"][name] = {"engines": engines, "tolerances": tolerances, "rationale": reason}
         (OUT / "protocol.json").write_text(json.dumps(protocol, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
@@ -476,6 +649,8 @@ def main():
         for name, spec in protocol["cases"].items():
             data = json.loads((OUT / f"{name}.input.json").read_text(encoding="utf-8"))
             for engine in spec["engines"]:
+                if (OUT / f"{name}.{engine}.json").exists():
+                    continue
                 write(OUT / f"{name}.{engine}.json", rounded(ENGINES[engine](data)))
                 print(name, engine)
     else:
