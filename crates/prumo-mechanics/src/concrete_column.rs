@@ -324,7 +324,7 @@ mod tests {
     fn cracked_column_matches_an_independent_shooting_solution() {
         let (concrete, steel) = (concrete(), steel());
         let s = Section::new(geometry(0.3, 0.3, 0.02), &concrete, &steel).unwrap();
-        let (n, l, m) = (-400.0e3, 4.5, [40.0e3, 34.0e3]);
+        let (n, l, m) = (-400.0e3, 5.0, [40.0e3, 34.0e3]);
         let r = refined(&|_| &s, n, [m[0], 0.0], [m[1], 0.0], [l, l]).unwrap();
         // Tabela κ(M) por varredura.
         let table: Vec<(f64, f64)> = (0..=600)

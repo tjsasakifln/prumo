@@ -12,6 +12,7 @@ pub const ENERGY_TOLERANCE: f64 = 1.0e-6;
 /// Gas temperature against time (minutes, °C).
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)]
 pub enum GasCurve {
     /// θ₀ + a·log₁₀(b·t + 1).
     Logarithmic {

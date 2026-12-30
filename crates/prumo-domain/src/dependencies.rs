@@ -315,7 +315,7 @@ impl PhysicalNonlinearSummary {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DesignBasisRunSummary {
-    /// `combinations`, `stages`, `gust`, `tunnel` or `seismic`.
+    /// `combinations`, `stages`, `gust`, `tunnel`, `seismic` or `checks`.
     pub run: String,
     pub status: String,
     pub result_sha256: String,
@@ -331,7 +331,15 @@ impl DesignBasisRunSummary {
         validate_hash(&self.request_sha256)?;
         validate_name(&self.status)?;
         validate_name(&self.engine_version)?;
-        if !["combinations", "stages", "gust", "tunnel", "seismic"].contains(&self.run.as_str())
+        if ![
+            "combinations",
+            "stages",
+            "gust",
+            "tunnel",
+            "seismic",
+            "checks",
+        ]
+        .contains(&self.run.as_str())
             || self.items > 10_000_000
         {
             return Err(invalid("Resumo de análise das bases de cálculo inválido."));

@@ -575,7 +575,7 @@ impl<'a> Section<'a> {
                         })
                         .collect();
                     t.sort_by(f64::total_cmp);
-                    for c in t.chunks_exact(2) {
+                    for c in t.as_chunks::<2>().0 {
                         let f = sign * stress * (c[1] - c[0]);
                         n += f;
                         ms += f * s;
@@ -1029,7 +1029,7 @@ impl<'a> Section<'a> {
                             })
                             .collect();
                         c.sort_by(f64::total_cmp);
-                        for c in c.chunks_exact(2) {
+                        for c in c.as_chunks::<2>().0 {
                             let f = sign * (c[1] - c[0]) * weight * half;
                             out[0] += f;
                             out[1] += f * at;

@@ -11,6 +11,7 @@ use uuid::Uuid;
 pub mod assemblies;
 pub mod canonical;
 pub mod catalogue;
+pub mod checks;
 pub mod components;
 pub mod dependencies;
 pub mod design_basis;
