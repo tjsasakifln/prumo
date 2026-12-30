@@ -135,6 +135,16 @@
     "reaction_moment": 0.005
    },
    "rationale": "Corrotacionais independentes com 16 trechos por barra e deslocamentos da ordem de um centésimo da altura ou maiores."
+  },
+  "history-base": {
+   "engines": [
+    "opensees"
+   ],
+   "tolerances": {
+    "history_displacement": 0.001,
+    "history_base_force": 0.002
+   },
+   "rationale": "Integração direta de Newmark com aceleração média (erro de ordem 2 no tempo) no OpenSees contra superposição de todos os modos com integração exata; a tolerância cobre o alongamento de período do Newmark."
   }
  }
 }

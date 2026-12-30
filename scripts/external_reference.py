@@ -1,4 +1,4 @@
-"""Referência numérica externa das PRU-021, PRU-022, PRU-023, PRU-025, PRU-026 e PRU-028.
+"""Referência numérica externa das PRU-021, PRU-022, PRU-023, PRU-025, PRU-026, PRU-028 e PRU-029.
 
 Ferramenta de manutenção, fora do runtime do produto (REQ-15). Escreve modelos no
 contrato JSON público `AnalysisInput` e os resolve com motores de terceiros que
@@ -308,6 +308,36 @@ def modal_model(kind, segments):
     return data
 
 
+def dynamic_model():
+    """Pórtico com massas nodais, aceleração de base em X com pulsos e Rayleigh."""
+    data = modal_model("lumped", 1)
+    data["label"] = "Histórico do pórtico"
+    # Doze graus de translação: todos os modos, sem truncamento.
+    data["settings"]["modal"]["modes"] = 12
+    data["settings"]["modal"]["participation"]["minimum_ratio"] = 0.99
+    pulses = [[0.0, 0.0], [0.05, 2.0], [0.12, -1.5], [0.2, 2.5], [0.3, -2.0], [0.42, 0.8], [0.5, 0.0]]
+    data["settings"]["dynamic"] = {
+        "damping": {"rayleigh": {"mass_per_s": 1.2, "stiffness_s": 2.0e-4, "origin": ORIGIN}},
+        "histories": [
+            {
+                "id": "base",
+                "excitation": {"base_acceleration": {"direction": "x"}},
+                "signal": {"points": {"points": pulses}},
+                "step_s": HISTORY_STEP,
+                "duration_s": 1.5,
+                "monitor": ["b1", "c1"],
+                "origin": ORIGIN,
+            }
+        ],
+    }
+    return data
+
+
+HISTORY_STEP = 2.0e-4
+#: Newmark de aceleração média: subpassos por passo comparado.
+NEWMARK_SUBSTEPS = 4
+
+
 def second_order(formulation, scale):
     p, m, supports = portal(shaft(0.12))
     loads = [
@@ -358,6 +388,7 @@ def cases():
         "modal-consistent": (modal_model("consistent", 4), ["opensees"], modes, "Massa consistente de Hermite com quatro trechos por barra nos dois motores; seção circular, em que J é a inércia polar."),
         "second-order-p-delta": (second_order("p_delta", 1.0), ["opensees"], curved, "Formulações geométricas diferentes (matriz geométrica consistente e P-Delta de corda) com 16 trechos por barra; a tolerância cobre a diferença de discretização."),
         "second-order-corotational": (second_order("corotational", 1.6), ["opensees"], curved, "Corrotacionais independentes com 16 trechos por barra e deslocamentos da ordem de um centésimo da altura ou maiores."),
+        "history-base": (dynamic_model(), ["opensees"], {"history_displacement": 1e-3, "history_base_force": 2e-3}, "Integração direta de Newmark com aceleração média (erro de ordem 2 no tempo) no OpenSees contra superposição de todos os modos com integração exata; a tolerância cobre o alongamento de período do Newmark."),
     }
 
 
@@ -600,7 +631,42 @@ def solve_second_order(data):
     }
 
 
+def solve_history(data):
+    settings = data["settings"]["dynamic"]
+    request, rayleigh = settings["histories"][0], settings["damping"]["rayleigh"]
+    ops, tag = subdivided(data, 1, "Linear")
+    for source in data["settings"]["modal"]["mass"]["nodal"]:
+        ops.mass(tag[source["node"]], *source["translational_kg"], *source["rotational_kg_m2"])
+    # Rigidez inicial: C = αM + βK.
+    ops.rayleigh(rayleigh["mass_per_s"], 0.0, rayleigh["stiffness_s"], 0.0)
+    points = request["signal"]["points"]["points"]
+    ops.timeSeries("Path", 1, "-time", *[p[0] for p in points], "-values", *[p[1] for p in points])
+    ops.pattern("UniformExcitation", 1, 1, "-accel", 1)
+    ops.system("UmfPack")
+    ops.numberer("RCM")
+    ops.constraints("Plain")
+    ops.integrator("Newmark", 0.5, 0.25)
+    ops.algorithm("Linear")
+    ops.analysis("Transient")
+    every = 50
+    steps = round(request["duration_s"] / request["step_s"])
+    history = {n: [[0.0] * 3] for n in request["monitor"]}
+    force = [[0.0] * 3]
+    supports = [tag[s["node"]] for s in data["supports"]]
+    for k in range(1, steps + 1):
+        if ops.analyze(NEWMARK_SUBSTEPS, request["step_s"] / NEWMARK_SUBSTEPS) != 0:
+            raise SystemExit("OpenSees não integrou " + data["label"])
+        if k % every == 0:
+            ops.reactions()
+            for n in history:
+                history[n].append(list(ops.nodeDisp(tag[n]))[:3])
+            force.append([sum(ops.nodeReaction(t, d) for t in supports) for d in (1, 2, 3)])
+    return {"every": every, "displacement": history, "base_force": force}
+
+
 def dispatch_opensees(data):
+    if "dynamic" in data["settings"]:
+        return solve_history(data)
     if "modal" in data["settings"]:
         return solve_modes(data)
     if "nonlinear" in data["settings"]:
