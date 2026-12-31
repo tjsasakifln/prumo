@@ -76,6 +76,10 @@ pub struct TorsionModel {
     /// The wall must be at least this times the distance from the axis of the
     /// corner bar to the face.
     pub minimum_wall_ratio: Coefficient,
+    /// Declared only when the norm accepts a thinner wall with the tube
+    /// through the axes of the corner bars: he ≤ k·(b − 2·c1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thin_wall_ratio: Option<Coefficient>,
 }
 
 /// A web opening. Outside every declared limit the beam model stops.
@@ -163,6 +167,11 @@ impl TorsionModel {
                 self.minimum_wall_ratio
                     .error("parede mínima relativa", 0.0, 5.0)
             })
+            .or_else(|| {
+                self.thin_wall_ratio
+                    .as_ref()?
+                    .error("parede fina relativa", 0.01, 1.0)
+            })
     }
 }
 
@@ -179,11 +188,45 @@ pub struct Web {
     pub steel_pa: f64,
 }
 
-/// Thin walled tube: (Ae, he, ue).
-pub fn tube(web: &Web) -> (f64, f64, f64) {
+/// Thin walled tube of the web.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tube {
+    pub area_m2: f64,
+    pub wall_m: f64,
+    pub perimeter_m: f64,
+    /// The declared model covers this wall.
+    pub covered: bool,
+}
+
+/// he = A/u with the axis in the middle of the wall. A wall thinner than the
+/// declared minimum takes the axes of the corner bars, a smaller tube, even
+/// when the model does not cover it: no other check may gain from it.
+pub fn tube(web: &Web, model: Option<&TorsionModel>) -> Tube {
     let (b, h) = (web.width_m, web.height_m);
-    let he = b * h / (2.0 * (b + h));
-    ((b - he) * (h - he), he, 2.0 * (b + h - 2.0 * he))
+    let wall = b * h / (2.0 * (b + h));
+    let axes = |inset: f64| {
+        let (x, y) = (b - inset, h - inset);
+        (x * y, 2.0 * (x + y))
+    };
+    let thin = model.filter(|m| wall < m.minimum_wall_ratio.value * web.corner_distance_m);
+    let inner = b.min(h) - 2.0 * web.corner_distance_m;
+    let ((area_m2, perimeter_m), covered) = match thin {
+        None => (axes(wall), true),
+        // The bars cross the axis of the web: there is no tube through them.
+        Some(_) if inner <= 0.0 => (axes(wall), false),
+        Some(m) => (
+            axes((2.0 * web.corner_distance_m).max(wall)),
+            m.thin_wall_ratio
+                .as_ref()
+                .is_some_and(|k| wall <= k.value * inner),
+        ),
+    };
+    Tube {
+        area_m2,
+        wall_m: wall,
+        perimeter_m,
+        covered,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -216,7 +259,12 @@ pub fn resolve(
     let z = m.lever_arm_ratio.value * web.effective_depth_m;
     let fy = web.steel_pa.min(m.maximum_stirrup_stress_pa.value);
     let concrete = m.concrete_factor.value * m.tensile_strength_pa.value * bd;
-    let (ae, he, ue) = tube(web);
+    let Tube {
+        area_m2: ae,
+        wall_m: he,
+        perimeter_m: ue,
+        ..
+    } = tube(web, t);
     let torsion = match t {
         Some(TorsionModel {
             kind: TorsionKind::Equilibrium {},
@@ -268,10 +316,10 @@ pub fn verify(
     );
     match t.map(|t| (&t.kind, t)) {
         Some((TorsionKind::Equilibrium {}, t)) => {
-            let (_, he, _) = tube(web);
-            let least = t.minimum_wall_ratio.value * web.corner_distance_m;
-            if he < least {
-                push(Verification::blocked("torção", element, combination, CheckState::OutOfDomain, format!("parede equivalente de {:.1} mm menor que a mínima do modelo, de {:.1} mm", he * 1e3, least * 1e3)).by(&t.minimum_wall_ratio));
+            let wall = tube(web, Some(t));
+            if !wall.covered {
+                let least = t.minimum_wall_ratio.value * web.corner_distance_m;
+                push(Verification::blocked("torção", element, combination, CheckState::OutOfDomain, format!("parede equivalente de {:.1} mm menor que a mínima do modelo, de {:.1} mm, e fora da regra declarada para parede fina", wall.wall_m * 1e3, least * 1e3)).by(&t.minimum_wall_ratio));
             } else {
                 push(
                     Verification::at_most(
@@ -436,6 +484,7 @@ pub(crate) mod tests {
             strut_factor: c(0.5),
             interaction_limit: c(1.0),
             minimum_wall_ratio: c(2.0),
+            thin_wall_ratio: None,
         }
     }
     const WEB: Web = Web {
@@ -575,6 +624,58 @@ pub(crate) mod tests {
             0.0,
         );
         assert_eq!(find(&v, "torção").state, CheckState::OutOfDomain);
+    }
+
+    /// 19 × 40 cm, c1 = 4 cm: he = 6,44 cm < 8 cm. Tubo de 11 × 32 cm.
+    #[test]
+    fn thin_wall_needs_its_declared_rule_and_never_gains_area() {
+        let web = Web {
+            width_m: 0.19,
+            height_m: 0.40,
+            corner_distance_m: 0.04,
+            ..WEB
+        };
+        let he = 0.076 / 1.18;
+        let model = |k: Option<f64>| TorsionModel {
+            thin_wall_ratio: k.map(c),
+            ..torsion()
+        };
+        let run = |k| {
+            verify(
+                &web,
+                &shear(),
+                Some(&model(k)),
+                &S,
+                1.0e4,
+                5.0e3,
+                "b",
+                "C1",
+                0.0,
+            )
+        };
+        for (k, covered) in [
+            (None, false),
+            (Some(he / 0.11 * 0.999), false),
+            (Some(he / 0.11 * 1.001), true),
+        ] {
+            let (r, v) = run(k);
+            assert_eq!(v.iter().any(|x| x.name == "torção"), !covered);
+            assert_eq!(
+                v.iter()
+                    .any(|x| x.name == "biela comprimida, cortante com torção"),
+                covered
+            );
+            // Mesmo impedida, a armadura sai do tubo menor.
+            let steel = 5.0e3 / (2.0 * 0.0352 * 400.0e6);
+            assert!((r.torsion_steel_m2_per_m / steel - 1.0).abs() < 1e-9);
+            assert!((r.torsion_tension_n / (5.0e3 * 0.86 / 0.0704) - 1.0).abs() < 1e-9);
+        }
+        // Barras além do eixo da alma: não há tubo entre elas.
+        let crossed = Web {
+            corner_distance_m: 0.10,
+            ..web
+        };
+        assert!(!tube(&crossed, Some(&model(Some(1.0)))).covered);
     }
 
     #[test]

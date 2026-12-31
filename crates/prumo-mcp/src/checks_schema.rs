@@ -251,7 +251,7 @@ fn torsion() -> Value {
     ]});
     mixed(
         &["strut_factor", "interaction_limit", "minimum_wall_ratio"],
-        &[],
+        &["thin_wall_ratio"],
         json!({"kind":kind}),
     )
 }

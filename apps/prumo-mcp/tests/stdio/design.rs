@@ -302,7 +302,7 @@ fn checks(ids: &std::collections::BTreeMap<&str, Uuid>) -> Vec<(&'static str, Va
             "minimum_steel_ratio":c(0.001),"maximum_steel_ratio":c(0.04),"maximum_neutral_axis":c(0.45),"minimum_span_depth":c(2.0),"redistribution":[{"node_id":i("tip"),"factor":0.9}],"redistribution_limits":{"ductility":[c(0.44), c(1.25)],"minimum_factor":c(0.75)},
             "choice":{"diameters_m":[0.016, 0.02],"maximum_count":6,"clear_spacing_m":c(0.02)},
             "shear":{"strut_factor":c(0.25),"concrete_factor":c(0.6),"tensile_strength_pa":c(1.4e6),"strut_angle_deg":c(45.0),"lever_arm_ratio":c(0.9),"maximum_stirrup_stress_pa":c(400.0e6),"minimum_ratio":c(0.001),"spacing_low":[c(0.6), c(0.3)],"spacing_high":[c(0.3), c(0.2)],"spacing_change":c(0.67)},
-            "torsion":{"kind":{"compatibility_neglected":{"justification":"ensaio","maximum_shear_ratio":c(0.7)}},"strut_factor":c(0.5),"interaction_limit":c(1.0),"minimum_wall_ratio":c(1.0)},
+            "torsion":{"kind":{"compatibility_neglected":{"justification":"ensaio","maximum_shear_ratio":c(0.7)}},"strut_factor":c(0.5),"interaction_limit":c(1.0),"minimum_wall_ratio":c(1.0),"thin_wall_ratio":c(1.0)},
             "openings":[{"member_id":i("member"),"centre_m":2.0,"width_m":0.1,"height_m":0.1}],"opening_limits":{"height_ratio":c(0.25),"width_ratio":c(0.5),"support_distance_ratio":c(2.0)}}),
         ),
         (

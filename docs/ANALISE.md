@@ -199,6 +199,7 @@ O motor recusa ainda barras só tração, só compressão e cabos (`nonlinear_me
 
 - Cada combinação leva N, Vy, Vz, T, My e Mz juntos. Com `base.second_order`, cada uma é resolvida do início em segunda ordem; a vibração usa `base.modal`.
 - A verificação de estabilidade de uma regra decide se vigas e pilares podem usar a primeira ordem dessa regra e com que majoração. Pilar entre nós sem essa verificação e sem segunda ordem direta fica com dados incompletos.
+- Torção em viga: o tubo usa he = A/u. Parede menor que `minimum_wall_ratio` vezes a distância da barra de canto à face bloqueia a torção, salvo `thin_wall_ratio` declarado, com o tubo pelos eixos das barras de canto.
 - `restraint` do pilar evita contar o mesmo efeito duas vezes. `between_nodes` exige o efeito global na análise e comprimento de até a barra; `fixed_at_start` e `fixed_at_end` exigem primeira ordem e comprimento de ao menos o dobro.
 - A seção de concreto verificada precisa ser a do modelo, com diferença de até 2 % em área e inércias.
 - No incêndio, a carga `fire` leva a temperatura às combinações excepcionais. A resistência a quente não é calculada.
