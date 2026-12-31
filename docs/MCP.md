@@ -54,7 +54,7 @@ As mutações paramétricas são variantes de `prumo.model.edit`, também aceita
 | `edit_framing` | `command.operation` | `put_member`, `create_truss` |
 | `edit_surfaces` | `command.action` | `create`, `update`, `set_openings`, `set_supports` |
 | `edit_mechanics` | `command.operation` | `put_support`, `put_release`, `put_rigid_link`, `put_offset`, `put_diaphragm`, `put_constraint_equation`, `put_one_way_member`, `put_constitutive_law`, `put_fiber_section`, `put_nonlinear_member`, `put_nonlinear_spring` (PRU-027), `remove` |
-| `edit_design_basis` | `command.operation` | `put_action`, `put_group`, `put_rule`, `put_law`, `put_stage_plan`, `put_wind`, `put_seismic`, `set_scope`, `remove` (PRU-030 a PRU-035) |
+| `edit_design_basis` | `command.operation` | `put_action`, `put_group`, `put_rule`, `put_law`, `put_stage_plan`, `put_wind`, `put_seismic`, `put_concrete`, `put_check`, `set_scope`, `remove` (PRU-030 a PRU-045) |
 | `edit_review` | `command.operation` | `acknowledge`, `withdraw` |
 | `edit_patterns` | `command.operation` | `copy_set`, `copy_level`, `propagate`, `set_exception`, `batch_assign`, `create_starter` |
 | `edit_assemblies` | `command.action` | `create`, `update`, `adopt`, `promote`, `set_supports`, `set_continuities` |
@@ -205,7 +205,8 @@ Somente protocolo sai em stdout. Os testes usam o SDK oficial em processo filho 
 | `prumo.analysis.nonlinear_last` | cálculo | Último resultado não linear da sessão e se ainda corresponde ao modelo, às leis e seções de fibras usadas, às molas, aos apoios e às ações atuais (PRU-027) |
 | `prumo.design.inspect` | leitura | Bases de cálculo gravadas e o que ainda impede a análise (PRU-031) |
 | `prumo.design.wind` | cálculo | Pressões, resultantes e forças por pavimento de um vento, sem calcular a estrutura (PRU-033) |
-| `prumo.design.run` | cálculo | Um pedido sobre as bases: `combinations`, `stages`, `gust`, `tunnel` ou `seismic`. Recusas com código e sem resultado parcial (PRU-030 a PRU-035) |
+| `prumo.design.run` | cálculo | Um pedido sobre as bases: `combinations`, `stages`, `gust`, `tunnel`, `seismic` ou `checks`. Recusas com código e sem resultado parcial (PRU-030 a PRU-045) |
+| `prumo.results.explore` | cálculo | Diagramas, deformada, isovalores, reações, corte, extremo, verificações e explicações do último resultado da sessão, sem recalcular (PRU-040) |
 | `prumo.design.last` | cálculo | Último resultado de um tipo de pedido na sessão e se ainda é atual |
 | `prumo.analysis.last` | cálculo | Último resultado da sessão e se ainda corresponde ao modelo, material, seções, apoios e ações atuais |
 | `prumo.analysis.load_balance` | cálculo | Livro de balanço do último cálculo da sessão: aplicado por caso, origem e pavimento, reações, fechamento global e por pavimento (tolerância 1e-6 fixada antes), forças trocadas por componente com vizinhos, apoios e vínculos, parcela de cada apoio e caminho das ações rastreadas; indica se ainda corresponde ao modelo. Não libera dimensionamento (PRU-025) |

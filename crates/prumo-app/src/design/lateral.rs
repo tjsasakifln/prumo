@@ -298,6 +298,7 @@ pub(super) fn run_gust(
             items: r.modes.len(),
             outcome: Some(DesignOutcome::Gust(Box::new(r))),
             sources: m.sources,
+            retained: None,
         }),
     }
 }
@@ -541,6 +542,7 @@ pub(super) fn run_tunnel(
         items: outcome.channels.len(),
         outcome: Some(DesignOutcome::Tunnel(Box::new(outcome))),
         sources: t.sources,
+        retained: None,
     })
 }
 
@@ -878,5 +880,6 @@ pub(super) fn run_seismic(
         items: definition.storeys.len(),
         outcome: Some(DesignOutcome::Seismic(Box::new(outcome))),
         sources: m.sources,
+        retained: None,
     })
 }

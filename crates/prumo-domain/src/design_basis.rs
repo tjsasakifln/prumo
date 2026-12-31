@@ -6,6 +6,7 @@
 //! [`review`] says what still blocks an analysis (suggested value, action
 //! without loads, missing category, self weight counted twice). The numerical
 //! work belongs to `prumo-mechanics` and to the analysis service.
+use crate::checks::{CheckInput, CheckKind, ConcreteInput, Scope};
 use crate::mechanics::Dof;
 use crate::model::record_identity;
 use crate::{DomainError, Project, validate_name};
@@ -120,6 +121,10 @@ pub enum LoadPattern {
         uniform_k: f64,
         gradient_y_k_per_m: f64,
         gradient_z_k_per_m: f64,
+        /// Strain per kelvin, covered by the origin of the action. Without it
+        /// the engine refuses the load.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expansion_per_k: Option<f64>,
     },
     /// Imposed shrinkage or other strain without a time law.
     MemberStrain {
@@ -138,6 +143,10 @@ pub enum LoadPattern {
         wind_id: Uuid,
         direction: String,
         internal: String,
+    },
+    /// Temperatures computed by a fire check, at its required time.
+    Fire {
+        check_id: Uuid,
     },
     /// Equivalent static forces with the period computed on the model.
     SeismicStatic {
@@ -248,6 +257,8 @@ records!(
     StagePlan(StagePlanInput),
     WindRecord(WindDefinition),
     SeismicRecord(SeismicDefinition),
+    ConcreteRecord(ConcreteInput),
+    CheckRecord(CheckInput),
 );
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -267,6 +278,10 @@ pub struct DesignBasis {
     pub winds: Vec<WindRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seismics: Vec<SeismicRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub concretes: Vec<ConcreteRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<CheckRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<ActionScope>,
 }
@@ -283,6 +298,8 @@ pub enum DesignBasisEdit {
     PutStagePlan { id: Uuid, plan: Value },
     PutWind { id: Uuid, wind: Value },
     PutSeismic { id: Uuid, seismic: Value },
+    PutConcrete { id: Uuid, concrete: Value },
+    PutCheck { id: Uuid, check: Value },
     SetScope { scope: Value },
     Remove { id: Uuid },
 }
@@ -314,7 +331,17 @@ impl DesignBasis {
                 }
             )+};
         }
-        all!(actions, groups, rules, laws, stage_plans, winds, seismics);
+        all!(
+            actions,
+            groups,
+            rules,
+            laws,
+            stage_plans,
+            winds,
+            seismics,
+            concretes,
+            checks
+        );
         Ok(out)
     }
     pub fn action(&self, id: Uuid) -> Option<&DeclaredAction> {
@@ -500,8 +527,12 @@ fn pattern_error(load: &LoadPattern, state: &DesignBasis, known: &Known) -> Resu
             uniform_k,
             gradient_y_k_per_m,
             gradient_z_k_per_m,
+            expansion_per_k,
         } => {
             exists(&known.members, *member_id, "barra")?;
+            if expansion_per_k.is_some_and(|a| !(0.0..=1.0e-3).contains(&a)) {
+                return Err("dilatação térmica de 0 a 0,001 por kelvin".into());
+            }
             finite(&[*uniform_k, *gradient_y_k_per_m, *gradient_z_k_per_m])
         }
         MemberStrain {
@@ -539,6 +570,10 @@ fn pattern_error(load: &LoadPattern, state: &DesignBasis, known: &Known) -> Resu
             }
             Ok(())
         }
+        Fire { check_id } => match state.checks.iter().find(|c| c.id == *check_id) {
+            Some(c) if matches!(c.spec.kind, CheckKind::Fire(_)) => Ok(()),
+            _ => Err(format!("verificação de incêndio {check_id} inexistente")),
+        },
         SeismicStatic {
             seismic_id,
             period_s,
@@ -586,6 +621,7 @@ fn compatibility(a: &ActionInput) -> Result<(), String> {
             P::SelfWeight {} => a.category == C::SelfWeight,
             P::Wind { .. } => a.category == C::Wind,
             P::SeismicStatic { .. } => a.category == C::Seismic,
+            P::Fire { .. } => a.category == C::Exceptional,
             P::MemberTemperature { .. } => a.category == C::Temperature,
             P::MemberStrain { .. } => matches!(a.category, C::Shrinkage | C::Temperature),
             P::Settlement { .. } => a.category == C::Settlement,
@@ -618,6 +654,8 @@ pub fn validate_project(project: &Project) -> Result<(), DomainError> {
             state.stage_plans.len(),
             state.winds.len(),
             state.seismics.len(),
+            state.concretes.len(),
+            state.checks.len(),
         ]
         .into_iter()
         .any(|n| n > MAX_RECORDS)
@@ -705,6 +743,40 @@ pub fn validate_project(project: &Project) -> Result<(), DomainError> {
     for p in &state.stage_plans {
         plan_error(&p.spec, &state, &known)
             .map_err(|e| invalid(format!("Etapas '{}': {e}.", p.spec.name)))?;
+    }
+    for c in &state.concretes {
+        if let Some(e) = c.spec.error() {
+            return Err(invalid(format!("Concreto '{}': {e}.", c.spec.name)));
+        }
+    }
+    let ids = |v: Vec<Uuid>| v.into_iter().collect::<BTreeSet<_>>();
+    let scope = Scope {
+        members: &known.members,
+        nodes: &known.nodes,
+        supports: &known.supports,
+        actions: ids(state.actions.iter().map(|x| x.id).collect()),
+        rules: ids(state.rules.iter().map(|x| x.id).collect()),
+        laws: ids(state.laws.iter().map(|x| x.id).collect()),
+        plans: ids(state.stage_plans.iter().map(|x| x.id).collect()),
+        concretes: ids(state.concretes.iter().map(|x| x.id).collect()),
+    };
+    let mut names = BTreeSet::new();
+    for c in &state.checks {
+        let at = |m: String| invalid(format!("Verificação '{}': {m}.", c.spec.name));
+        validate_name(&c.spec.name)?;
+        if !names.insert(c.spec.name.as_str()) {
+            return Err(at("já existe outra com este nome".into()));
+        }
+        c.spec.error(&scope).map_err(at)?;
+        if let Some(concrete) = c
+            .spec
+            .concrete_id()
+            .and_then(|id| state.concretes.iter().find(|x| x.id == id))
+            && let Ok(value) = serde_json::to_value(&c.spec)
+            && let Some(e) = concrete.spec.code.conflicts(&value)
+        {
+            return Err(at(e));
+        }
     }
     if let Some(s) = &state.scope {
         let unique: BTreeSet<_> = s.required.iter().collect();
@@ -802,6 +874,10 @@ pub fn apply(
         DesignBasisEdit::PutSeismic { id, seismic } => {
             put!(state.seismics, SeismicRecord, id, seismic)
         }
+        DesignBasisEdit::PutConcrete { id, concrete } => {
+            put!(state.concretes, ConcreteRecord, id, concrete)
+        }
+        DesignBasisEdit::PutCheck { id, check } => put!(state.checks, CheckRecord, id, check),
         DesignBasisEdit::SetScope { scope } => {
             let scope: ActionScope = decode(scope)?;
             state.scope = (scope != ActionScope::default()).then_some(scope);
@@ -815,6 +891,8 @@ pub fn apply(
             state.stage_plans.retain(|x| x.id != id);
             state.winds.retain(|x| x.id != id);
             state.seismics.retain(|x| x.id != id);
+            state.concretes.retain(|x| x.id != id);
+            state.checks.retain(|x| x.id != id);
             if state.values()?.len() == before {
                 return Err(DomainError::UnknownReference(id));
             }

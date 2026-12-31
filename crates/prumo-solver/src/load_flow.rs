@@ -29,6 +29,16 @@ pub const NODE_BALANCE_TOLERANCE: f64 = 1.0e-6;
 /// arredondamento. Com a tolerância acima, o resíduo absoluto admitido num
 /// nó descarregado é 1e-12 da maior força nodal do modelo.
 pub const NODE_BALANCE_FLOOR: f64 = 1.0e-6;
+/// Parte das parcelas de K·u que entra na escala antes de se cancelarem. Um
+/// recalque que a estrutura acompanha sem se deformar dá esforço nulo, e o
+/// que sobra é arredondamento de K·u: com a tolerância acima, admite-se
+/// 1e-12 dessas parcelas, da ordem do arredondamento em precisão dupla.
+pub const NODE_BALANCE_CANCELLED: f64 = 1.0e-6;
+
+/// |K|·|u|: o tamanho das parcelas antes da soma.
+fn cancelled(k: &nalgebra::DMatrix<f64>, u: &DVector<f64>) -> DVector<f64> {
+    k.abs() * u.abs()
+}
 /// Arredondamento admitido na recuperação dos esforços de extremidade de uma
 /// barra subdividida, em unidades de ε·max|K|·max|u| do trecho de extremidade.
 const ROUNDING_UNITS: f64 = 16.0;
@@ -319,6 +329,7 @@ fn flow_and_member_check(input: &AnalysisInput, result: &AnalysisResult) -> Resu
         let mut apply = |nodes: &[usize],
                          forces: &DVector<f64>,
                          fixed: &DVector<f64>,
+                         terms: &DVector<f64>,
                          keep_internal: bool|
          -> (Vec<NodeForce>, Vector3<f64>, Vector3<f64>) {
             let mut list = Vec::new();
@@ -335,8 +346,12 @@ fn flow_and_member_check(input: &AnalysisInput, result: &AnalysisResult) -> Resu
                     on_node[*n][0] += f;
                     on_node[*n][1] += m;
                     // Escala: parcelas antes do cancelamento (K·u e f_e).
-                    gross[*n][0] += (f - ff).norm() + ff.norm();
-                    gross[*n][1] += (m - fm).norm() + fm.norm();
+                    gross[*n][0] += (f - ff).norm()
+                        + ff.norm()
+                        + NODE_BALANCE_CANCELLED * slice3(terms, 6 * k).norm();
+                    gross[*n][1] += (m - fm).norm()
+                        + fm.norm()
+                        + NODE_BALANCE_CANCELLED * slice3(terms, 6 * k + 3).norm();
                     list.push(NodeForce {
                         node: model.labels[*n].clone(),
                         force_n: arr(f),
@@ -388,7 +403,10 @@ fn flow_and_member_check(input: &AnalysisInput, result: &AnalysisResult) -> Resu
                         format!("caso '{}': barra '{id}' ausente do resultado", case.id)
                     });
                 }
-                let (list, af, am) = apply(bar.nodes(), &forces, &fixed, false);
+                let (list, af, am) = {
+                    let terms = cancelled(&bar.stiffness(), &u);
+                    apply(bar.nodes(), &forces, &fixed, &terms, false)
+                };
                 element_flows.push(ElementFlow {
                     element: id.to_owned(),
                     kind: FlowElementKind::Member,
@@ -417,7 +435,13 @@ fn flow_and_member_check(input: &AnalysisInput, result: &AnalysisResult) -> Resu
                     forces.rows_mut(6 * end, 3).copy_from(&f);
                     forces.rows_mut(6 * end + 3, 3).copy_from(&m);
                 }
-                let (list, _, _) = apply(&ends, &forces, &DVector::zeros(12), false);
+                let mut terms = DVector::zeros(12);
+                for (end, e) in [first, last].into_iter().enumerate() {
+                    let u = gather(&[ends[end], ends[end]]);
+                    let own = cancelled(&e.stiffness(), &u);
+                    terms.rows_mut(6 * end, 6).copy_from(&own.rows(6 * end, 6));
+                }
+                let (list, _, _) = apply(&ends, &forces, &DVector::zeros(12), &terms, false);
                 // The declared end forces are already the difference of the
                 // terms that a single-segment bar adds to the scale one by
                 // one: the span loads and K·u of the end segments. Without
@@ -465,7 +489,10 @@ fn flow_and_member_check(input: &AnalysisInput, result: &AnalysisResult) -> Resu
             let u = gather(shell.nodes());
             let fixed = shell.fixed_end_forces(c);
             let forces = shell.stiffness() * &u + &fixed;
-            let (list, af, am) = apply(shell.nodes(), &forces, &fixed, false);
+            let (list, af, am) = {
+                let terms = cancelled(&shell.stiffness(), &u);
+                apply(shell.nodes(), &forces, &fixed, &terms, false)
+            };
             element_flows.push(ElementFlow {
                 element: shell.label().to_owned(),
                 kind: FlowElementKind::Shell,

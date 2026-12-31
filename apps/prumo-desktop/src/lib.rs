@@ -359,6 +359,7 @@ impl Desktop {
             }
             UiAction::RunAnalysis(request) => self.start_analysis(*request),
             UiAction::RunNonlinearAnalysis(request) => self.start_nonlinear_analysis(request),
+            UiAction::ExploreResults(query) => self.explore_results(query),
             UiAction::RunDesign(request) => self.start_design(request),
             UiAction::PreviewWind(id) => self.preview_wind(id),
             UiAction::CancelAnalysis => {
@@ -954,7 +955,20 @@ impl Desktop {
         }
     }
 
-    /// PRU-030 a PRU-035: o mesmo serviço de `prumo.design.run`.
+    /// PRU-040: a mesma consulta de `prumo.results.explore`.
+    fn explore_results(&mut self, query: serde_json::Value) {
+        self.view.results.view = None;
+        let view = serde_json::from_value::<prumo_app::design::ResultsQuery>(query)
+            .map_err(prumo_app::AppError::from)
+            .and_then(|q| self.editor_service()?.explore_results(&q))
+            .and_then(|v| Ok(serde_json::to_value(v)?));
+        match view {
+            Ok(value) => self.view.results.view = Some(value),
+            Err(error) => self.view.results.message = error.to_string(),
+        }
+    }
+
+    /// PRU-030 a PRU-045: o mesmo serviço de `prumo.design.run`.
     fn start_design(&mut self, request: prumo_ui::design::DesignRunRequest) {
         if self.analysis.is_some() {
             return;
@@ -1031,7 +1045,10 @@ impl Desktop {
         };
         if let Some((design, accepted, value)) = own_panel {
             match value {
-                Ok(value) if design => self.view.design.report = Some(value),
+                Ok(value) if design => {
+                    self.view.design.report = Some(value);
+                    self.view.results.view = None;
+                }
                 Ok(value) => self.view.nonlinear.report = Some(value),
                 Err(error) => {
                     self.view.report(error.to_string(), true);
@@ -1128,6 +1145,19 @@ impl Desktop {
             self.view.design.current = kind.is_some_and(
                 |kind| matches!(service.last_design(kind), Ok(Some(last)) if last.current),
             );
+            // Um resultado novo ou obsoleto não deixa a vista antiga na tela.
+            let stale = self.view.results.view.as_ref().is_some_and(|v| {
+                let kind = serde_json::from_value(v["evidence"]["kind"].clone()).ok();
+                kind.and_then(|k| service.last_design(k).ok().flatten())
+                    .is_none_or(|last| {
+                        v["evidence"]["current"] != last.current
+                            || v["evidence"]["result_sha256"]
+                                != serde_json::json!(last.report.result_sha256)
+                    })
+            });
+            if stale {
+                self.view.results.view = None;
+            }
         }
     }
 

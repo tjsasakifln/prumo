@@ -30,6 +30,7 @@ pub mod mechanics;
 pub mod nonlinear;
 pub mod patterns;
 pub mod references;
+pub mod results;
 pub mod review;
 pub mod surfaces;
 use analysis::AnalysisPanel;
@@ -140,6 +141,8 @@ pub enum UiAction {
     RunNonlinearAnalysis(nonlinear::NonlinearRequest),
     RunDesign(design::DesignRunRequest),
     PreviewWind(uuid::Uuid),
+    /// Consulta de `prumo.results.explore`, em JSON.
+    ExploreResults(serde_json::Value),
     CancelAnalysis,
     Command(Box<Command>),
     /// PRU-017: the host reads the chosen local file and imports it.
@@ -167,6 +170,7 @@ pub struct ProjectView {
     pub analysis: AnalysisPanel,
     pub nonlinear: nonlinear::NonlinearPanel,
     pub design: design::DesignPanel,
+    pub results: results::ResultsPanel,
     pub transactions: TransactionView,
     pub geometry: GeometryView,
     pub catalogue: CatalogueView,
@@ -203,6 +207,7 @@ impl Default for ProjectView {
             analysis: AnalysisPanel::default(),
             nonlinear: nonlinear::NonlinearPanel::default(),
             design: design::DesignPanel::default(),
+            results: results::ResultsPanel::default(),
             transactions: TransactionView::default(),
             geometry: GeometryView::default(),
             catalogue: CatalogueView::default(),
@@ -343,6 +348,7 @@ impl ProjectView {
                 ui.add_enabled_ui(selected, |ui| self.analysis.show(ui, project, &mut actions));
                 ui.add_enabled_ui(selected, |ui| self.nonlinear.show(ui, project, &mut actions));
                 ui.add_enabled_ui(selected, |ui| self.design.show(ui, project, &mut actions));
+                ui.add_enabled_ui(selected, |ui| self.results.show(ui, &mut actions));
                 ui.add_enabled_ui(selected, |ui| self.model.show(ui, project, &mut actions));
                 ui.separator();
                 ui.heading("Objetos do projeto");

@@ -8,6 +8,7 @@ use crate::loads::{
 };
 use crate::{AppError, LinearAnalysisOptions, invalid_input};
 use prumo_domain::Project;
+use prumo_domain::checks::{CheckKind, SectionAxis};
 use prumo_domain::design_basis::{
     self, ActionCategory, DesignBasis, LoadDuration, LoadPattern, PlanDirection, SeismicTorsion,
     Variability,
@@ -415,17 +416,27 @@ impl Builder<'_> {
                 uniform_k,
                 gradient_y_k_per_m,
                 gradient_z_k_per_m,
+                expansion_per_k,
             } => {
                 let member = member_id.to_string();
                 self.resolve(
                     (&id, &case, "temperatura"),
                     name.to_owned(),
                     ([0.0; 3], [0.0; 3]),
-                    solver::Load::Thermal {
-                        member: member.clone(),
-                        uniform_k: *uniform_k,
-                        gradient_y_k_per_m: *gradient_y_k_per_m,
-                        gradient_z_k_per_m: *gradient_z_k_per_m,
+                    match expansion_per_k {
+                        // ε = α·ΔT: κy traciona +z e κz comprime +y.
+                        Some(a) => solver::Load::ImposedStrain {
+                            member: member.clone(),
+                            axial_strain: a * uniform_k,
+                            curvature_y_per_m: a * gradient_z_k_per_m,
+                            curvature_z_per_m: -a * gradient_y_k_per_m,
+                        },
+                        None => solver::Load::Thermal {
+                            member: member.clone(),
+                            uniform_k: *uniform_k,
+                            gradient_y_k_per_m: *gradient_y_k_per_m,
+                            gradient_z_k_per_m: *gradient_z_k_per_m,
+                        },
                     },
                     Target::Member(member),
                     Some(*member_id),
@@ -475,8 +486,52 @@ impl Builder<'_> {
                     Some(*support_id),
                 );
             }
+            LoadPattern::Fire { check_id } => self.fire(action, (&id, &case), name, *check_id),
             // Resolvidos à parte, com o resumo da ação.
             LoadPattern::Wind { .. } | LoadPattern::SeismicStatic { .. } => {}
+        }
+    }
+
+    /// Temperaturas da verificação de incêndio em cada barra exposta.
+    fn fire(&mut self, action: Uuid, (id, case): (&str, &str), name: &str, check: Uuid) {
+        let Some(CheckKind::Fire(fire)) = self
+            .state
+            .checks
+            .iter()
+            .find(|c| c.id == check)
+            .map(|c| &c.spec.kind)
+        else {
+            return;
+        };
+        let profile = match super::checks::fire_profile(fire) {
+            Ok(p) => p,
+            Err(e) => {
+                self.issues.push(refusal_issue(&e, &[action, check]));
+                return;
+            }
+        };
+        // ε = α·ΔT: κy traciona +z e κz comprime +y.
+        let expansion = fire.thermal_expansion_per_k.value;
+        let bend = expansion * profile.gradient_k_per_m;
+        let (y, z) = match fire.axis {
+            SectionAxis::Y => (0.0, -bend),
+            SectionAxis::Z => (bend, 0.0),
+        };
+        for m in &fire.member_ids {
+            let member = m.to_string();
+            self.resolve(
+                (&format!("{id}-{member}"), case, "incendio"),
+                name.to_owned(),
+                ([0.0; 3], [0.0; 3]),
+                solver::Load::ImposedStrain {
+                    member: member.clone(),
+                    axial_strain: expansion * profile.uniform_k,
+                    curvature_y_per_m: y,
+                    curvature_z_per_m: z,
+                },
+                Target::Member(member),
+                Some(*m),
+            );
         }
     }
 

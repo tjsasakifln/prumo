@@ -1,0 +1,964 @@
+//! PRU-036 to PRU-045: verifications declared in the design basis.
+//!
+//! Each check names what it verifies, the combination rule it uses and every
+//! limit with its reference. Editing validates structure, values and
+//! references to the project; the numbers come from `prumo-mechanics` and
+//! from the analysis service.
+use crate::model::MaterialFamily;
+use prumo_mechanics::combinations::CombinationKind;
+use prumo_mechanics::concrete::{Bar, ConcreteMaterial, Durability, Forces, SteelMaterial};
+use prumo_mechanics::concrete_beam::{Opening, OpeningLimits, ShearModel, Stirrups, TorsionModel};
+use prumo_mechanics::concrete_column::{ColumnLimits, CurvatureMethod, EffectiveLength};
+use prumo_mechanics::declared::{Coefficient, NormReference, ValueOrigin, text};
+use prumo_mechanics::deflection::SpanSupport;
+use prumo_mechanics::repeated::{FatigueDetail, Harmonic};
+use prumo_mechanics::stability::{Indicator, StructuralMaterial};
+use prumo_mechanics::thermal::{Slab, TemperatureTable};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeSet;
+use uuid::Uuid;
+
+/// Edition that governs the concrete rules of the project. A coefficient of
+/// the same standard with another edition is refused.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodeEdition {
+    pub norm: String,
+    pub edition: String,
+    /// Amendments and errata in force, or the statement that there are none.
+    pub amendments: String,
+    pub verified_by: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConcreteInput {
+    pub name: String,
+    pub code: CodeEdition,
+    pub concrete: ConcreteMaterial,
+    pub steel: SteelMaterial,
+    pub durability: Durability,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreyInput {
+    pub name: String,
+    /// Nodes of the floor at the top of the storey.
+    pub node_ids: Vec<Uuid>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DriftLimit {
+    /// Service rule of the drifts.
+    pub rule_id: Uuid,
+    /// Drift over the height of the storey.
+    pub maximum_ratio: Coefficient,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StabilityInput {
+    pub rule_id: Uuid,
+    pub base_elevation_m: f64,
+    /// From the bottom to the top.
+    pub storeys: Vec<StoreyInput>,
+    pub indicators: Vec<Indicator>,
+    /// Actions multiplied by the amplification of the simplified method.
+    pub horizontal_action_ids: Vec<Uuid>,
+    /// Stiffness reductions used by the model for the physical nonlinearity,
+    /// in words: the check does not change the model.
+    pub stiffness_hypothesis: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torsion_ratio: Option<Coefficient>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift: Option<DriftLimit>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReinforcedSection {
+    pub outline_m: Vec<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub openings_m: Vec<Vec<[f64; 2]>>,
+    pub bars: Vec<Bar>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CrackedModel {
+    pub concrete_id: Uuid,
+    pub section: ReinforcedSection,
+    /// Exponent of (Mr/Ma) in the effective inertia.
+    pub inertia_exponent: Coefficient,
+    /// Inertia at each section instead of the one of the critical section.
+    pub by_section: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceTerm {
+    pub action_id: Uuid,
+    /// Reduction factor of the service combination, with its reference.
+    pub factor: Coefficient,
+    /// Sustained: creeps from this step on.
+    pub sustained: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceStep {
+    pub name: String,
+    pub time_days: f64,
+    /// Added in this step.
+    pub loads: Vec<ServiceTerm>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeferredModel {
+    pub law_id: Uuid,
+    /// Age zero of the law on the time axis of the steps (days).
+    pub casting_day: f64,
+    /// Multiplies the creep coefficient (compression steel and cracking).
+    pub creep_factor: Coefficient,
+    /// Curvature per unit of shrinkage strain (1/m).
+    pub shrinkage_curvature: Coefficient,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeflectionKind {
+    /// Everything, without the camber.
+    Total,
+    /// Total less the camber: appearance only.
+    TotalLessCamber,
+    /// Instantaneous part of the loads that are not sustained.
+    Variable,
+    /// What happens after the step named in the limit.
+    Incremental,
+    /// Difference of displacement between the two ends of the span.
+    Differential,
+    /// The camber itself.
+    Camber,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeflectionLimit {
+    /// For example cracks in partitions or appearance.
+    pub purpose: String,
+    pub kind: DeflectionKind,
+    /// Only for `incremental`: name of the step that ends with the partition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_step: Option<String>,
+    /// Limit = span/ratio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span_ratio: Option<Coefficient>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absolute_m: Option<Coefficient>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeflectionInput {
+    /// Members of the span, from the start to the end.
+    pub member_ids: Vec<Uuid>,
+    pub support: SpanSupport,
+    pub combination_kind: CombinationKind,
+    /// The first step is the removal of the props.
+    pub steps: Vec<ServiceStep>,
+    pub end_time_days: f64,
+    /// Absent: stiffness of the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cracked: Option<CrackedModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred: Option<DeferredModel>,
+    #[serde(default)]
+    pub camber_m: f64,
+    pub limits: Vec<DeflectionLimit>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VibrationInput {
+    /// Use that produces the action, and its hypotheses.
+    pub use_description: String,
+    pub excited_node_id: Uuid,
+    pub measured_node_id: Uuid,
+    pub direction: [f64; 3],
+    pub harmonics: Vec<Harmonic>,
+    pub frequency_range_hz: [f64; 2],
+    pub damping_ratio: Coefficient,
+    pub maximum_acceleration_m_per_s2: Coefficient,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_frequency_hz: Option<Coefficient>,
+    /// Smallest |fn/f − 1| accepted between a mode and a harmonic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resonance_separation: Option<Coefficient>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoadState {
+    pub name: String,
+    /// Factors of the actions that act together at this moment.
+    pub actions: Vec<StateTerm>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateTerm {
+    pub action_id: Uuid,
+    pub factor: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FatigueInput {
+    pub member_id: Uuid,
+    pub position_m: f64,
+    /// Point of the section, local axes, from the centroid (m).
+    pub point_m: [f64; 2],
+    pub detail: FatigueDetail,
+    /// States in the order in which they happen; the history repeats.
+    pub history: Vec<LoadState>,
+    pub repetitions: f64,
+    pub history_origin: ValueOrigin,
+}
+
+/// What a required time depends on. Never deduced: it is shown with the time.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FireClassification {
+    pub occupancy: String,
+    pub building_height_m: f64,
+    pub floor_area_m2: f64,
+    pub origin: ValueOrigin,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SectionAxis {
+    Y,
+    Z,
+}
+
+/// Interface for the material issues: declared, shown and interpolated, never
+/// used as a resistance here.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HotProperty {
+    pub material: StructuralMaterial,
+    pub name: String,
+    /// Retained fraction against temperature (°C).
+    pub retained: TemperatureTable,
+    pub reference: NormReference,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FireInput {
+    pub member_ids: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classification: Option<FireClassification>,
+    /// Required time (min), read by the user for the classification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_time_min: Option<Coefficient>,
+    /// Local axis along the depth of `slab`.
+    pub axis: SectionAxis,
+    pub slab: Slab,
+    /// Strain per kelvin of the exposed members.
+    pub thermal_expansion_per_k: Coefficient,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hot_properties: Vec<HotProperty>,
+    /// Exceptional rule and, for comparison, the normal one.
+    pub rule_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_rule_id: Option<Uuid>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SupportLossInput {
+    pub rule_id: Uuid,
+    pub removed_member_ids: Vec<Uuid>,
+    pub removed_support_ids: Vec<Uuid>,
+    /// Method that defines the loss.
+    pub method: NormReference,
+    /// Largest displacement of a node after the loss (m).
+    pub maximum_displacement_m: Coefficient,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalForces {
+    pub combination: String,
+    /// Tension positive, member axes (N, N·m).
+    pub forces: Forces,
+    pub provenance: ValueOrigin,
+}
+
+/// Isolated section, with forces that come from outside the model.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SectionInput {
+    pub concrete_id: Uuid,
+    pub section: ReinforcedSection,
+    pub stirrup_diameter_m: f64,
+    pub demands: Vec<ExternalForces>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BeamStretch {
+    pub name: String,
+    pub member_id: Uuid,
+    pub start_m: f64,
+    pub end_m: f64,
+    pub bars: Vec<Bar>,
+    pub stirrups: Stirrups,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Redistribution {
+    /// Support moment multiplied by `factor` at this node.
+    pub node_id: Uuid,
+    pub factor: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RedistributionLimits {
+    /// factor ≥ a + b·(x/d).
+    pub ductility: [Coefficient; 2],
+    pub minimum_factor: Coefficient,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BarChoice {
+    pub diameters_m: Vec<f64>,
+    pub maximum_count: u32,
+    /// Clear distance between bars (m).
+    pub clear_spacing_m: Coefficient,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BeamInput {
+    pub concrete_id: Uuid,
+    pub rule_id: Uuid,
+    /// Outline of the concrete, member axes; T and L include the flange.
+    pub outline_m: Vec<[f64; 2]>,
+    pub web_width_m: f64,
+    /// Largest flange width that works with the web.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_flange_m: Option<Coefficient>,
+    pub stretches: Vec<BeamStretch>,
+    /// Tension steel over the gross concrete.
+    pub minimum_steel_ratio: Coefficient,
+    /// Whole steel over the gross concrete.
+    pub maximum_steel_ratio: Coefficient,
+    /// Largest x/d at the ultimate state.
+    pub maximum_neutral_axis: Coefficient,
+    /// Smallest span over depth of the beam model.
+    pub minimum_span_depth: Coefficient,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redistribution: Vec<Redistribution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redistribution_limits: Option<RedistributionLimits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<BarChoice>,
+    pub shear: ShearModel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torsion: Option<TorsionModel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub openings: Vec<Opening>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_limits: Option<OpeningLimits>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColumnStretch {
+    /// Up to this fraction of the length.
+    pub end_fraction: f64,
+    pub section: ReinforcedSection,
+}
+
+/// What the local method has to cover. It decides which analysis may feed it,
+/// so that the same second order effect is never counted twice.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColumnRestraint {
+    /// Ends held by the structure: the analysis brings the global effect and
+    /// the local length is at most the length of the member.
+    BetweenNodes,
+    /// Isolated cantilever fixed at the start or at the end of the member:
+    /// first order forces, and the local method brings the whole effect.
+    FixedAtStart,
+    FixedAtEnd,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColumnCreep {
+    /// Creep coefficient times the sustained part of the load.
+    pub coefficient: Coefficient,
+}
+
+/// Difference between the sequence and the structure loaded at once, added to
+/// every combination.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockedIn {
+    pub stage_plan_id: Uuid,
+    pub factor: Coefficient,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColumnInput {
+    pub concrete_id: Uuid,
+    pub rule_id: Uuid,
+    pub member_id: Uuid,
+    pub stretches: Vec<ColumnStretch>,
+    pub stirrup_diameter_m: f64,
+    pub restraint: ColumnRestraint,
+    /// Bending about local y and about local z.
+    pub length_y: EffectiveLength,
+    pub length_z: EffectiveLength,
+    pub limits: ColumnLimits,
+    /// Absent: only the refined analysis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curvature_method: Option<CurvatureMethod>,
+    /// Refined analysis, also beside the simplified method for comparison.
+    pub refined: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creep: Option<ColumnCreep>,
+    /// Forces of the construction sequence, for columns on transfer beams.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_in: Option<LockedIn>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum CheckKind {
+    Stability(Box<StabilityInput>),
+    Deflection(Box<DeflectionInput>),
+    Vibration(Box<VibrationInput>),
+    Fatigue(Box<FatigueInput>),
+    Fire(Box<FireInput>),
+    SupportLoss(Box<SupportLossInput>),
+    ConcreteSection(Box<SectionInput>),
+    ConcreteBeam(Box<BeamInput>),
+    ConcreteColumn(Box<ColumnInput>),
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckInput {
+    pub name: String,
+    pub kind: CheckKind,
+}
+
+/// Every coefficient inside a record, found in its JSON form.
+pub fn coefficients(value: &Value) -> Vec<Coefficient> {
+    let mut out = Vec::new();
+    let mut stack = vec![value];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::Object(o) => {
+                if o.len() == 2
+                    && o.contains_key("reference")
+                    && let Ok(c) = serde_json::from_value(v.clone())
+                {
+                    out.push(c);
+                } else {
+                    stack.extend(o.values().rev());
+                }
+            }
+            Value::Array(a) => stack.extend(a.iter().rev()),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn same_norm(a: &str, b: &str) -> bool {
+    let clean = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+            .to_lowercase()
+    };
+    clean(a) == clean(b)
+}
+
+impl CodeEdition {
+    /// The rules executed must come from the edition linked to the project.
+    pub fn conflicts(&self, value: &Value) -> Option<String> {
+        coefficients(value)
+            .into_iter()
+            .find(|c| {
+                same_norm(&c.reference.norm, &self.norm)
+                    && c.reference.edition.trim() != self.edition.trim()
+            })
+            .map(|c| {
+                format!(
+                    "o coeficiente de {} usa a edição {} e o projeto está vinculado à edição {}",
+                    c.reference.item, c.reference.edition, self.edition
+                )
+            })
+    }
+}
+
+impl ConcreteInput {
+    pub fn error(&self) -> Option<String> {
+        let c = &self.code;
+        if ![
+            &self.name,
+            &c.norm,
+            &c.edition,
+            &c.amendments,
+            &c.verified_by,
+        ]
+        .iter()
+        .all(|t| text(t, 2_000))
+        {
+            return Some("informe nome, norma, edição, emendas e quem conferiu".into());
+        }
+        self.concrete
+            .error()
+            .or_else(|| self.steel.error())
+            .or_else(|| self.durability.error(&self.concrete))
+            .map(|e| format!("{}: {}", e.code, e.message.trim_end_matches('.')))
+            .or_else(|| {
+                serde_json::to_value(self)
+                    .ok()
+                    .and_then(|v| c.conflicts(&v))
+            })
+    }
+}
+
+/// What a check may point to.
+pub struct Scope<'a> {
+    pub members: &'a BTreeSet<Uuid>,
+    pub nodes: &'a BTreeSet<Uuid>,
+    pub supports: &'a BTreeSet<Uuid>,
+    pub actions: BTreeSet<Uuid>,
+    pub rules: BTreeSet<Uuid>,
+    pub laws: BTreeSet<Uuid>,
+    pub plans: BTreeSet<Uuid>,
+    pub concretes: BTreeSet<Uuid>,
+}
+
+fn all<'a>(
+    ids: impl IntoIterator<Item = &'a Uuid>,
+    set: &BTreeSet<Uuid>,
+    what: &str,
+) -> Result<(), String> {
+    ids.into_iter()
+        .find(|id| !set.contains(id))
+        .map_or(Ok(()), |id| Err(format!("{what} {id} inexistente")))
+}
+fn finite(v: &[f64], what: &str) -> Result<(), String> {
+    if v.iter().all(|v| v.is_finite()) {
+        Ok(())
+    } else {
+        Err(format!("{what}: valor não finito"))
+    }
+}
+fn positive(v: f64, what: &str) -> Result<(), String> {
+    if v.is_finite() && v > 0.0 {
+        Ok(())
+    } else {
+        Err(format!("{what}: valor positivo"))
+    }
+}
+fn none(e: Option<String>) -> Result<(), String> {
+    e.map_or(Ok(()), Err)
+}
+fn count(n: usize, min: usize, max: usize, what: &str) -> Result<(), String> {
+    if (min..=max).contains(&n) {
+        Ok(())
+    } else {
+        Err(format!("{what}: de {min} a {max}"))
+    }
+}
+fn unique<T: Ord>(v: impl IntoIterator<Item = T>, what: &str) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    if v.into_iter().all(|x| seen.insert(x)) {
+        Ok(())
+    } else {
+        Err(format!("{what} repetido"))
+    }
+}
+
+pub fn structural(family: MaterialFamily) -> StructuralMaterial {
+    match family {
+        MaterialFamily::Concrete => StructuralMaterial::Concrete,
+        MaterialFamily::Steel => StructuralMaterial::Steel,
+        MaterialFamily::Timber => StructuralMaterial::Timber,
+        MaterialFamily::Generic => StructuralMaterial::Generic,
+    }
+}
+
+impl CheckInput {
+    #[allow(clippy::too_many_lines)]
+    pub fn error(&self, s: &Scope<'_>) -> Result<(), String> {
+        match &self.kind {
+            CheckKind::Stability(c) => {
+                all([&c.rule_id], &s.rules, "regra")?;
+                count(c.storeys.len(), 1, 300, "pavimentos")?;
+                count(c.indicators.len(), 1, 10, "indicadores")?;
+                unique(c.storeys.iter().map(|x| x.name.as_str()), "pavimento")?;
+                for x in &c.storeys {
+                    count(x.node_ids.len(), 1, 10_000, "nós do pavimento")?;
+                    all(&x.node_ids, s.nodes, "nó")?;
+                }
+                all(&c.horizontal_action_ids, &s.actions, "ação")?;
+                finite(&[c.base_elevation_m], "cota da base")?;
+                if !text(&c.stiffness_hypothesis, 2_000) {
+                    return Err("declare a hipótese de rigidez usada no modelo".into());
+                }
+                c.indicators.iter().try_for_each(|i| none(i.error()))?;
+                none(
+                    c.torsion_ratio
+                        .as_ref()
+                        .and_then(|t| t.error("limite de torção", 1.0, 10.0)),
+                )?;
+                if let Some(d) = &c.drift {
+                    all([&d.rule_id], &s.rules, "regra")?;
+                    none(
+                        d.maximum_ratio
+                            .error("deslocamento relativo máximo", 1.0e-6, 0.2),
+                    )?;
+                }
+            }
+            CheckKind::Deflection(c) => {
+                count(c.member_ids.len(), 1, 100, "barras do vão")?;
+                all(&c.member_ids, s.members, "barra")?;
+                if !matches!(
+                    c.combination_kind,
+                    CombinationKind::ServiceQuasiPermanent
+                        | CombinationKind::ServiceFrequent
+                        | CombinationKind::ServiceRare
+                ) {
+                    return Err("deslocamentos usam combinação de serviço".into());
+                }
+                count(c.steps.len(), 1, 50, "etapas")?;
+                unique(c.steps.iter().map(|x| x.name.as_str()), "etapa")?;
+                for x in &c.steps {
+                    finite(&[x.time_days], "tempo")?;
+                    for l in &x.loads {
+                        all([&l.action_id], &s.actions, "ação")?;
+                        none(l.factor.error("fator de serviço", -10.0, 10.0))?;
+                    }
+                }
+                if c.steps.windows(2).any(|w| w[1].time_days < w[0].time_days)
+                    || !c.end_time_days.is_finite()
+                    || c.steps
+                        .last()
+                        .is_some_and(|x| c.end_time_days < x.time_days)
+                {
+                    return Err("tempos crescentes, com o fim depois da última etapa".into());
+                }
+                if let Some(m) = &c.cracked {
+                    all([&m.concrete_id], &s.concretes, "concreto")?;
+                    none(
+                        m.inertia_exponent
+                            .error("expoente da inércia efetiva", 1.0, 6.0),
+                    )?;
+                }
+                if let Some(d) = &c.deferred {
+                    all([&d.law_id], &s.laws, "lei no tempo")?;
+                    finite(&[d.casting_day], "dia da concretagem")?;
+                    none(d.creep_factor.error("fator da fluência", 0.0, 5.0))?;
+                    none(
+                        d.shrinkage_curvature
+                            .error("curvatura de retração", 0.0, 1000.0),
+                    )?;
+                    if c.steps.first().is_some_and(|x| x.time_days < d.casting_day) {
+                        return Err("a primeira etapa vem antes da concretagem".into());
+                    }
+                }
+                if !c.camber_m.is_finite() || c.camber_m < 0.0 {
+                    return Err("contraflecha nula ou positiva".into());
+                }
+                count(c.limits.len(), 1, 20, "limites")?;
+                for l in &c.limits {
+                    if !text(&l.purpose, 2_000)
+                        || (l.span_ratio.is_none() && l.absolute_m.is_none())
+                    {
+                        return Err(
+                            "cada limite tem finalidade e valor relativo ao vão ou absoluto".into(),
+                        );
+                    }
+                    none(
+                        l.span_ratio
+                            .as_ref()
+                            .and_then(|v| v.error("razão do vão", 1.0, 10_000.0)),
+                    )?;
+                    none(
+                        l.absolute_m
+                            .as_ref()
+                            .and_then(|v| v.error("limite absoluto (m)", 0.0, 1.0)),
+                    )?;
+                    let known = l
+                        .after_step
+                        .as_ref()
+                        .is_some_and(|n| c.steps.iter().any(|x| x.name == *n));
+                    if (l.kind == DeflectionKind::Incremental) != l.after_step.is_some()
+                        || (l.after_step.is_some() && !known)
+                    {
+                        return Err("o deslocamento incremental, e só ele, nomeia a etapa em que a vedação fica pronta".into());
+                    }
+                }
+            }
+            CheckKind::Vibration(c) => {
+                all([&c.excited_node_id, &c.measured_node_id], s.nodes, "nó")?;
+                if !text(&c.use_description, 2_000) {
+                    return Err("descreva o uso que produz a ação".into());
+                }
+                count(c.harmonics.len(), 1, 20, "harmônicos")?;
+                unique(c.harmonics.iter().map(|h| h.order), "harmônico")?;
+                for h in &c.harmonics {
+                    positive(h.amplitude_n, "amplitude")?;
+                    if h.order == 0 || !h.origin.stated() {
+                        return Err("harmônico com ordem, fonte e justificativa".into());
+                    }
+                }
+                let n = c.direction.iter().map(|v| v * v).sum::<f64>().sqrt();
+                if !n.is_finite() || (n - 1.0).abs() > 1.0e-6 {
+                    return Err("direção unitária".into());
+                }
+                let [a, b] = c.frequency_range_hz;
+                if !a.is_finite() || !b.is_finite() || a <= 0.0 || b < a || b > 1000.0 {
+                    return Err("faixa de frequência crescente, até 1000 Hz".into());
+                }
+                none(c.damping_ratio.error("amortecimento", 1.0e-5, 0.5))?;
+                none(
+                    c.maximum_acceleration_m_per_s2
+                        .error("aceleração máxima", 1.0e-6, 100.0),
+                )?;
+                none(
+                    c.minimum_frequency_hz
+                        .as_ref()
+                        .and_then(|v| v.error("frequência mínima", 1.0e-3, 1000.0)),
+                )?;
+                none(
+                    c.resonance_separation
+                        .as_ref()
+                        .and_then(|v| v.error("afastamento da ressonância", 0.0, 10.0)),
+                )?;
+            }
+            CheckKind::Fatigue(c) => {
+                all([&c.member_id], s.members, "barra")?;
+                finite(&c.point_m, "ponto da seção")?;
+                if !c.position_m.is_finite() || c.position_m < 0.0 {
+                    return Err("posição na barra nula ou positiva".into());
+                }
+                none(c.detail.error())?;
+                count(c.history.len(), 2, 2_000, "estados da história")?;
+                for h in &c.history {
+                    all(h.actions.iter().map(|a| &a.action_id), &s.actions, "ação")?;
+                    finite(
+                        &h.actions.iter().map(|a| a.factor).collect::<Vec<_>>(),
+                        "fator",
+                    )?;
+                }
+                positive(c.repetitions, "repetições da história")?;
+                if !c.history_origin.stated() {
+                    return Err("origem da história de ações".into());
+                }
+            }
+            CheckKind::Fire(c) => {
+                count(c.member_ids.len(), 1, 10_000, "barras expostas")?;
+                all(&c.member_ids, s.members, "barra")?;
+                unique(&c.member_ids, "barra exposta")?;
+                all(
+                    std::iter::once(&c.rule_id).chain(&c.normal_rule_id),
+                    &s.rules,
+                    "regra",
+                )?;
+                none(c.slab.error().map(|e| e.message))?;
+                none(
+                    c.thermal_expansion_per_k
+                        .error("dilatação térmica", 0.0, 1.0e-3),
+                )?;
+                none(
+                    c.required_time_min
+                        .as_ref()
+                        .and_then(|v| v.error("tempo requerido (min)", 1.0, 1440.0)),
+                )?;
+                if let Some(f) = &c.classification
+                    && (!text(&f.occupancy, 2_000)
+                        || !f.origin.stated()
+                        || !(f.building_height_m >= 0.0 && f.floor_area_m2 > 0.0))
+                {
+                    return Err("enquadramento com ocupação, altura, área e origem".into());
+                }
+                for h in &c.hot_properties {
+                    if !text(&h.name, 200) || !h.reference.stated() {
+                        return Err("propriedade a quente com nome e referência".into());
+                    }
+                    none(h.retained.error(&h.name))?;
+                }
+            }
+            CheckKind::SupportLoss(c) => {
+                all([&c.rule_id], &s.rules, "regra")?;
+                all(&c.removed_member_ids, s.members, "barra")?;
+                all(&c.removed_support_ids, s.supports, "apoio")?;
+                if c.removed_member_ids.is_empty() && c.removed_support_ids.is_empty() {
+                    return Err("diga qual barra ou apoio é perdido".into());
+                }
+                if !c.method.stated() {
+                    return Err("a perda de suporte só vale num método definido: informe norma, edição, item e condição".into());
+                }
+                none(
+                    c.maximum_displacement_m
+                        .error("deslocamento máximo", 1.0e-6, 10.0),
+                )?;
+            }
+            CheckKind::ConcreteSection(c) => {
+                all([&c.concrete_id], &s.concretes, "concreto")?;
+                count(c.demands.len(), 1, 1_000, "solicitações")?;
+                for d in &c.demands {
+                    if !text(&d.combination, 200) || !d.provenance.stated() {
+                        return Err("cada solicitação externa tem combinação e procedência".into());
+                    }
+                    finite(&[d.forces.n, d.forces.my, d.forces.mz], "esforços")?;
+                }
+                if !(0.0..=0.05).contains(&c.stirrup_diameter_m) {
+                    return Err("diâmetro do estribo de 0 a 50 mm".into());
+                }
+            }
+            CheckKind::ConcreteBeam(c) => {
+                all([&c.concrete_id], &s.concretes, "concreto")?;
+                all([&c.rule_id], &s.rules, "regra")?;
+                positive(c.web_width_m, "largura da alma")?;
+                count(c.stretches.len(), 1, 200, "trechos")?;
+                unique(c.stretches.iter().map(|x| x.name.as_str()), "trecho")?;
+                for x in &c.stretches {
+                    all([&x.member_id], s.members, "barra")?;
+                    if !(x.start_m >= 0.0 && x.end_m > x.start_m && x.end_m.is_finite()) {
+                        return Err(format!("trecho '{}' com início e fim crescentes", x.name));
+                    }
+                    none(x.stirrups.error())?;
+                }
+                none(c.minimum_steel_ratio.error("taxa mínima", 0.0, 0.05))?;
+                none(c.maximum_steel_ratio.error("taxa máxima", 0.0, 0.2))?;
+                none(c.maximum_neutral_axis.error("x/d máximo", 0.05, 1.0))?;
+                none(
+                    c.minimum_span_depth
+                        .error("vão sobre altura mínimo", 0.0, 50.0),
+                )?;
+                none(
+                    c.effective_flange_m
+                        .as_ref()
+                        .and_then(|v| v.error("largura colaborante", 0.01, 50.0)),
+                )?;
+                all(c.redistribution.iter().map(|r| &r.node_id), s.nodes, "nó")?;
+                unique(
+                    c.redistribution.iter().map(|r| r.node_id),
+                    "nó da redistribuição",
+                )?;
+                if c.redistribution
+                    .iter()
+                    .any(|r| !(0.1..=1.0).contains(&r.factor))
+                {
+                    return Err(
+                        "a redistribuição reduz o momento do apoio, com fator de 0,1 a 1".into(),
+                    );
+                }
+                match &c.redistribution_limits {
+                    None if !c.redistribution.is_empty() => {
+                        return Err(
+                            "redistribuição sem os limites de ductilidade que a autorizam".into(),
+                        );
+                    }
+                    Some(l) => {
+                        none(l.ductility[0].error("ductilidade, termo constante", 0.0, 1.0))?;
+                        none(l.ductility[1].error("ductilidade, termo de x/d", 0.0, 5.0))?;
+                        none(l.minimum_factor.error("redistribuição mínima", 0.1, 1.0))?;
+                    }
+                    None => {}
+                }
+                if let Some(b) = &c.choice {
+                    count(b.diameters_m.len(), 1, 20, "diâmetros")?;
+                    if b.diameters_m.iter().any(|d| !(0.003..=0.06).contains(d))
+                        || !(2..=40).contains(&b.maximum_count)
+                    {
+                        return Err("bitolas de 3 a 60 mm e de 2 a 40 barras".into());
+                    }
+                    none(b.clear_spacing_m.error("espaçamento livre", 0.001, 0.5))?;
+                }
+                none(c.shear.error())?;
+                none(c.torsion.as_ref().and_then(TorsionModel::error))?;
+                for o in &c.openings {
+                    let id = Uuid::parse_str(&o.member_id).map_err(|_| "abertura sem barra")?;
+                    all([&id], s.members, "barra")?;
+                    positive(o.width_m, "abertura")?;
+                    positive(o.height_m, "abertura")?;
+                    positive(o.centre_m, "abertura")?;
+                }
+                if let Some(l) = &c.opening_limits {
+                    none(l.height_ratio.error("altura da abertura", 0.0, 1.0))?;
+                    none(l.width_ratio.error("largura da abertura", 0.0, 5.0))?;
+                    none(
+                        l.support_distance_ratio
+                            .error("distância ao apoio", 0.0, 20.0),
+                    )?;
+                }
+            }
+            CheckKind::ConcreteColumn(c) => {
+                all([&c.concrete_id], &s.concretes, "concreto")?;
+                all([&c.rule_id], &s.rules, "regra")?;
+                all([&c.member_id], s.members, "barra")?;
+                if let Some(l) = &c.locked_in {
+                    all([&l.stage_plan_id], &s.plans, "sequência")?;
+                    none(l.factor.error("fator dos esforços de montagem", 0.0, 5.0))?;
+                }
+                count(c.stretches.len(), 1, 20, "trechos")?;
+                let ends: Vec<f64> = c.stretches.iter().map(|x| x.end_fraction).collect();
+                if ends.windows(2).any(|w| w[1] <= w[0])
+                    || ends[0] <= 0.0
+                    || ends.last() != Some(&1.0)
+                {
+                    return Err("trechos com frações crescentes até 1".into());
+                }
+                none(c.length_y.error())?;
+                none(c.length_z.error())?;
+                none(c.limits.error())?;
+                none(c.curvature_method.as_ref().and_then(CurvatureMethod::error))?;
+                if c.curvature_method.is_none() && !c.refined {
+                    return Err("escolha ao menos um método local".into());
+                }
+                none(
+                    c.creep
+                        .as_ref()
+                        .and_then(|k| k.coefficient.error("coeficiente de fluência", 0.0, 10.0)),
+                )?;
+                if !(0.0..=0.05).contains(&c.stirrup_diameter_m) {
+                    return Err("diâmetro do estribo de 0 a 50 mm".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn concrete_id(&self) -> Option<Uuid> {
+        match &self.kind {
+            CheckKind::Deflection(c) => c.cracked.as_ref().map(|m| m.concrete_id),
+            CheckKind::ConcreteSection(c) => Some(c.concrete_id),
+            CheckKind::ConcreteBeam(c) => Some(c.concrete_id),
+            CheckKind::ConcreteColumn(c) => Some(c.concrete_id),
+            _ => None,
+        }
+    }
+}

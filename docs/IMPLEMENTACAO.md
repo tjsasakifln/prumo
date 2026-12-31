@@ -39,6 +39,16 @@ O planejamento integral permanece nas 250 issues. Esta página identifica o incr
 | PRU-033 | Vento estático por zonas e direções, com pressão interna e resultantes conferidas (incremento na branch, issue aberta) | [Matriz PRU-033](evidencias/PRU-033.md) |
 | PRU-034 | Domínio do método estático, resposta longitudinal a rajadas e históricos de túnel (incremento na branch, issue aberta) | [Matriz PRU-034](evidencias/PRU-034.md) |
 | PRU-035 | Ação sísmica estática equivalente e espectral, com regularidade e pendências de ductilidade (incremento na branch, issue aberta) | [Matriz PRU-035](evidencias/PRU-035.md) |
+| PRU-036 | Estabilidade global, deslocabilidade e deriva (incremento na branch, issue aberta) | [Matriz PRU-036](evidencias/PRU-036.md) |
+| PRU-037 | Deslocamentos imediatos, diferidos e recalques (incremento na branch, issue aberta) | [Matriz PRU-037](evidencias/PRU-037.md) |
+| PRU-038 | Vibração em serviço, fadiga e ações repetidas (incremento na branch, issue aberta) | [Matriz PRU-038](evidencias/PRU-038.md) |
+| PRU-039 | Ações térmicas, incêndio e situações excepcionais (incremento na branch, issue aberta) | [Matriz PRU-039](evidencias/PRU-039.md) |
+| PRU-040 | Exploração de resultados e explicação verificável (incremento na branch, issue aberta) | [Matriz PRU-040](evidencias/PRU-040.md) |
+| PRU-041 | Materiais de concreto, durabilidade e hipóteses (incremento na branch, issue aberta) | [Matriz PRU-041](evidencias/PRU-041.md) |
+| PRU-042 | Seções de concreto e interação N-Mx-My (incremento na branch, issue aberta) | [Matriz PRU-042](evidencias/PRU-042.md) |
+| PRU-043 | Vigas à flexão, força normal e ductilidade (incremento na branch, issue aberta) | [Matriz PRU-043](evidencias/PRU-043.md) |
+| PRU-044 | Cisalhamento, torção e interação em vigas (incremento na branch, issue aberta) | [Matriz PRU-044](evidencias/PRU-044.md) |
+| PRU-045 | Pilares, esbeltez e segunda ordem local (incremento na branch, issue aberta) | [Matriz PRU-045](evidencias/PRU-045.md) |
 | Demais PRU-036 a PRU-250 | Planejadas ou em incremento nas suas branches | [Roadmap](../ROADMAP.md) |
 
 O primeiro incremento das PRU-011 a PRU-015 foi integrado pela PR #259. A PR #262 consolidou a base e os aceites das PRU-006 a PRU-010. A [PR #263](https://github.com/tjsasakifln/prumo/pull/263) e o [registro conjunto PRU-011 a PRU-015](evidencias/PRU-011-015.md) distinguem a matriz inicial, as correções e os ensaios da versão revisada. A ordem de aceite segue os estados registrados nas issues.

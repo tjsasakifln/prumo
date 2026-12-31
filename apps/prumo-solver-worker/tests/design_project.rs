@@ -1197,3 +1197,7 @@ fn tunnel_history_and_gust_match_the_single_degree_solution() {
     assert!(b.comfort.peak_acceleration_m_per_s2[0] < a.comfort.peak_acceleration_m_per_s2[0]);
     assert!(a.strength.gust_factor > 1.0);
 }
+
+/// PRU-036 a PRU-045.
+#[path = "design_project/checks.rs"]
+mod checks;
