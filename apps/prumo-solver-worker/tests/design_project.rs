@@ -1202,6 +1202,10 @@ fn tunnel_history_and_gust_match_the_single_degree_solution() {
 #[path = "design_project/checks.rs"]
 mod checks;
 
+/// PRU-051.
+#[path = "design_project/beam_details.rs"]
+mod beam_details;
+
 /// PRU-046 a PRU-050.
 #[path = "design_project/slabs.rs"]
 mod slabs;

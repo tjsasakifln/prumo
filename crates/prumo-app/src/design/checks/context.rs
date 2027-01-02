@@ -182,6 +182,37 @@ impl Response {
         v.iter_mut().zip(b.1).for_each(|(x, y)| *x += t * (y - *x));
         Some(v)
     }
+
+    /// Como `at`, mas os momentos entre estações vêm da integral do
+    /// cortante interpolado (exata com cortante linear, isto é, carga
+    /// uniforme no trecho): dMy/dx = ±Vz e dMz/dx = ±Vy, com o sinal tirado
+    /// das próprias estações. Sem essa coerência, fica a interpolação linear.
+    pub fn at_integrated(&self, member: &str, x: f64) -> Option<[f64; 6]> {
+        let mut v = self.at(member, x)?;
+        let s = self.members.get(member)?;
+        let k = s.partition_point(|p| p.0 < x);
+        if k == 0 || k >= s.len() || s[k].0 == x {
+            return Some(v);
+        }
+        let (a, b) = (s[k - 1], s[k]);
+        let h = b.0 - a.0;
+        let u = x - a.0;
+        for (m, q) in [(4, 2), (5, 1)] {
+            let whole = (a.1[q] + b.1[q]) / 2.0 * h;
+            let change = b.1[m] - a.1[m];
+            let scale = change.abs().max(whole.abs()).max(1.0);
+            if whole.abs() < 1.0e-9 * scale {
+                continue;
+            }
+            let sign = change / whole;
+            if (sign.abs() - 1.0).abs() > 1.0e-6 {
+                continue;
+            }
+            let partial = a.1[q] * u + (b.1[q] - a.1[q]) * u * u / (2.0 * h);
+            v[m] = a.1[m] + sign.signum() * partial;
+        }
+        Some(v)
+    }
 }
 
 /// Regra usada, com cada combinação em texto.

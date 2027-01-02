@@ -386,6 +386,49 @@ fn wall() -> Value {
         json!({"concrete_id":id(),"rule_id":id(),"surface_id":id(),"cuts":list(cut,1,50),"cast_in_place_system":boolean()}),
     )
 }
+fn beam_detailing() -> Value {
+    let point = list(number(), 2, 2);
+    let span = mixed(
+        &[],
+        &[],
+        json!({"member_id":id(),"outline_m":list(point.clone(), 3, 200),"web_width_m":positive()}),
+    );
+    let line = mixed(&[], &[], json!({"name":text(),"position_m":point}));
+    let bar = mixed(
+        &[],
+        &[],
+        json!({"line":text(),"diameter_m":positive(),"start_m":{"type":"number","minimum":0},"end_m":positive(),
+            "hooks_m?":list(json!({"type":"number","minimum":0}), 2, 2)}),
+    );
+    let stirrups = mixed(
+        &[],
+        &[],
+        json!({"diameter_m":positive(),"legs":{"type":"integer","minimum":2,"maximum":20},"spacing_m":positive()}),
+    );
+    let zone = mixed(
+        &[],
+        &[],
+        json!({"start_m":{"type":"number","minimum":0},"end_m":positive(),"stirrups":stirrups}),
+    );
+    let width = mixed(&[], &[], json!({"node_id":id(),"width_m":positive()}));
+    mixed(
+        &[
+            "bond_strength_pa",
+            "hook_factor",
+            "minimum_hook_diameters",
+            "lap_factor",
+            "lap_region_factor",
+            "maximum_lapped_fraction",
+            "clear_spacing_m",
+            "maximum_stirrup_spacing_m",
+            "minimum_support_anchorage_m",
+            "steel_density_kg_m3",
+        ],
+        &[],
+        json!({"concrete_id":id(),"rule_id":id(),"spans":list(span,1,50),"lines":list(line,1,100),"bars":list(bar,1,1000),
+            "stirrups":list(zone,1,200),"supports":list(width,0,50),"shear":shear(),"torsion?":torsion()}),
+    )
+}
 fn strut_tie() -> Value {
     let point = list(number(), 2, 2);
     let vector = list(number(), 3, 3);
@@ -539,6 +582,7 @@ pub(super) fn check() -> Value {
         one("cracking", cracking()),
         one("wall", wall()),
         one("strut_tie", strut_tie()),
+        one("beam_detailing", beam_detailing()),
     ]});
     mixed(&[], &[], json!({"name":text(),"kind":kind}))
 }

@@ -11,6 +11,7 @@ pub mod constitutive;
 pub mod cracking;
 pub mod declared;
 pub mod deflection;
+pub mod detailing;
 pub mod fiber;
 pub mod gust;
 pub mod punching;

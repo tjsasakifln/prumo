@@ -1,6 +1,7 @@
 //! PRU-036 a PRU-045: verificações declaradas nas bases de cálculo, todas no
 //! mesmo formato de resultado. Uma verificação impedida não produz valor: diz
 //! o estado e o motivo.
+mod beam_detail;
 mod concrete;
 mod context;
 mod cracking;
@@ -16,6 +17,9 @@ use super::actions::{ActionSummary, translate_actions};
 use super::{DesignOutcome, Run, Solve, combine::Governing, common_refusals};
 use crate::analysis::{issue, translate_with_cancel};
 use crate::{AppError, LinearAnalysisOptions};
+pub use beam_detail::{
+    BarMark, BeamDetailingDetail, DetailSection, DetailSpanReport, LapReport, PlacedBar,
+};
 pub use concrete::{
     BarAlternative, ColumnReport, ColumnState, ConcreteBasis, ConcreteDetail, SectionResult,
     ShearResult,
@@ -85,6 +89,7 @@ pub enum CheckDetail {
     Cracking(Box<CrackingDetail>),
     Wall(Box<WallDetail>),
     StrutTie(Box<StrutTieDetail>),
+    BeamDetailing(Box<BeamDetailingDetail>),
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -318,6 +323,7 @@ pub(super) fn run(
             CheckKind::Cracking(s) => cracking::run(&cx, s),
             CheckKind::Wall(s) => wall::run(&cx, s),
             CheckKind::StrutTie(s) => strut_tie::run(&cx, s),
+            CheckKind::BeamDetailing(s) => beam_detail::run(&cx, s),
         };
         let (verifications, hypotheses, rules, detail) = match body {
             Ok(b) => (b.verifications, b.hypotheses, b.rules, Some(b.detail)),

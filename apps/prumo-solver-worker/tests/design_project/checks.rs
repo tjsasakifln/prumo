@@ -983,7 +983,7 @@ fn stretch(name: &str, member: Uuid, bottom: f64, top: f64) -> Value {
 
 /// Momento resistente à mão com armadura simples e dupla: equilíbrio com
 /// bissecção escrita aqui, parábola-retângulo integrada em forma fechada.
-fn hand_moment(b: f64, d: f64, dc: f64, bottom: f64, top: f64) -> f64 {
+pub fn hand_moment(b: f64, d: f64, dc: f64, bottom: f64, top: f64) -> f64 {
     let fc = 16.0e6;
     let steel = |e: f64| (200.0e9 * e).clamp(-400.0e6, 400.0e6);
     let (mut lo, mut hi) = (1.0e-4, d);

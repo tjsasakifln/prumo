@@ -683,6 +683,87 @@ pub struct WallInput {
     pub maximum_bar_spacing_m: Coefficient,
 }
 
+/// PRU-051: one analytical member of the beam line, with its own section.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DetailSpan {
+    pub member_id: Uuid,
+    /// Concrete outline in the detail frame (y, z), shared by all spans.
+    pub outline_m: Vec<[f64; 2]>,
+    pub web_width_m: f64,
+}
+
+/// Longitudinal position of bars in the section, in the detail frame.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BarLine {
+    pub name: String,
+    pub position_m: [f64; 2],
+}
+
+/// Straight bar along the beam line, measured from the start of the first
+/// span. Bars of the same line that overlap are lapped.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DetailBar {
+    pub line: String,
+    pub diameter_m: f64,
+    pub start_m: f64,
+    pub end_m: f64,
+    /// Hook extension at each end (0 without hook).
+    #[serde(default)]
+    pub hooks_m: [f64; 2],
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StirrupZone {
+    pub start_m: f64,
+    pub end_m: f64,
+    pub stirrups: Stirrups,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SupportWidth {
+    pub node_id: Uuid,
+    pub width_m: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BeamDetailingInput {
+    pub concrete_id: Uuid,
+    pub rule_id: Uuid,
+    pub spans: Vec<DetailSpan>,
+    pub lines: Vec<BarLine>,
+    pub bars: Vec<DetailBar>,
+    pub stirrups: Vec<StirrupZone>,
+    pub supports: Vec<SupportWidth>,
+    pub shear: ShearModel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torsion: Option<TorsionModel>,
+    /// Design bond stress of the ribbed bars.
+    pub bond_strength_pa: Coefficient,
+    /// Anchorage length with a hook over the straight one.
+    pub hook_factor: Coefficient,
+    /// Smallest hook extension, in bar diameters, for the hook factor.
+    pub minimum_hook_diameters: Coefficient,
+    /// Lap length over the anchorage length.
+    pub lap_factor: Coefficient,
+    /// Laps whose centres are closer than this factor times the lap length
+    /// are in the same region.
+    pub lap_region_factor: Coefficient,
+    /// Largest share of the bars of a face lapped in the same region.
+    pub maximum_lapped_fraction: Coefficient,
+    /// Clear distance between bars of different lines.
+    pub clear_spacing_m: Coefficient,
+    pub maximum_stirrup_spacing_m: Coefficient,
+    /// Smallest straight length past the inner face of an end support.
+    pub minimum_support_anchorage_m: Coefficient,
+    pub steel_density_kg_m3: Coefficient,
+}
+
 /// Plane of a strut-and-tie region in global coordinates.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -822,6 +903,7 @@ pub enum CheckKind {
     Cracking(Box<CrackingInput>),
     Wall(Box<WallInput>),
     StrutTie(Box<StrutTieInput>),
+    BeamDetailing(Box<BeamDetailingInput>),
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -1620,6 +1702,105 @@ impl CheckInput {
                         .error("espaçamento máximo das barras", 0.01, 10.0),
                 )?;
             }
+            CheckKind::BeamDetailing(c) => {
+                all([&c.concrete_id], &s.concretes, "concreto")?;
+                all([&c.rule_id], &s.rules, "regra")?;
+                count(c.spans.len(), 1, 50, "vãos")?;
+                all(c.spans.iter().map(|x| &x.member_id), s.members, "barra")?;
+                unique(c.spans.iter().map(|x| x.member_id), "barra do vão")?;
+                for x in &c.spans {
+                    count(x.outline_m.len(), 3, 200, "contorno")?;
+                    finite(&x.outline_m.concat(), "vértice")?;
+                    positive(x.web_width_m, "largura da alma")?;
+                }
+                count(c.lines.len(), 1, 100, "posições de barras")?;
+                unique(c.lines.iter().map(|x| x.name.as_str()), "posição")?;
+                for x in &c.lines {
+                    if !text(&x.name, 200) {
+                        return Err("posição sem nome".into());
+                    }
+                    finite(&x.position_m, "posição")?;
+                }
+                count(c.bars.len(), 1, 1000, "barras")?;
+                for b in &c.bars {
+                    if !c.lines.iter().any(|l| l.name == b.line) {
+                        return Err(format!("barra em posição inexistente '{}'", b.line));
+                    }
+                    if !(0.005..=0.05).contains(&b.diameter_m) {
+                        return Err("bitola de 5 a 50 mm".into());
+                    }
+                    if !(b.start_m >= 0.0 && b.end_m > b.start_m && b.end_m.is_finite()) {
+                        return Err("barra com início e fim crescentes".into());
+                    }
+                    if b.hooks_m
+                        .iter()
+                        .any(|h| !(h.is_finite() && (0.0..=2.0).contains(h)))
+                    {
+                        return Err("gancho com extensão de 0 a 2 m".into());
+                    }
+                }
+                // Na mesma posição, cada barra se sobrepõe no máximo à
+                // anterior e à seguinte, sem ficar contida em outra.
+                for l in &c.lines {
+                    let mut own: Vec<&DetailBar> =
+                        c.bars.iter().filter(|b| b.line == l.name).collect();
+                    own.sort_by(|a, b| a.start_m.total_cmp(&b.start_m));
+                    for (i, b) in own.iter().enumerate().skip(1) {
+                        let before = own[i - 1];
+                        if b.end_m <= before.end_m || b.start_m == before.start_m {
+                            return Err(format!("barra contida em outra na posição '{}'", l.name));
+                        }
+                        if i > 1 && b.start_m < own[i - 2].end_m {
+                            return Err(format!("três barras sobrepostas na posição '{}'", l.name));
+                        }
+                    }
+                }
+                count(c.stirrups.len(), 1, 200, "trechos de estribos")?;
+                for z in &c.stirrups {
+                    if !(z.start_m >= 0.0 && z.end_m > z.start_m && z.end_m.is_finite()) {
+                        return Err("trecho de estribos com início e fim crescentes".into());
+                    }
+                    none(z.stirrups.error())?;
+                }
+                let mut zones: Vec<&StirrupZone> = c.stirrups.iter().collect();
+                zones.sort_by(|a, b| a.start_m.total_cmp(&b.start_m));
+                if zones.windows(2).any(|w| w[1].start_m < w[0].end_m) {
+                    return Err("trechos de estribos sobrepostos".into());
+                }
+                all(c.supports.iter().map(|x| &x.node_id), s.nodes, "nó")?;
+                unique(c.supports.iter().map(|x| x.node_id), "apoio")?;
+                for x in &c.supports {
+                    positive(x.width_m, "largura do apoio")?;
+                }
+                none(c.shear.error())?;
+                none(c.torsion.as_ref().and_then(TorsionModel::error))?;
+                none(c.bond_strength_pa.error("aderência", 1.0e5, 2.0e7))?;
+                none(c.hook_factor.error("fator de gancho", 0.1, 1.0))?;
+                none(c.lap_factor.error("fator de transpasse", 1.0, 5.0))?;
+                none(
+                    c.minimum_hook_diameters
+                        .error("extensão mínima do gancho", 0.0, 50.0),
+                )?;
+                none(
+                    c.lap_region_factor
+                        .error("alcance da região de emendas", 0.0, 5.0),
+                )?;
+                none(c.maximum_lapped_fraction.error("fração emendada", 0.0, 1.0))?;
+                none(c.clear_spacing_m.error("espaçamento livre", 0.001, 0.5))?;
+                none(c.maximum_stirrup_spacing_m.error(
+                    "espaçamento máximo de estribos",
+                    0.01,
+                    1.0,
+                ))?;
+                none(
+                    c.minimum_support_anchorage_m
+                        .error("ancoragem mínima no apoio", 0.0, 2.0),
+                )?;
+                none(
+                    c.steel_density_kg_m3
+                        .error("massa específica do aço", 7000.0, 8500.0),
+                )?;
+            }
             CheckKind::StrutTie(c) => {
                 all([&c.concrete_id], &s.concretes, "concreto")?;
                 all([&c.rule_id], &s.rules, "regra")?;
@@ -1750,6 +1931,7 @@ impl CheckInput {
             CheckKind::Cracking(c) => Some(c.concrete_id),
             CheckKind::Wall(c) => Some(c.concrete_id),
             CheckKind::StrutTie(c) => Some(c.concrete_id),
+            CheckKind::BeamDetailing(c) => Some(c.concrete_id),
             _ => None,
         }
     }

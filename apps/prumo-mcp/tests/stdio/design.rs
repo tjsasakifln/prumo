@@ -497,3 +497,107 @@ async fn checks_and_results_through_mcp_match_the_ui_service() {
     assert_eq!(theirs["emission"]["allowed"], false);
     client.cancel().await.unwrap();
 }
+
+/// PRU-051: detalhamento de viga pelo MCP, com o mesmo resultado da
+/// interface. Balanço de 4 m engastado, 10 kN na ponta e 3 kN/m, fator 1,5;
+/// na face do apoio (0,15 m) a força a ancorar é M/z + V/2 com z = 0,9·0,35
+/// m, e 2 φ 25 com gancho de 0,3 m pedem 0,7·lb·F/(As·fyd), mais que os
+/// 0,15 m disponíveis.
+#[tokio::test]
+async fn beam_detailing_through_mcp_matches_the_ui_service() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("detalhe.prumo");
+    let (host, _, _) = cantilever(&path);
+    let project = host.read().unwrap();
+    let member = project.model.analytical_members[0].id;
+    let root = project.model.analytical_members[0].start_node_id;
+    let mut loads: Vec<Value> = project
+        .model
+        .actions
+        .iter()
+        .map(|a| json!({"nodal_action":{"action_id":a.id}}))
+        .collect();
+    loads.push(json!({"member_line":{"member_id":member,"start_m":0.0,"end_m":L,"start_n_per_m":[0, 0, -3000.0],"end_n_per_m":[0, 0, -3000.0]}}));
+    let client = sdk_options(&path, &["--scopes", "read,model,calculation"], false).await;
+    let tools = client.list_all_tools().await.unwrap();
+    let schema = |tool: &str| {
+        serde_json::to_value(&tools.iter().find(|t| t.name == tool).unwrap().input_schema).unwrap()
+    };
+    let edit_schema = schema("prumo.model.edit")["properties"]["edit"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["properties"]["edit"]["const"] == "edit_design_basis")
+        .unwrap()["properties"]["command"]
+        .clone();
+    let (rule, material) = (Uuid::new_v4(), Uuid::new_v4());
+    let commands = [
+        json!({"operation":"put_action","id":Uuid::new_v4(),"action":action("Uso", "occupancy", "variable", json!(loads))}),
+        json!({"operation":"put_rule","id":rule,"rule":{"name":"última","kind":"ultimate_normal","permanent_grouping":"together","permanent":[],"variable":[{"category":"occupancy","leading":[c(1.5)],"companion":[c(1.0)]}]}}),
+        json!({"operation":"put_concrete","id":material,"concrete":concrete()}),
+        json!({"operation":"put_check","id":Uuid::new_v4(),"check":{"name":"Detalhe","kind":{"beam_detailing":{"concrete_id":material,"rule_id":rule,
+            "spans":[{"member_id":member,"outline_m":[[0.0, 0.0], [0.2, 0.0], [0.2, 0.4], [0.0, 0.4]],"web_width_m":0.2}],
+            "lines":[{"name":"S1","position_m":[0.05, 0.35]},{"name":"S2","position_m":[0.15, 0.35]},{"name":"I1","position_m":[0.05, 0.04]},{"name":"I2","position_m":[0.15, 0.04]}],
+            "bars":[{"line":"S1","diameter_m":0.025,"start_m":0.0,"end_m":L,"hooks_m":[0.3, 0.0]},{"line":"S2","diameter_m":0.025,"start_m":0.0,"end_m":L,"hooks_m":[0.3, 0.0]},
+                {"line":"I1","diameter_m":0.01,"start_m":0.0,"end_m":L},{"line":"I2","diameter_m":0.01,"start_m":0.0,"end_m":L}],
+            "stirrups":[{"start_m":0.0,"end_m":L,"stirrups":{"diameter_m":0.008,"legs":2,"spacing_m":0.15}}],
+            "supports":[{"node_id":root,"width_m":0.3}],
+            "shear":{"strut_factor":c(0.25),"concrete_factor":c(0.6),"tensile_strength_pa":c(1.4e6),"strut_angle_deg":c(45.0),"lever_arm_ratio":c(0.9),"maximum_stirrup_stress_pa":c(400.0e6),"minimum_ratio":c(0.001),"spacing_low":[c(0.6), c(0.3)],"spacing_high":[c(0.3), c(0.2)],"spacing_change":c(0.67)},
+            "bond_strength_pa":c(2.5e6),"hook_factor":c(0.7),"minimum_hook_diameters":c(5.0),"lap_factor":c(1.5),"lap_region_factor":c(1.3),"maximum_lapped_fraction":c(0.5),"clear_spacing_m":c(0.025),
+            "maximum_stirrup_spacing_m":c(0.3),"minimum_support_anchorage_m":c(0.1),"steel_density_kg_m3":c(7850.0)}}}}),
+    ];
+    for command in commands {
+        assert!(conforms(&command, &edit_schema), "{command}");
+        if command["operation"] == "put_check" {
+            let mut extra = command.clone();
+            extra["check"]["kind"]["beam_detailing"]["path"] = json!("/tmp");
+            assert!(!conforms(&extra, &edit_schema));
+        }
+        let revision = host.read().unwrap().revision;
+        let answer = call(&client, "prumo.model.edit", json!({"expected_revision":revision,"edit":{"edit":"edit_design_basis","command":command}})).await;
+        assert!(answer.is_object(), "{answer}");
+    }
+    let request =
+        json!({"expected_revision":host.read().unwrap().revision,"request":{"checks":{}}});
+    assert!(conforms(&request, &schema("prumo.design.run")));
+    let report = call(&client, "prumo.design.run", request).await;
+    assert_eq!(report["status"], "solved", "{}", report["issues"]);
+    assert_eq!(report["engineering_release"], false);
+    let detailing = &report["outcome"]["checks"]["checks"][0];
+    assert_eq!(detailing["state"], "does_not_satisfy", "{detailing}");
+    let anchor = detailing["verifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "ancoragem no apoio inicial, face superior")
+        .unwrap();
+    let face = 0.15;
+    let moment = 1.5 * (10.0e3 * (L - face) + 3000.0 * (L - face).powi(2) / 2.0);
+    let shear = 1.5 * (10.0e3 + 3000.0 * (L - face));
+    let force = moment / (0.9 * 0.35) + shear / 2.0;
+    let lb = 0.025 / 4.0 * 400.0e6 / 2.5e6;
+    let area = 2.0 * std::f64::consts::PI * 0.025 * 0.025 / 4.0;
+    let need = 0.7 * lb * force / (area * 400.0e6);
+    assert!(
+        (anchor["limit"].as_f64().unwrap() - need).abs() < 1e-6 * need,
+        "{anchor}"
+    );
+    assert!((anchor["demand"].as_f64().unwrap() - face).abs() < 1e-12);
+    assert_eq!(anchor["state"], "does_not_satisfy");
+    let detail = &detailing["detail"]["beam_detailing"];
+    assert_eq!(detail["marks"][0]["cut_length_m"], json!(L + 0.3));
+    assert!(detail["drawing_svg"].as_str().unwrap().contains("N1 ø25"));
+    // A interface usa o mesmo serviço: mesmo resultado.
+    let ui = calculation(&path);
+    let ours = ui
+        .run_design(
+            host.read().unwrap().revision,
+            DesignRequest::Checks(Box::default()),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&ours.outcome).unwrap(),
+        report["outcome"]
+    );
+}

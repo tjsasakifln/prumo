@@ -136,7 +136,7 @@ pub(super) fn basis<'a>(cx: &'a Context<'_>, id: Uuid) -> Step<(&'a ConcreteInpu
     ))
 }
 
-fn section<'m>(
+pub(super) fn section<'m>(
     c: &'m ConcreteInput,
     outline: &[[f64; 2]],
     openings: &[Vec<[f64; 2]>],
@@ -223,7 +223,12 @@ fn cover(s: &Section<'_>, stirrup: f64, c: &ConcreteInput, element: &str) -> Ver
     ))
 }
 
-fn bending(name: &str, element: &str, combination: &str, c: &SectionCapacity) -> Verification {
+pub(super) fn bending(
+    name: &str,
+    element: &str,
+    combination: &str,
+    c: &SectionCapacity,
+) -> Verification {
     let m = c.demand.my.hypot(c.demand.mz);
     let (demand, limit, unit) = if c.resistance.my == 0.0 && c.resistance.mz == 0.0 {
         (c.demand.n, c.resistance.n.abs(), "N")
@@ -301,7 +306,7 @@ pub(super) fn isolated(cx: &Context<'_>, c: &SectionInput) -> Step<Body> {
 
 /// Esforços de cálculo: segunda ordem direta, ou combinação majorada pela
 /// verificação de estabilidade da mesma regra.
-fn design_forces(
+pub(super) fn design_forces(
     cx: &Context<'_>,
     rule: Uuid,
 ) -> Step<(Rc<Combined>, Vec<Response>, String, bool)> {
