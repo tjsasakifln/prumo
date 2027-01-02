@@ -18,6 +18,7 @@ pub mod repeated;
 pub mod seismic;
 pub mod slab;
 pub mod stability;
+pub mod strut_tie;
 pub mod thermal;
 pub mod time_dependent;
 pub mod tunnel;

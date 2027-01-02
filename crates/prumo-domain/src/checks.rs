@@ -683,6 +683,128 @@ pub struct WallInput {
     pub maximum_bar_spacing_m: Coefficient,
 }
 
+/// Plane of a strut-and-tie region in global coordinates.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlaneFrame {
+    pub origin_m: [f64; 3],
+    pub u: [f64; 3],
+    pub v: [f64; 3],
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StmSupport {
+    Pin {},
+    Roller { direction: [f64; 2] },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StmNode {
+    pub name: String,
+    pub position_m: [f64; 2],
+    /// Width of the bearing plate or loaded face, for loads and supports.
+    #[serde(default)]
+    pub bearing_width_m: Option<f64>,
+    #[serde(default)]
+    pub support: Option<StmSupport>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StmRole {
+    Strut,
+    Tie,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StrutShape {
+    Prismatic,
+    Bottle,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StmMember {
+    pub name: String,
+    pub nodes: [String; 2],
+    pub role: StmRole,
+    /// Strut width at its nodes (m).
+    #[serde(default)]
+    pub width_m: Option<f64>,
+    #[serde(default)]
+    pub shape: Option<StrutShape>,
+    /// Tie steel (m²) and bar diameter (m).
+    #[serde(default)]
+    pub steel_area_m2: Option<f64>,
+    #[serde(default)]
+    pub bar_diameter_m: Option<f64>,
+    /// Straight anchorage available beyond each node; absent where the tie
+    /// goes on as another tie in line.
+    #[serde(default)]
+    pub anchorage_m: [Option<f64>; 2],
+}
+
+/// What acts on the region at a node: the end of an analytical member
+/// outside the region, or the reaction of an analytical support inside it.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StmSource {
+    MemberEnd {
+        member_id: Uuid,
+        member_end: MemberEnd,
+    },
+    Support {
+        node_id: Uuid,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StmLoad {
+    pub node: String,
+    pub source: StmSource,
+    /// Second node: the force and the in-plane moment of the member end
+    /// are split into two forces at `node` and here (chords of a section).
+    #[serde(default)]
+    pub couple_node: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StrutTieInput {
+    pub concrete_id: Uuid,
+    pub rule_id: Uuid,
+    pub frame: PlaneFrame,
+    pub thickness_m: f64,
+    pub outline: Vec<[f64; 2]>,
+    #[serde(default)]
+    pub openings: Vec<Vec<[f64; 2]>>,
+    pub nodes: Vec<StmNode>,
+    pub members: Vec<StmMember>,
+    pub loads: Vec<StmLoad>,
+    /// Analytical members that model the region itself: their ends inside
+    /// it are internal and their forces are not loads.
+    #[serde(default)]
+    pub region_members: Vec<Uuid>,
+    /// Largest reaction of the model supports over the largest load: the
+    /// loads that enter the region have to balance, and the supports only
+    /// hold the model in place.
+    pub balance_tolerance: Coefficient,
+    /// Smallest anchorage: fraction of the length at fyd, multiple of the
+    /// bar diameter and absolute length (m).
+    pub minimum_anchorage: [Coefficient; 3],
+    pub strut_factor_prismatic: Coefficient,
+    pub strut_factor_bottle: Coefficient,
+    pub node_factor_ccc: Coefficient,
+    pub node_factor_cct: Coefficient,
+    pub node_factor_ctt: Coefficient,
+    pub bond_strength_pa: Coefficient,
+    pub minimum_angle_deg: Coefficient,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum CheckKind {
@@ -699,6 +821,7 @@ pub enum CheckKind {
     Punching(Box<PunchingInput>),
     Cracking(Box<CrackingInput>),
     Wall(Box<WallInput>),
+    StrutTie(Box<StrutTieInput>),
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -809,6 +932,43 @@ fn all<'a>(
         .find(|id| !set.contains(id))
         .map_or(Ok(()), |id| Err(format!("{what} {id} inexistente")))
 }
+/// Simple outline and openings strictly inside it, without crossings.
+fn polygon_error(outline: &[[f64; 2]], openings: &[Vec<[f64; 2]>]) -> Result<(), String> {
+    let side = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| {
+        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    };
+    let cross = |a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]| {
+        side(c, d, a) * side(c, d, b) < 0.0 && side(a, b, c) * side(a, b, d) < 0.0
+    };
+    let edges = |r: &[[f64; 2]]| -> Vec<[[f64; 2]; 2]> {
+        (0..r.len()).map(|i| [r[i], r[(i + 1) % r.len()]]).collect()
+    };
+    let rings: Vec<&[[f64; 2]]> = std::iter::once(outline)
+        .chain(openings.iter().map(Vec::as_slice))
+        .collect();
+    let all: Vec<[[f64; 2]; 2]> = rings.iter().flat_map(|r| edges(r)).collect();
+    for (i, e) in all.iter().enumerate() {
+        if all[i + 1..].iter().any(|f| cross(e[0], e[1], f[0], f[1])) {
+            return Err("contorno ou abertura com arestas que se cruzam".into());
+        }
+    }
+    let inside = |ring: &[[f64; 2]], p: [f64; 2]| {
+        let mut c = false;
+        for [a, b] in edges(ring) {
+            if (a[1] > p[1]) != (b[1] > p[1])
+                && p[0] < a[0] + (p[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0])
+            {
+                c = !c;
+            }
+        }
+        c
+    };
+    if openings.iter().flatten().any(|p| !inside(outline, *p)) {
+        return Err("abertura fora do contorno".into());
+    }
+    Ok(())
+}
+
 fn finite(v: &[f64], what: &str) -> Result<(), String> {
     if v.iter().all(|v| v.is_finite()) {
         Ok(())
@@ -1460,6 +1620,121 @@ impl CheckInput {
                         .error("espaçamento máximo das barras", 0.01, 10.0),
                 )?;
             }
+            CheckKind::StrutTie(c) => {
+                all([&c.concrete_id], &s.concretes, "concreto")?;
+                all([&c.rule_id], &s.rules, "regra")?;
+                let f = &c.frame;
+                finite(&[f.origin_m, f.u, f.v].concat(), "plano")?;
+                let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+                if (dot(f.u, f.u) - 1.0).abs() > 1e-6
+                    || (dot(f.v, f.v) - 1.0).abs() > 1e-6
+                    || dot(f.u, f.v).abs() > 1e-6
+                {
+                    return Err("plano com u e v unitários e ortogonais".into());
+                }
+                positive(c.thickness_m, "espessura")?;
+                count(c.outline.len(), 3, 200, "contorno")?;
+                count(c.openings.len(), 0, 50, "aberturas")?;
+                for r in std::iter::once(&c.outline).chain(&c.openings) {
+                    count(r.len(), 3, 200, "vértices")?;
+                    finite(&r.concat(), "vértice")?;
+                }
+                count(c.nodes.len(), 2, 200, "nós")?;
+                count(c.members.len(), 1, 400, "barras")?;
+                count(c.loads.len(), 1, 50, "cargas")?;
+                unique(c.nodes.iter().map(|n| n.name.as_str()), "nó")?;
+                unique(c.members.iter().map(|m| m.name.as_str()), "barra")?;
+                let known = |n: &str| c.nodes.iter().any(|x| x.name == n);
+                for n in &c.nodes {
+                    if !text(&n.name, 200) {
+                        return Err("nó sem nome".into());
+                    }
+                    finite(&n.position_m, "posição do nó")?;
+                    if let Some(w) = n.bearing_width_m {
+                        positive(w, "largura de apoio")?;
+                    }
+                    if let Some(StmSupport::Roller { direction }) = n.support {
+                        finite(&direction, "direção do apoio")?;
+                        if direction[0].hypot(direction[1]) == 0.0 {
+                            return Err("direção de apoio nula".into());
+                        }
+                    }
+                }
+                for m in &c.members {
+                    if !text(&m.name, 200) {
+                        return Err("barra sem nome".into());
+                    }
+                    if !m.nodes.iter().all(|n| known(n)) || m.nodes[0] == m.nodes[1] {
+                        return Err(format!("barra '{}' com nós inválidos", m.name));
+                    }
+                    match m.role {
+                        StmRole::Strut => {
+                            positive(m.width_m.unwrap_or(0.0), "largura da biela")?;
+                            if m.shape.is_none() {
+                                return Err(format!("biela '{}' sem forma", m.name));
+                            }
+                        }
+                        StmRole::Tie => {
+                            positive(m.steel_area_m2.unwrap_or(0.0), "área do tirante")?;
+                            positive(m.bar_diameter_m.unwrap_or(0.0), "bitola do tirante")?;
+                            for l in m.anchorage_m.iter().flatten() {
+                                if !(l.is_finite() && *l >= 0.0) {
+                                    return Err("ancoragem não negativa".into());
+                                }
+                            }
+                        }
+                    }
+                }
+                for l in &c.loads {
+                    if !known(&l.node)
+                        || l.couple_node
+                            .as_deref()
+                            .is_some_and(|n| !known(n) || n == l.node)
+                    {
+                        return Err("carga em nó inexistente".into());
+                    }
+                    match &l.source {
+                        StmSource::MemberEnd { member_id, .. } => {
+                            all([member_id], s.members, "barra analítica")?;
+                            if c.region_members.contains(member_id) {
+                                return Err("barra da própria região usada como carga".into());
+                            }
+                        }
+                        StmSource::Support { node_id } => all([node_id], s.nodes, "nó analítico")?,
+                    }
+                }
+                unique(
+                    c.loads.iter().map(|l| format!("{:?}", l.source)),
+                    "origem de carga",
+                )?;
+                all(&c.region_members, s.members, "barra da região")?;
+                for n in &c.nodes {
+                    if !c.members.iter().any(|m| m.nodes.contains(&n.name)) {
+                        return Err(format!("nó '{}' sem barra do modelo", n.name));
+                    }
+                }
+                polygon_error(&c.outline, &c.openings)?;
+                none(
+                    c.balance_tolerance
+                        .error("tolerância de equilíbrio", 0.0, 0.2),
+                )?;
+                none(c.minimum_anchorage[0].error("ancoragem mínima, fração", 0.0, 1.0))?;
+                none(c.minimum_anchorage[1].error("ancoragem mínima, bitolas", 0.0, 50.0))?;
+                none(c.minimum_anchorage[2].error("ancoragem mínima, comprimento", 0.0, 1.0))?;
+                none(
+                    c.strut_factor_prismatic
+                        .error("fator da biela prismática", 0.01, 1.5),
+                )?;
+                none(
+                    c.strut_factor_bottle
+                        .error("fator da biela em garrafa", 0.01, 1.5),
+                )?;
+                none(c.node_factor_ccc.error("fator do nó CCC", 0.01, 1.5))?;
+                none(c.node_factor_cct.error("fator do nó CCT", 0.01, 1.5))?;
+                none(c.node_factor_ctt.error("fator do nó CTT", 0.01, 1.5))?;
+                none(c.bond_strength_pa.error("aderência", 1.0e3, 1.0e8))?;
+                none(c.minimum_angle_deg.error("ângulo mínimo", 1.0, 89.0))?;
+            }
         }
         Ok(())
     }
@@ -1474,6 +1749,7 @@ impl CheckInput {
             CheckKind::Punching(c) => Some(c.concrete_id),
             CheckKind::Cracking(c) => Some(c.concrete_id),
             CheckKind::Wall(c) => Some(c.concrete_id),
+            CheckKind::StrutTie(c) => Some(c.concrete_id),
             _ => None,
         }
     }

@@ -386,6 +386,54 @@ fn wall() -> Value {
         json!({"concrete_id":id(),"rule_id":id(),"surface_id":id(),"cuts":list(cut,1,50),"cast_in_place_system":boolean()}),
     )
 }
+fn strut_tie() -> Value {
+    let point = list(number(), 2, 2);
+    let vector = list(number(), 3, 3);
+    let ring = list(point.clone(), 3, 200);
+    let frame = mixed(&[], &[], json!({"origin_m":vector,"u":vector,"v":vector}));
+    let support = json!({"oneOf":[
+        {"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"const":"pin"}}},
+        {"type":"object","additionalProperties":false,"required":["kind","direction"],"properties":{"kind":{"const":"roller"},"direction":point}}]});
+    let node = mixed(
+        &[],
+        &[],
+        json!({"name":text(),"position_m":point,"bearing_width_m?":positive(),"support?":support}),
+    );
+    let anchorage = json!({"type":["number","null"],"minimum":0});
+    let member = mixed(
+        &[],
+        &[],
+        json!({"name":text(),"nodes":list(text(),2,2),"role":one_of(&["strut","tie"]),"width_m?":positive(),
+            "shape?":one_of(&["prismatic","bottle"]),"steel_area_m2?":positive(),"bar_diameter_m?":positive(),
+            "anchorage_m?":list(anchorage,2,2)}),
+    );
+    let source = json!({"oneOf":[
+        {"type":"object","additionalProperties":false,"required":["kind","member_id","member_end"],
+            "properties":{"kind":{"const":"member_end"},"member_id":id(),"member_end":one_of(&["start","end"])}},
+        {"type":"object","additionalProperties":false,"required":["kind","node_id"],
+            "properties":{"kind":{"const":"support"},"node_id":id()}}]});
+    let load = mixed(
+        &[],
+        &[],
+        json!({"node":text(),"source":source,"couple_node?":text()}),
+    );
+    mixed(
+        &[
+            "strut_factor_prismatic",
+            "strut_factor_bottle",
+            "node_factor_ccc",
+            "node_factor_cct",
+            "node_factor_ctt",
+            "bond_strength_pa",
+            "minimum_angle_deg",
+            "balance_tolerance",
+        ],
+        &[],
+        json!({"concrete_id":id(),"rule_id":id(),"frame":frame,"thickness_m":positive(),"outline":ring,
+            "openings?":list(ring,0,50),"nodes":list(node,2,200),"members":list(member,1,400),"loads":list(load,1,50),
+            "region_members?":list(id(),0,200),"minimum_anchorage":list(coefficient(),3,3)}),
+    )
+}
 fn cracking() -> Value {
     let spacing = mixed(
         &[],
@@ -490,6 +538,7 @@ pub(super) fn check() -> Value {
         one("punching", punching()),
         one("cracking", cracking()),
         one("wall", wall()),
+        one("strut_tie", strut_tie()),
     ]});
     mixed(&[], &[], json!({"name":text(),"kind":kind}))
 }

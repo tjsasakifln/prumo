@@ -17,6 +17,11 @@ pub(crate) struct Floor {
     pub host: ProjectService,
     pub surface: Uuid,
     pub wall: Uuid,
+    /// Barra analítica do montante axial em x = 10 m (PRU-050).
+    pub post: Uuid,
+    /// Barras analíticas da região do consolo e seus nós apoiados B e C.
+    pub corbel: Vec<Uuid>,
+    pub corbel_supports: Vec<Uuid>,
 }
 
 /// Laje 4 x 4 m, 0,20 m, sobre quatro pilares 0,3 x 0,3 m engastados.
@@ -119,11 +124,64 @@ pub(crate) fn floor(path: &Path) -> Floor {
         "frame":{"origin_m":[0.0,6.0,0.0],"u":[1.0,0.0,0.0],"v":[0.0,0.0,1.0]},"kind":{"kind":"panel"},
         "outline":[{"x_m":0.0,"y_m":0.0},{"x_m":3.0,"y_m":0.0},{"x_m":3.0,"y_m":3.0},{"x_m":0.0,"y_m":3.0}],
         "openings":[],"thickness_m":0.2,"regions":[],"supports":supports,"edge_conditions":[]});
-    let project = edit(
+    let mut project = edit(
         &host,
         project.revision,
         json!({"edit":"edit_surfaces","command":{"action":"create","surface":wall}}),
     );
+    // Montante do topo (10; 0; 3) à base (10; 0; 0).
+    project = edit(
+        &host,
+        project.revision,
+        json!({"edit":"edit_framing","command":{"operation":"put_member","id":Uuid::new_v4(),"input":{
+        "name":"Montante","kind":"column","path":{"kind":"straight","start":point(10.0,0.0,HEIGHT),"end":point(10.0,0.0,0.0)},
+        "material_id":material,"sections":[{"fraction":0,"section_id":section}],"variation":"constant","alignment":"centroid",
+        "eccentricity":{"values":[0,0,0],"unit":"metre"},"roll_degrees":0,"connections":[null,null]}}}),
+    );
+    let post = project.model.analytical_members.last().unwrap().id;
+    let base = project
+        .model
+        .analytical_nodes
+        .iter()
+        .find(|n| n.position_m.as_array() == [10.0, 0.0, 0.0])
+        .unwrap()
+        .id;
+    // Barras da região do consolo, da base do montante a B (9,8; 0; 0) e a
+    // C (9,8; 0; −0,4), finas e articuladas em torno de y nos apoios:
+    // trabalham só por força normal e as reações entram na região como cargas.
+    let thin = Uuid::new_v4();
+    project = edit(
+        &host,
+        project.revision,
+        json!({"edit":"put_catalog_entry","entry":{"id":thin,"revision":1,"name":"Barra fina",
+        "source":{"publisher":"Prumo ensaio","reference":"Dimensões independentes","edition":"1","revision":"1","data_license":"Dado original","original_record":null},
+        "applicability":[],"customization":null,"payload":{"kind":"section","shape":{"kind":"rectangle","width_m":0.015,"height_m":0.015}}}}),
+    );
+    let mut corbel = Vec::new();
+    let mut ends = Vec::new();
+    for end in [[9.8, 0.0, 0.0], [9.8, 0.0, -0.4]] {
+        project = edit(
+            &host,
+            project.revision,
+            json!({"edit":"edit_framing","command":{"operation":"put_member","id":Uuid::new_v4(),"input":{
+            "name":"Consolo","kind":"beam","path":{"kind":"straight","start":{"point":"node","node_id":base},"end":point(end[0],end[1],end[2])},
+            "material_id":material,"sections":[{"fraction":0,"section_id":thin}],"variation":"constant","alignment":"centroid",
+            "eccentricity":{"values":[0,0,0],"unit":"metre"},"roll_degrees":0,"connections":[base,null]}}}),
+        );
+        let m = project.model.analytical_members.last().unwrap();
+        corbel.push(m.id);
+        ends.push(m.end_node_id);
+    }
+    for (node, rx) in [(ends[0], "fixed"), (ends[1], "free")] {
+        project = edit(
+            &host,
+            project.revision,
+            json!({"edit":"edit_mechanics","command":{"operation":"put_support","id":Uuid::new_v4(),"support":{
+            "name":"Apoio do consolo","node_id":node,"frame":{"kind":"engineering"},
+            "conditions":[{"kind":"fixed"},{"kind":"fixed"},{"kind":"fixed"},{"kind":rx},{"kind":"free"},{"kind":rx}],
+            "template":"custom","justification":"Bloco de ensaio."}}}),
+        );
+    }
     let wall = project
         .objects
         .iter()
@@ -134,6 +192,9 @@ pub(crate) fn floor(path: &Path) -> Floor {
         host,
         surface,
         wall,
+        post,
+        corbel,
+        corbel_supports: ends,
     }
 }
 
@@ -197,6 +258,24 @@ pub(crate) fn slab_checks(
             "slenderness_limit":c(90.0),"local_second_order_limit":c(60.0),"cast_in_place_system":false,"shear_concrete_pa":c(0.5e6),
             "shear_length_factor":c(0.8),"strut_factor":c(0.5),"edge_stress_factor":c(0.2),"minimum_eccentricity_m":c(0.01),"maximum_bar_spacing_m":c(0.3)}),
         ),
+        (
+            "strut_tie",
+            json!({"concrete_id":ids["concrete"],"rule_id":ids["rule"],
+            "frame":{"origin_m":[10.0,0.0,0.0],"u":[1.0,0.0,0.0],"v":[0.0,0.0,1.0]},"thickness_m":0.3,
+            "outline":[[-0.5,-0.8],[0.1,-0.8],[0.1,0.0],[-0.5,0.0]],"openings":[],
+            "nodes":[{"name":"A","position_m":[0.0,0.0],"bearing_width_m":0.15},
+                {"name":"B","position_m":[-0.2,0.0],"bearing_width_m":0.3,"support":{"kind":"pin"}},
+                {"name":"C","position_m":[-0.2,-0.4],"bearing_width_m":0.3,"support":{"kind":"pin"}}],
+            "members":[{"name":"AB","nodes":["A","B"],"role":"tie","steel_area_m2":4.0e-4,"bar_diameter_m":0.0125,"anchorage_m":[0.4,0.5]},
+                {"name":"AC","nodes":["A","C"],"role":"strut","width_m":0.15,"shape":"bottle"}],
+            "loads":[{"node":"A","source":{"kind":"member_end","member_id":f.post,"member_end":"end"}},
+                {"node":"B","source":{"kind":"support","node_id":f.corbel_supports[0]}},
+                {"node":"C","source":{"kind":"support","node_id":f.corbel_supports[1]}}],
+            "region_members":f.corbel,
+            "strut_factor_prismatic":c(0.85),"strut_factor_bottle":c(0.6),"node_factor_ccc":c(0.85),"node_factor_cct":c(0.72),
+            "node_factor_ctt":c(0.6),"bond_strength_pa":c(2.5e6),"minimum_angle_deg":c(30.0),"balance_tolerance":c(0.01),
+            "minimum_anchorage":[c(0.3),c(10.0),c(0.1)]}),
+        ),
     ]
 }
 
@@ -222,7 +301,8 @@ async fn slab_checks_through_mcp_match_the_ui_service() {
         .into();
     let mut commands = vec![
         json!({"operation":"put_action","id":ids["load"],"action":action("Revestimento", "permanent_finish", "permanent", json!([{"area":{"surface_id":f.surface,"pressure_pa":5000.0,"direction":[0.0,0.0,-1.0]}},
-            {"area":{"surface_id":f.wall,"pressure_pa":2000.0,"direction":[0.0,-1.0,0.0]}}]))}),
+            {"area":{"surface_id":f.wall,"pressure_pa":2000.0,"direction":[0.0,-1.0,0.0]}},
+            {"member_point":{"member_id":f.post,"distance_m":0.0,"force_n":[0.0,0.0,-100.0e3]}}]))}),
         json!({"operation":"put_rule","id":ids["rule"],"rule":{"name":"ELU","kind":"ultimate_normal","permanent_grouping":"together",
             "permanent":[{"category":"permanent_finish","unfavourable":c(1.4),"favourable":c(1.0)}],"variable":[]}}),
         json!({"operation":"put_rule","id":ids["service"],"rule":{"name":"QP","kind":"service_quasi_permanent","permanent_grouping":"together",
@@ -253,7 +333,7 @@ async fn slab_checks_through_mcp_match_the_ui_service() {
     let own = report["outcome"]["checks"]["checks"].as_array().unwrap();
     assert_eq!(own.len(), slab_checks(&f, &ids).len());
     let slab = own.iter().find(|c| c["name"] == "concrete_slab").unwrap();
-    assert!(slab["state"].is_string());
+    assert!(slab["state"].is_string(), "{slab}");
     assert!(
         slab["detail"]["slab"]["strips"][0]["faces"][1]["normal_integral_nm"]
             .as_f64()
@@ -285,6 +365,15 @@ async fn slab_checks_through_mcp_match_the_ui_service() {
         (out_of_plane.abs() - 1.4 * 9000.0).abs() < 0.05 * 1.4 * 9000.0,
         "{wall}"
     );
+    let strut = own.iter().find(|c| c["name"] == "strut_tie").unwrap();
+    // Fator 1,4 sobre 100 kN: tirante 140·0,2/0,4 = 70 kN.
+    let tie = strut["detail"]["strut_tie"]["combinations"][0]["forces_n"][0]
+        .as_f64()
+        .unwrap();
+    assert!((tie - 70.0e3).abs() < 1e-6 * 70.0e3, "{strut}");
+    // As reações analíticas de B e C entram como cargas e fecham o
+    // equilíbrio: a verificação aprova.
+    assert_eq!(strut["state"], "satisfies", "{strut}");
     let ui = calculation(&path);
     let ours = ui
         .run_design(

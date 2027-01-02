@@ -9,6 +9,7 @@ mod punching;
 mod service;
 mod slab;
 mod stability;
+mod strut_tie;
 mod wall;
 
 use super::actions::{ActionSummary, translate_actions};
@@ -43,6 +44,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
+pub use strut_tie::{StmCombination, StrutTieDetail};
 use uuid::Uuid;
 pub use wall::{WallCutResult, WallDetail, WallResultant};
 
@@ -82,6 +84,7 @@ pub enum CheckDetail {
     Punching(Box<PunchingDetail>),
     Cracking(Box<CrackingDetail>),
     Wall(Box<WallDetail>),
+    StrutTie(Box<StrutTieDetail>),
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -314,6 +317,7 @@ pub(super) fn run(
             CheckKind::Punching(s) => punching::run(&cx, s),
             CheckKind::Cracking(s) => cracking::run(&cx, s),
             CheckKind::Wall(s) => wall::run(&cx, s),
+            CheckKind::StrutTie(s) => strut_tie::run(&cx, s),
         };
         let (verifications, hypotheses, rules, detail) = match body {
             Ok(b) => (b.verifications, b.hypotheses, b.rules, Some(b.detail)),
