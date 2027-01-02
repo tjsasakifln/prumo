@@ -25,23 +25,26 @@ pub fn is_blocked(status: AnalysisStatus) -> bool {
     status != AnalysisStatus::Solved
 }
 
-/// Removes every state value of a physically nonlinear report: integration
-/// point and spring states, step displacements and section-study points. The
-/// path record (ratios, iterations, failure) remains as the diagnosis.
+/// Removes every computed value of a physically nonlinear report (review
+/// N1): integration point and spring states, step displacements, control
+/// values and load factors (under displacement control λ is the computed
+/// load, often the ultimate one), stage load factors and the section studies
+/// (diagram and initial stiffness). What remains is the diagnosis: step
+/// indices, the imposed fraction, convergence ratios, iterations, pivot and
+/// point counts, and the failure.
 pub fn clear_physical(report: &mut PhysicalReport) {
     report.states.clear();
     for path in &mut report.paths {
         for step in &mut path.steps {
             step.displacements.clear();
             step.control_value = None;
+            step.load_factor = None;
         }
         for stage in &mut path.stages {
-            stage.load_factor = 0.0;
+            stage.load_factor = None;
         }
     }
-    for study in &mut report.section_studies {
-        study.points.clear();
-    }
+    report.section_studies.clear();
 }
 
 /// Common blocking rule of both formulations: an answer that is not

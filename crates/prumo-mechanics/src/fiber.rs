@@ -17,6 +17,14 @@ pub const MAX_FIBERS_PER_SECTION: usize = 20_000;
 /// Maximum number of points of a moment-curvature study.
 pub const MAX_STUDY_POINTS: usize = 10_000;
 const AXIAL_ITERATIONS: usize = 100;
+/// Smallest axial tangent dN/dε0 at a root, relative to the initial EA, for
+/// the root to be unique (review N2). On a plateau (concrete at fc, a fully
+/// yielded section) N(ε0) = N has a whole interval of roots and the point
+/// found would depend on the starting value.
+pub const AXIAL_UNIQUENESS_RATIO: f64 = 1.0e-9;
+/// `stopped` value of a study ended at a point whose normal force does not
+/// determine ε0.
+pub const STOP_NOT_UNIQUE: &str = "axial_state_not_unique";
 
 /// Rectangle [y_min, y_max] × [z_min, z_max] divided into equal fibers with
 /// the midpoint rule.
@@ -160,6 +168,12 @@ pub struct SectionResponse {
     pub inelastic_fibers: usize,
     pub outside_fibers: usize,
     pub max_abs_strain: f64,
+    /// Fibers on a descending branch (negative tangent).
+    pub softening_fibers: usize,
+    /// Stretched fibers that carry no stress and have no tangent (crack
+    /// fully open). With `softening_fibers`, marks where a fiber enters or
+    /// leaves the descending branch (limit-point sampling, review N5).
+    pub released_fibers: usize,
 }
 
 /// Integrates the laws over the fibers from the committed states.
@@ -174,6 +188,7 @@ pub fn respond(
     let mut tangent = Matrix3::zeros();
     let mut states = Vec::with_capacity(fibers.len());
     let (mut inelastic, mut outside, mut max_abs) = (0, 0, 0.0_f64);
+    let (mut softening, mut released) = (0, 0);
     for (fiber, state) in fibers.iter().zip(committed) {
         let strain = strains[0] - fiber.y * strains[1] + fiber.z * strains[2];
         let law: &LawModel = &laws[fiber.law].model;
@@ -184,6 +199,8 @@ pub fn respond(
         states.push(r.state);
         inelastic += usize::from(r.inelastic);
         outside += usize::from(r.outside_domain);
+        softening += usize::from(r.tangent < 0.0);
+        released += usize::from(strain > 0.0 && r.value == 0.0 && r.tangent == 0.0);
         max_abs = max_abs.max(strain.abs());
     }
     SectionResponse {
@@ -193,6 +210,8 @@ pub fn respond(
         inelastic_fibers: inelastic,
         outside_fibers: outside,
         max_abs_strain: max_abs,
+        softening_fibers: softening,
+        released_fibers: released,
     }
 }
 
@@ -246,8 +265,9 @@ pub struct SectionStudyResult {
     pub points: Vec<MomentCurvaturePoint>,
     /// Every point converged and stayed inside the domain of the laws.
     pub complete: bool,
-    /// Why the diagram stops before the last curvature (`not_converged` or
-    /// `outside_domain`); the failed point is not in `points`.
+    /// Why the diagram stops before the last curvature (`not_converged`,
+    /// `outside_domain`, `axial_state_not_unique` or `cancelled`); the failed
+    /// point is not in `points`.
     pub stopped: Option<String>,
     pub path_dependent: bool,
 }
@@ -336,6 +356,11 @@ pub fn moment_curvature_with(
         }
         if r.outside_fibers > 0 {
             stop = Some("outside_domain".to_string());
+            break;
+        }
+        // The root must be unique: dN/dε0 > 0 (review N2).
+        if !(r.tangent[(0, 0)] > AXIAL_UNIQUENESS_RATIO * initial.tangent[(0, 0)].abs()) {
+            stop = Some(STOP_NOT_UNIQUE.to_string());
             break;
         }
         let moment = if bend == 1 { r.forces[1] } else { r.forces[2] };

@@ -252,6 +252,18 @@ pub fn check_options(options: &NonlinearAnalysisOptions) -> Result<(), AppError>
                 study.id
             ));
         }
+        // Mesmo teto de força do contrato comum (N4), conferido no serviço.
+        if !(study.tolerance.is_finite()
+            && study.tolerance > 0.0
+            && study.tolerance <= solver::MAX_FORCE_TOLERANCE)
+        {
+            return refuse(format!(
+                "Estudo de seção '{}': tolerance = {:e} fora de (0, {:e}]: tolerâncias acima do teto comum da análise não linear são recusadas.",
+                study.id,
+                study.tolerance,
+                solver::MAX_FORCE_TOLERANCE
+            ));
+        }
         if study.curvatures_per_m.is_empty() || study.curvatures_per_m.len() > MAX_STUDY_POINTS {
             return refuse(format!(
                 "Estudo de seção '{}': de 1 a {MAX_STUDY_POINTS} curvaturas.",

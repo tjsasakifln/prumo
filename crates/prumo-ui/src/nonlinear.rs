@@ -207,17 +207,19 @@ fn show_report(ui: &mut egui::Ui, report: &Value, current: bool) {
             }
         ));
         // Valores principais do último passo aceito: fator de carga e, sob
-        // controle de deslocamento, o deslocamento do grau controlado.
-        if let Some(last) = steps.last() {
+        // controle de deslocamento, o deslocamento do grau controlado. Só
+        // em resultado resolvido: estado bloqueado não publica valor (N1).
+        if let Some(last) = steps.last().filter(|_| status == "solved")
+            && let Some(factor) = last["load_factor"].as_f64()
+        {
             let control = last["control_value"]
                 .as_f64()
                 .map_or_else(String::new, |v| {
                     format!(" | deslocamento de controle {v:.6e}")
                 });
             ui.label(format!(
-                "Trajetória {}: último passo aceito com fator de carga {:.6e}{control}",
+                "Trajetória {}: último passo aceito com fator de carga {factor:.6e}{control}",
                 path["id"].as_str().unwrap_or(""),
-                last["load_factor"].as_f64().unwrap_or(f64::NAN),
             ));
         }
         if let Some(message) = path["failure"]["message"].as_str() {
