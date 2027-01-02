@@ -461,6 +461,22 @@ pub(super) fn record(
     Ok(record)
 }
 
+/// Registro de laje maciça, balanço ou parede; o segundo valor diz se é
+/// parede (PRU-053).
+pub(super) fn solid_record(
+    cx: &Context<'_>,
+    id: uuid::Uuid,
+) -> Step<(surfaces::SurfaceRecord, bool)> {
+    let panel = cx
+        .project
+        .objects
+        .iter()
+        .find(|o| o.id == id)
+        .and_then(|o| surfaces::metadata(o).ok().flatten())
+        .is_some_and(|r| matches!(r.surface.kind, SurfaceKind::Panel {}));
+    Ok((record(cx, id, panel)?, panel))
+}
+
 fn geometry(record: &surfaces::SurfaceRecord) -> Geometry<'_> {
     let spec = &record.surface;
     Geometry {
@@ -485,6 +501,24 @@ pub(super) struct StripMeans {
     pub surface: String,
     pub thickness_m: f64,
     pub x_bars: bool,
+    /// Largura de concreto do corte (comprimento menos aberturas).
+    pub width_m: f64,
+    pub means: [Vec<f64>; 2],
+    /// Comprimento do corte e extremos sobre borda livre (PRU-053).
+    pub length_m: f64,
+    pub free: [bool; 2],
+    /// Faixa de borda declarada em cada extremo livre, calculada como na
+    /// verificação de laje (PRU-053).
+    pub bands: [Option<BandMeans>; 2],
+}
+
+/// Médias de Wood–Armer na faixa de borda de um extremo livre.
+pub(super) struct BandMeans {
+    /// Trecho do corte, desde o início (m).
+    pub from_m: f64,
+    pub to_m: f64,
+    /// Largura de concreto da faixa.
+    pub width_m: f64,
     pub means: [Vec<f64>; 2],
 }
 
@@ -501,6 +535,26 @@ pub(super) fn strip_means(
     let k = cut(cx, &g, strip, angle)?;
     let width = k.length - k.interrupted;
     let mut means = [Vec::new(), Vec::new()];
+    let mut bands: [Option<BandMeans>; 2] = [None, None];
+    for (end, band) in bands.iter_mut().enumerate() {
+        let Some(b) = strip.edge_band_m.filter(|b| k.free[end] && *b < width) else {
+            continue;
+        };
+        let (from_m, to_m) = if end == 0 {
+            (0.0, b)
+        } else {
+            (k.length - b, k.length)
+        };
+        let solid = k.covered(from_m, to_m);
+        if solid > 0.0 {
+            *band = Some(BandMeans {
+                from_m,
+                to_m,
+                width_m: solid,
+                means: [Vec::new(), Vec::new()],
+            });
+        }
+    }
     for r in responses {
         for (face, positive) in [(0, true), (1, false)] {
             let mut design = Vec::with_capacity(k.nodes.len());
@@ -516,13 +570,20 @@ pub(super) fn strip_means(
                 design.push(if k.x_bars { f.x } else { f.y });
             }
             means[face].push(k.integral(&design, 0.0, k.length) / width);
+            for band in bands.iter_mut().flatten() {
+                band.means[face].push(k.integral(&design, band.from_m, band.to_m) / band.width_m);
+            }
         }
     }
     Ok(StripMeans {
         surface: record.surface.name.clone(),
         thickness_m: record.surface.thickness_m,
         x_bars: k.x_bars,
+        width_m: width,
         means,
+        length_m: k.length,
+        free: k.free,
+        bands,
     })
 }
 

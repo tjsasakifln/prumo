@@ -1217,3 +1217,7 @@ mod slabs;
 mod strut_ties;
 #[path = "design_project/walls.rs"]
 mod walls;
+
+/// PRU-053.
+#[path = "design_project/surface_details.rs"]
+mod surface_details;

@@ -19,6 +19,11 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
+/// PRU-053: maior coordenada aceita no plano de uma superfície (m).
+const FAR: f64 = 1.0e4;
+/// PRU-053: maior número de linhas de barras de um conjunto.
+const MAX_LINES: f64 = 20_000.0;
+
 /// Edition that governs the concrete rules of the project. A coefficient of
 /// the same standard with another edition is refused.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -863,6 +868,117 @@ pub struct ColumnDetailingInput {
     pub steel_density_kg_m3: Coefficient,
 }
 
+/// PRU-053: face of a surface where a bar set lies.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub enum SurfaceFace {
+    #[serde(rename = "+z")]
+    Positive,
+    #[serde(rename = "-z")]
+    Negative,
+}
+
+/// Direction of the bars: along the reinforcement x or y axis.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BarDirection {
+    X,
+    Y,
+}
+
+/// A surface analysed with shells whose bars are detailed.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DetailSurface {
+    pub surface_id: Uuid,
+    /// Angle from the local x of the surface to the reinforcement x (°).
+    pub reinforcement_angle_deg: f64,
+    /// Direction laid nearest to both faces (outer layer).
+    pub outer_direction: BarDirection,
+    /// Cuts where the moments are compared with the bars that cross them.
+    #[serde(default)]
+    pub strips: Vec<SlabStrip>,
+}
+
+/// What a bar set is for.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BarSetRole {
+    Main {},
+    /// Bars beside an opening of the surface (index in its openings) that
+    /// replace the bars it interrupts.
+    Opening {
+        opening: usize,
+    },
+}
+
+/// Straight bars at a constant spacing over a convex region of the plane of
+/// the surface.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BarSet {
+    pub name: String,
+    /// Index in `surfaces`.
+    pub surface: usize,
+    pub face: SurfaceFace,
+    pub direction: BarDirection,
+    pub diameter_m: f64,
+    pub spacing_m: f64,
+    /// Convex region in the plane of the surface (m).
+    pub region_m: Vec<[f64; 2]>,
+    pub role: BarSetRole,
+    /// Set of a neighbouring surface that carries these bars on across the
+    /// common edge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continues: Option<String>,
+}
+
+/// Shear studs or links of a punching check, in rows around the column.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PunchingSet {
+    pub name: String,
+    pub surface: usize,
+    /// Punching check that asks for this reinforcement.
+    pub check_id: Uuid,
+    pub diameter_m: f64,
+    pub per_row: usize,
+    pub rows: usize,
+    /// From the column face to the first row, and between rows (m).
+    pub first_row_m: f64,
+    pub radial_spacing_m: f64,
+    /// Length of each stud or link (cut length, m).
+    pub height_m: f64,
+    /// Angle between the studs and the plane of the slab (°); must be the
+    /// one of the punching check.
+    pub angle_deg: f64,
+}
+
+/// PRU-053: bars of solid slabs, walls and stair flights analysed with
+/// shells.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SurfaceDetailingInput {
+    pub concrete_id: Uuid,
+    pub rule_id: Uuid,
+    pub surfaces: Vec<DetailSurface>,
+    pub bar_sets: Vec<BarSet>,
+    #[serde(default)]
+    pub punching_sets: Vec<PunchingSet>,
+    pub bond_strength_pa: Coefficient,
+    pub maximum_spacing_m: Coefficient,
+    /// Steel of each main set over the gross concrete per metre.
+    pub minimum_steel_ratio: Coefficient,
+    /// Band beside an opening where its reinforcement counts.
+    pub opening_reach_m: Coefficient,
+    pub steel_density_kg_m3: Coefficient,
+    /// Height of the set labels in the drawings (m of the model).
+    pub label_height_m: Coefficient,
+    /// Largest x/d at the ultimate limit state with the detailed bars.
+    pub maximum_neutral_axis: Coefficient,
+    /// Largest distance from the column face to the first row of studs.
+    pub punching_first_row_m: Coefficient,
+}
+
 /// Plane of a strut-and-tie region in global coordinates.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1004,6 +1120,7 @@ pub enum CheckKind {
     StrutTie(Box<StrutTieInput>),
     BeamDetailing(Box<BeamDetailingInput>),
     ColumnDetailing(Box<ColumnDetailingInput>),
+    SurfaceDetailing(Box<SurfaceDetailingInput>),
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -2047,6 +2164,161 @@ impl CheckInput {
                         .error("massa específica do aço", 7000.0, 8500.0),
                 )?;
             }
+            CheckKind::SurfaceDetailing(c) => {
+                all([&c.concrete_id], &s.concretes, "concreto")?;
+                all([&c.rule_id], &s.rules, "regra")?;
+                count(c.surfaces.len(), 1, 20, "superfícies")?;
+                all(
+                    c.surfaces.iter().map(|x| &x.surface_id),
+                    &s.surfaces,
+                    "superfície",
+                )?;
+                unique(c.surfaces.iter().map(|x| x.surface_id), "superfície")?;
+                for x in &c.surfaces {
+                    finite(&[x.reinforcement_angle_deg], "ângulo da armadura")?;
+                    if x.reinforcement_angle_deg.abs() > 90.0 {
+                        return Err("ângulo da armadura de −90° a 90°".into());
+                    }
+                    count(x.strips.len(), 0, 200, "faixas")?;
+                    unique(x.strips.iter().map(|k| k.name.as_str()), "faixa")?;
+                    for k in &x.strips {
+                        if !text(&k.name, 200) {
+                            return Err("faixa sem nome".into());
+                        }
+                        finite(
+                            &[k.start_m[0], k.start_m[1], k.end_m[0], k.end_m[1]],
+                            "faixa",
+                        )?;
+                        if (k.end_m[0] - k.start_m[0]).hypot(k.end_m[1] - k.start_m[1]) < 1.0e-3 {
+                            return Err(format!("faixa '{}' sem comprimento", k.name));
+                        }
+                        if k.start_m.iter().chain(&k.end_m).any(|x| x.abs() > FAR) {
+                            return Err(format!("faixa '{}': coordenadas até 10 km", k.name));
+                        }
+                        if let Some(b) = k.edge_band_m {
+                            positive(b, "largura da borda")?;
+                        }
+                        if k.opening_trimmer_m2.is_some() {
+                            return Err(format!(
+                                "faixa '{}': no detalhamento o reforço de abertura vem das barras, sem valor declarado",
+                                k.name
+                            ));
+                        }
+                    }
+                }
+                count(c.bar_sets.len(), 1, 500, "conjuntos de barras")?;
+                count(c.punching_sets.len(), 0, 50, "conjuntos de punção")?;
+                unique(
+                    c.bar_sets
+                        .iter()
+                        .map(|b| b.name.as_str())
+                        .chain(c.punching_sets.iter().map(|p| p.name.as_str())),
+                    "conjunto",
+                )?;
+                for b in &c.bar_sets {
+                    if !text(&b.name, 200) {
+                        return Err("conjunto sem nome".into());
+                    }
+                    if b.surface >= c.surfaces.len() {
+                        return Err(format!("conjunto '{}' em superfície inexistente", b.name));
+                    }
+                    if !(0.004..=0.05).contains(&b.diameter_m) {
+                        return Err("bitola de 4 a 50 mm".into());
+                    }
+                    if !(b.spacing_m.is_finite()
+                        && b.spacing_m >= 2.0 * b.diameter_m
+                        && b.spacing_m <= 1.0)
+                    {
+                        return Err(format!(
+                            "conjunto '{}': espaçamento de duas bitolas a 1 m",
+                            b.name
+                        ));
+                    }
+                    count(b.region_m.len(), 3, 100, "vértices da região")?;
+                    finite(&b.region_m.concat(), "vértice da região")?;
+                    if b.region_m.concat().iter().any(|x| x.abs() > FAR) {
+                        return Err(format!(
+                            "conjunto '{}': coordenadas da região até 10 km",
+                            b.name
+                        ));
+                    }
+                    let (lo, hi) = b.region_m.iter().fold(
+                        ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]),
+                        |(l, h), p| {
+                            (
+                                [l[0].min(p[0]), l[1].min(p[1])],
+                                [h[0].max(p[0]), h[1].max(p[1])],
+                            )
+                        },
+                    );
+                    if (hi[0] - lo[0]).hypot(hi[1] - lo[1]) / b.spacing_m > MAX_LINES {
+                        return Err(format!(
+                            "conjunto '{}': linhas demais (diagonal da região sobre o espaçamento acima de {MAX_LINES})",
+                            b.name
+                        ));
+                    }
+                    if !convex(&b.region_m) {
+                        return Err(format!(
+                            "conjunto '{}': região convexa, sem vértices repetidos",
+                            b.name
+                        ));
+                    }
+                    if let Some(next) = &b.continues {
+                        let Some(other) = c.bar_sets.iter().find(|o| o.name == *next) else {
+                            return Err(format!(
+                                "conjunto '{}' continua em conjunto inexistente '{next}'",
+                                b.name
+                            ));
+                        };
+                        if other.surface == b.surface {
+                            return Err(format!(
+                                "conjunto '{}' continua na mesma superfície",
+                                b.name
+                            ));
+                        }
+                    }
+                }
+                for p in &c.punching_sets {
+                    if !text(&p.name, 200) {
+                        return Err("conjunto sem nome".into());
+                    }
+                    if p.surface >= c.surfaces.len() {
+                        return Err(format!("conjunto '{}' em superfície inexistente", p.name));
+                    }
+                    if !(0.004..=0.05).contains(&p.diameter_m) {
+                        return Err("bitola de 4 a 50 mm".into());
+                    }
+                    count(p.per_row, 1, 100, "barras por linha")?;
+                    count(p.rows, 1, 50, "linhas de punção")?;
+                    for (v, what) in [
+                        (p.first_row_m, "primeira linha"),
+                        (p.radial_spacing_m, "espaçamento radial"),
+                        (p.height_m, "altura do conector"),
+                    ] {
+                        positive(v, what)?;
+                        if v > 2.0 {
+                            return Err(format!("{what} até 2 m"));
+                        }
+                    }
+                    if !(p.angle_deg.is_finite() && p.angle_deg > 0.0 && p.angle_deg <= 90.0) {
+                        return Err("ângulo dos conectores de 0° a 90°".into());
+                    }
+                }
+                none(c.bond_strength_pa.error("aderência", 1.0e5, 2.0e7))?;
+                none(c.maximum_spacing_m.error("espaçamento máximo", 0.01, 1.0))?;
+                none(c.minimum_steel_ratio.error("taxa mínima", 0.0, 0.05))?;
+                none(c.opening_reach_m.error("alcance da abertura", 0.0, 5.0))?;
+                none(
+                    c.steel_density_kg_m3
+                        .error("massa específica do aço", 7000.0, 8500.0),
+                )?;
+                none(c.label_height_m.error("altura do rótulo", 0.001, 1.0))?;
+                none(c.maximum_neutral_axis.error("x/d máximo", 0.05, 1.0))?;
+                none(
+                    c.punching_first_row_m
+                        .error("primeira linha de punção máxima", 0.001, 2.0),
+                )?;
+            }
             CheckKind::StrutTie(c) => {
                 all([&c.concrete_id], &s.concretes, "concreto")?;
                 all([&c.rule_id], &s.rules, "regra")?;
@@ -2179,6 +2451,7 @@ impl CheckInput {
             CheckKind::StrutTie(c) => Some(c.concrete_id),
             CheckKind::BeamDetailing(c) => Some(c.concrete_id),
             CheckKind::ColumnDetailing(c) => Some(c.concrete_id),
+            CheckKind::SurfaceDetailing(c) => Some(c.concrete_id),
             _ => None,
         }
     }

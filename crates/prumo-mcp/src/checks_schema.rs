@@ -484,6 +484,53 @@ fn column_detailing() -> Value {
             "ties":list(tie,1,200),"joints":list(joint,0,50)}),
     )
 }
+fn surface_detailing() -> Value {
+    let point = list(number(), 2, 2);
+    let strip = mixed(
+        &[],
+        &[],
+        json!({"name":text(),"start_m":point.clone(),"end_m":point.clone(),"edge_band_m?":positive()}),
+    );
+    let surface = mixed(
+        &[],
+        &[],
+        json!({"surface_id":id(),"reinforcement_angle_deg":{"type":"number","minimum":-90,"maximum":90},
+            "outer_direction":one_of(&["x","y"]),"strips?":list(strip,0,200)}),
+    );
+    let index = json!({"type":"integer","minimum":0});
+    let role = json!({"oneOf":[
+        {"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"const":"main"}}},
+        {"type":"object","additionalProperties":false,"required":["kind","opening"],"properties":{"kind":{"const":"opening"},"opening":index}}]});
+    let set = mixed(
+        &[],
+        &[],
+        json!({"name":text(),"surface":index,"face":one_of(&["+z","-z"]),"direction":one_of(&["x","y"]),
+            "diameter_m":positive(),"spacing_m":positive(),"region_m":list(point, 3, 100),"role":role,"continues?":text()}),
+    );
+    let count = json!({"type":"integer","minimum":1});
+    let studs = mixed(
+        &[],
+        &[],
+        json!({"name":text(),"surface":index,"check_id":id(),"diameter_m":positive(),"per_row":count,"rows":count,
+            "first_row_m":positive(),"radial_spacing_m":positive(),"height_m":positive(),
+            "angle_deg":{"type":"number","exclusiveMinimum":0,"maximum":90}}),
+    );
+    mixed(
+        &[
+            "bond_strength_pa",
+            "maximum_spacing_m",
+            "minimum_steel_ratio",
+            "opening_reach_m",
+            "steel_density_kg_m3",
+            "label_height_m",
+            "maximum_neutral_axis",
+            "punching_first_row_m",
+        ],
+        &[],
+        json!({"concrete_id":id(),"rule_id":id(),"surfaces":list(surface,1,20),"bar_sets":list(set,1,500),
+            "punching_sets?":list(studs,0,50)}),
+    )
+}
 fn strut_tie() -> Value {
     let point = list(number(), 2, 2);
     let vector = list(number(), 3, 3);
@@ -639,6 +686,7 @@ pub(super) fn check() -> Value {
         one("strut_tie", strut_tie()),
         one("beam_detailing", beam_detailing()),
         one("column_detailing", column_detailing()),
+        one("surface_detailing", surface_detailing()),
     ]});
     mixed(&[], &[], json!({"name":text(),"kind":kind}))
 }

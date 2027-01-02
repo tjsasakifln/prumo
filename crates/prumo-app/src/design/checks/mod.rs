@@ -12,6 +12,7 @@ mod service;
 mod slab;
 mod stability;
 mod strut_tie;
+mod surface_detail;
 mod wall;
 
 use super::actions::{ActionSummary, translate_actions};
@@ -51,6 +52,10 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 pub use strut_tie::{StmCombination, StrutTieDetail};
+pub use surface_detail::{
+    FlexureReport, InterruptedBar, LayerDrawing, OpeningImpact, PunchingSetReport, SurfaceBar,
+    SurfaceDetailingDetail, SurfaceLabel, SurfaceMark,
+};
 use uuid::Uuid;
 pub use wall::{WallCutResult, WallDetail, WallResultant};
 
@@ -93,6 +98,7 @@ pub enum CheckDetail {
     StrutTie(Box<StrutTieDetail>),
     BeamDetailing(Box<BeamDetailingDetail>),
     ColumnDetailing(Box<ColumnDetailingDetail>),
+    SurfaceDetailing(Box<SurfaceDetailingDetail>),
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -328,6 +334,7 @@ pub(super) fn run(
             CheckKind::StrutTie(s) => strut_tie::run(&cx, s),
             CheckKind::BeamDetailing(s) => beam_detail::run(&cx, s),
             CheckKind::ColumnDetailing(s) => column_detail::run(&cx, s),
+            CheckKind::SurfaceDetailing(s) => surface_detail::run(&cx, s),
         };
         let (verifications, hypotheses, rules, detail) = match body {
             Ok(b) => (b.verifications, b.hypotheses, b.rules, Some(b.detail)),

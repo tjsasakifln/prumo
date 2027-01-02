@@ -713,3 +713,117 @@ async fn column_detailing_through_mcp_matches_the_ui_service() {
         report["outcome"]
     );
 }
+
+/// PRU-053 por MCP: laje 4 x 4 m sobre quatro pilares com barras
+/// inferiores φ10 c/10 em x gravadas pelo esquema publicado; 40 barras de
+/// 3,96 m (cobrimento de 0,02 m em cada ponta) e o mesmo resultado no
+/// serviço da interface.
+#[tokio::test]
+async fn surface_detailing_through_mcp_matches_the_ui_service() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("superficie.prumo");
+    let f = crate::slab_tests::floor(&path);
+    let client = sdk_options(&path, &["--scopes", "read,model,calculation"], false).await;
+    let tools = client.list_all_tools().await.unwrap();
+    let schema = |tool: &str| {
+        serde_json::to_value(&tools.iter().find(|t| t.name == tool).unwrap().input_schema).unwrap()
+    };
+    let edit_schema = schema("prumo.model.edit")["properties"]["edit"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["properties"]["edit"]["const"] == "edit_design_basis")
+        .unwrap()["properties"]["command"]
+        .clone();
+    let (rule, material) = (Uuid::new_v4(), Uuid::new_v4());
+    let region = json!([[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]]);
+    let commands = [
+        json!({"operation":"put_action","id":Uuid::new_v4(),"action":action("Revestimento", "permanent_finish", "permanent",
+            json!([{"area":{"surface_id":f.surface,"pressure_pa":5000.0,"direction":[0.0,0.0,-1.0]}}]))}),
+        json!({"operation":"put_rule","id":rule,"rule":{"name":"ELU","kind":"ultimate_normal","permanent_grouping":"together",
+            "permanent":[{"category":"permanent_finish","unfavourable":c(1.4),"favourable":c(1.0)}],"variable":[]}}),
+        json!({"operation":"put_concrete","id":material,"concrete":concrete()}),
+        json!({"operation":"put_check","id":Uuid::new_v4(),"check":{"name":"Laje","kind":{"surface_detailing":{"concrete_id":material,"rule_id":rule,
+            "surfaces":[{"surface_id":f.surface,"reinforcement_angle_deg":0.0,"outer_direction":"x",
+                "strips":[{"name":"meio","start_m":[2.0, 0.0],"end_m":[2.0, 4.0]}]}],
+            "bar_sets":[{"name":"Ix","surface":0,"face":"-z","direction":"x","diameter_m":0.01,"spacing_m":0.1,"region_m":region,"role":{"kind":"main"}}],
+            "bond_strength_pa":c(2.5e6),"maximum_spacing_m":c(0.2),"minimum_steel_ratio":c(0.0015),"opening_reach_m":c(0.3),
+            "steel_density_kg_m3":c(7850.0),"label_height_m":c(0.05),"maximum_neutral_axis":c(0.45),
+            "punching_first_row_m":c(0.1)}}}}),
+    ];
+    for command in commands {
+        assert!(conforms(&command, &edit_schema), "{command}");
+        if command["operation"] == "put_check" {
+            let mut extra = command.clone();
+            extra["check"]["kind"]["surface_detailing"]["bar_sets"][0]["cover_m"] = json!(0.03);
+            assert!(!conforms(&extra, &edit_schema));
+        }
+        let revision = f.host.read().unwrap().revision;
+        let answer = call(&client, "prumo.model.edit", json!({"expected_revision":revision,"edit":{"edit":"edit_design_basis","command":command}})).await;
+        assert!(answer.is_object(), "{answer}");
+    }
+    let request =
+        json!({"expected_revision":f.host.read().unwrap().revision,"request":{"checks":{}}});
+    assert!(conforms(&request, &schema("prumo.design.run")));
+    let report = call(&client, "prumo.design.run", request).await;
+    assert_eq!(report["status"], "solved", "{}", report["issues"]);
+    assert_eq!(report["engineering_release"], false);
+    let detailing = &report["outcome"]["checks"]["checks"][0];
+    let find = |name: &str, element: &str| {
+        detailing["verifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == name && v["element"] == element)
+            .unwrap_or_else(|| panic!("{name}: {detailing}"))
+            .clone()
+    };
+    // O corte vai de borda livre a borda livre e a laje só tem a camada
+    // -z x: a flexão e x/d são comparadas, mas a faixa de borda e as outras
+    // camadas faltam, e o detalhamento não é dado como aprovado.
+    assert_eq!(
+        find("flexão x face -z", "Laje L1 / meio")["state"],
+        "satisfies",
+        "{detailing}"
+    );
+    assert_eq!(
+        find("x/d x face -z", "Laje L1 / meio")["state"],
+        "satisfies"
+    );
+    assert_eq!(
+        find("faixa de borda x face -z", "Laje L1 / meio")["state"],
+        "incomplete_data"
+    );
+    assert_eq!(
+        find("armadura principal", "Laje L1 face +z y")["state"],
+        "incomplete_data"
+    );
+    assert_ne!(detailing["state"], "satisfies", "{detailing}");
+    assert_eq!(find("espaçamento", "Ix")["state"], "satisfies");
+    let detail = &detailing["detail"]["surface_detailing"];
+    assert_eq!(detail["bars"].as_array().unwrap().len(), 40);
+    let mass = 40.0 * 3.96 * std::f64::consts::PI * 0.01 * 0.01 / 4.0 * 7850.0;
+    assert!(
+        (detail["total_mass_kg"].as_f64().unwrap() - mass).abs() < 1e-9 * mass,
+        "{detail}"
+    );
+    assert!(
+        detail["drawings"][0]["svg"]
+            .as_str()
+            .unwrap()
+            .contains("N1 Ix φ10 c/10")
+    );
+    // A interface usa o mesmo serviço: mesmo resultado.
+    let ui = calculation(&path);
+    let ours = ui
+        .run_design(
+            f.host.read().unwrap().revision,
+            DesignRequest::Checks(Box::default()),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&ours.outcome).unwrap(),
+        report["outcome"]
+    );
+}
