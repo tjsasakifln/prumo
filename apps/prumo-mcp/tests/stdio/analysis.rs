@@ -16,6 +16,16 @@ fn material(modulus_gpa: f64) -> Value {
 
 /// Balanço de 4 m, seção 0,2 x 0,4 m, carga de 10 kN na ponta.
 pub(crate) fn cantilever(path: &Path) -> (ProjectService, Uuid, Uuid) {
+    built(path, false)
+}
+
+/// Pilar de 4 m engastado na base, com 10 kN horizontais e 100 kN de
+/// compressão no topo (PRU-052).
+pub(crate) fn upright(path: &Path) -> (ProjectService, Uuid, Uuid) {
+    built(path, true)
+}
+
+fn built(path: &Path, vertical: bool) -> (ProjectService, Uuid, Uuid) {
     let host = ProjectService::open(path, AccessMode::ReadWrite, "ui").unwrap();
     let project = host.create("Balanço MCP", LengthUnit::Metre).unwrap();
     let project = edit(
@@ -34,13 +44,19 @@ pub(crate) fn cantilever(path: &Path) -> (ProjectService, Uuid, Uuid) {
         "applicability":[],"customization":null,
         "payload":{"kind":"section","shape":{"kind":"rectangle","width_m":0.2,"height_m":0.4}}}}),
     );
-    let point =
-        |x: f64| json!({"point":"coordinates","position":{"values":[x,0,0],"unit":"metre"}});
+    let point = |x: f64| {
+        let values = if vertical {
+            [0.0, 0.0, x]
+        } else {
+            [x, 0.0, 0.0]
+        };
+        json!({"point":"coordinates","position":{"values":values,"unit":"metre"}})
+    };
     let project = edit(
         &host,
         project.revision,
         json!({"edit":"edit_framing","command":{"operation":"put_member","id":Uuid::new_v4(),"input":{
-        "name":"Viga","kind":"beam","path":{"kind":"straight","start":point(0.0),"end":point(4.0)},
+        "name":"Viga","kind":if vertical { "column" } else { "beam" },"path":{"kind":"straight","start":point(0.0),"end":point(4.0)},
         "material_id":material_id,"sections":[{"fraction":0,"section_id":section}],
         "variation":"constant","alignment":"centroid",
         "eccentricity":{"values":[0,0,0],"unit":"metre"},"roll_degrees":0,
@@ -60,7 +76,7 @@ pub(crate) fn cantilever(path: &Path) -> (ProjectService, Uuid, Uuid) {
         &host,
         project.revision,
         json!({"edit":"add_nodal_action","action":{"name":"Ponta","application_node_id":end,
-        "force":{"values":[0,0,-10],"unit":"kilonewton"},"couple":{"values":[0,0,0],"unit":"newton_metre"},
+        "force":{"values":if vertical { [10, 0, -100] } else { [0, 0, -10] },"unit":"kilonewton"},"couple":{"values":[0,0,0],"unit":"newton_metre"},
         "frame":{"kind":"engineering"}}}),
     );
     (host, material_id, end)

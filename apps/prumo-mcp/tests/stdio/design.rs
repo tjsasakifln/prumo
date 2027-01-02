@@ -3,7 +3,7 @@
 //! fictícios.
 use super::*;
 use crate::access_tests::sdk_options;
-use crate::analysis_tests::cantilever;
+use crate::analysis_tests::{cantilever, upright};
 use crate::modal_tests::calculation;
 use prumo_app::design::{CombinationOptions, DesignOutcome, DesignRequest, Enumeration};
 use std::sync::atomic::AtomicBool;
@@ -587,6 +587,118 @@ async fn beam_detailing_through_mcp_matches_the_ui_service() {
     let detail = &detailing["detail"]["beam_detailing"];
     assert_eq!(detail["marks"][0]["cut_length_m"], json!(L + 0.3));
     assert!(detail["drawing_svg"].as_str().unwrap().contains("N1 ø25"));
+    // A interface usa o mesmo serviço: mesmo resultado.
+    let ui = calculation(&path);
+    let ours = ui
+        .run_design(
+            host.read().unwrap().revision,
+            DesignRequest::Checks(Box::default()),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&ours.outcome).unwrap(),
+        report["outcome"]
+    );
+}
+
+/// PRU-052 por MCP: pilar de um trecho engastado na base, nó de 0,9 m no
+/// topo, com
+/// arranques de 0,7 m e 0,9 m contra lb(20) = 0,8 m; o mesmo resultado sai
+/// do serviço da interface.
+#[tokio::test]
+async fn column_detailing_through_mcp_matches_the_ui_service() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("detalhe.prumo");
+    let (host, _, _) = upright(&path);
+    let project = host.read().unwrap();
+    let member = project.model.analytical_members[0].id;
+    let top = project.model.analytical_members[0].end_node_id;
+    let mut loads: Vec<Value> = project
+        .model
+        .actions
+        .iter()
+        .map(|a| json!({"nodal_action":{"action_id":a.id}}))
+        .collect();
+    loads.push(json!({"member_line":{"member_id":member,"start_m":0.0,"end_m":L,"start_n_per_m":[0, 0, -3000.0],"end_n_per_m":[0, 0, -3000.0]}}));
+    let client = sdk_options(&path, &["--scopes", "read,model,calculation"], false).await;
+    let tools = client.list_all_tools().await.unwrap();
+    let schema = |tool: &str| {
+        serde_json::to_value(&tools.iter().find(|t| t.name == tool).unwrap().input_schema).unwrap()
+    };
+    let edit_schema = schema("prumo.model.edit")["properties"]["edit"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["properties"]["edit"]["const"] == "edit_design_basis")
+        .unwrap()["properties"]["command"]
+        .clone();
+    let (rule, material) = (Uuid::new_v4(), Uuid::new_v4());
+    let commands = [
+        json!({"operation":"put_action","id":Uuid::new_v4(),"action":action("Uso", "occupancy", "variable", json!(loads))}),
+        json!({"operation":"put_rule","id":rule,"rule":{"name":"última","kind":"ultimate_normal","permanent_grouping":"together","permanent":[],"variable":[{"category":"occupancy","leading":[c(1.5)],"companion":[c(1.0)]}]}}),
+        json!({"operation":"put_concrete","id":material,"concrete":concrete()}),
+        json!({"operation":"put_check","id":Uuid::new_v4(),"check":{"name":"Pilar","kind":{"column_detailing":{"concrete_id":material,"rule_id":rule,
+            "segments":[{"member_id":member,"outline_m":[[0.0, 0.0], [0.2, 0.0], [0.2, 0.4], [0.0, 0.4]],"effective_length_m":4.0}],
+            "lines":[{"name":"A","position_m":[0.05, 0.05]},{"name":"B","position_m":[0.15, 0.05]},{"name":"C","position_m":[0.15, 0.35]},{"name":"D","position_m":[0.05, 0.35]}],
+            "bars":[{"line":"A","diameter_m":0.02,"start_m":-0.7,"end_m":3.95},{"line":"B","diameter_m":0.02,"start_m":-0.7,"end_m":3.95},
+                {"line":"C","diameter_m":0.02,"start_m":-0.9,"end_m":3.95},{"line":"D","diameter_m":0.02,"start_m":-0.9,"end_m":3.95}],
+            "ties":[{"start_m":0.0,"end_m":L,"diameter_m":0.0063,"spacing_m":0.15,"path_m":[[0.025, 0.025], [0.175, 0.025], [0.175, 0.375], [0.025, 0.375]],"hooks_m":0.1}],
+            "joints":[{"node_id":top,"below_m":0.9,"above_m":0.0,"bars":[]}],
+            "bond_strength_pa":c(2.5e6),"hook_factor":c(0.7),"minimum_hook_diameters":c(5.0),"lap_factor":c(1.5),"clear_spacing_m":c(0.025),
+            "maximum_tie_spacing_m":c(0.2),"tie_spacing_side_factor":c(1.0),"tie_spacing_bar_factor":c(12.0),"minimum_tie_ratio":c(0.25),
+            "restrained_distance_m":c(0.15),"minimum_steel_ratio":c(0.004),"maximum_steel_ratio":c(0.08),"neglect_slenderness":c(80.0),
+            "minimum_eccentricity_m":c(0.015),"minimum_eccentricity_factor":c(0.03),"steel_density_kg_m3":c(7850.0)}}}}),
+    ];
+    for command in commands {
+        assert!(conforms(&command, &edit_schema), "{command}");
+        if command["operation"] == "put_check" {
+            let mut extra = command.clone();
+            extra["check"]["kind"]["column_detailing"]["path"] = json!("/tmp");
+            assert!(!conforms(&extra, &edit_schema));
+        }
+        let revision = host.read().unwrap().revision;
+        let answer = call(&client, "prumo.model.edit", json!({"expected_revision":revision,"edit":{"edit":"edit_design_basis","command":command}})).await;
+        assert!(answer.is_object(), "{answer}");
+    }
+    let request =
+        json!({"expected_revision":host.read().unwrap().revision,"request":{"checks":{}}});
+    assert!(conforms(&request, &schema("prumo.design.run")));
+    let report = call(&client, "prumo.design.run", request).await;
+    assert_eq!(report["status"], "solved", "{}", report["issues"]);
+    assert_eq!(report["engineering_release"], false);
+    let detailing = &report["outcome"]["checks"]["checks"][0];
+    // Arranque curto reprova; a primeira ordem sem verificação de
+    // estabilidade global fica registrada como dado incompleto.
+    assert_eq!(detailing["state"], "does_not_satisfy", "{detailing}");
+    let find = |name: &str| {
+        detailing["verifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == name)
+            .unwrap_or_else(|| panic!("{name}: {detailing}"))
+            .clone()
+    };
+    // Arranques: 0,7 m em A contra lb(20) = 0,8 m (reprova); 0,9 m em C.
+    let lb = 0.02 / 4.0 * 400.0e6 / 2.5e6;
+    let a = find("continuidade A");
+    assert!((a["demand"].as_f64().unwrap() - 0.7).abs() < 1e-12, "{a}");
+    assert!((a["limit"].as_f64().unwrap() - lb).abs() < 1e-12, "{a}");
+    assert_eq!(a["state"], "does_not_satisfy");
+    assert_eq!(find("continuidade C")["state"], "satisfies");
+    // Taxa mínima: 4φ20 sobre 0,2 x 0,4.
+    let rate = find("taxa mínima");
+    let steel = 4.0 * std::f64::consts::PI * 0.02 * 0.02 / 4.0;
+    assert!(
+        (rate["demand"].as_f64().unwrap() - steel / 0.08).abs() < 1e-9,
+        "{rate}"
+    );
+    assert_eq!(find("efeitos globais")["state"], "incomplete_data");
+    let detail = &detailing["detail"]["column_detailing"];
+    assert_eq!(detail["marks"].as_array().unwrap().len(), 2);
+    assert_eq!(detail["ties"][0]["quantity"], json!(27));
+    assert!(detail["drawing_svg"].as_str().unwrap().contains("A ø20"));
     // A interface usa o mesmo serviço: mesmo resultado.
     let ui = calculation(&path);
     let ours = ui

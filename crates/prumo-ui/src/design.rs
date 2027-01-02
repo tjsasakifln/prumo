@@ -92,6 +92,7 @@ fn check_text(kind: &CheckKind) -> &'static str {
         CheckKind::Wall(_) => "parede de concreto",
         CheckKind::StrutTie(_) => "bielas e tirantes",
         CheckKind::BeamDetailing(_) => "detalhamento de viga",
+        CheckKind::ColumnDetailing(_) => "detalhamento de pilar",
     }
 }
 

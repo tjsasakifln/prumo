@@ -89,7 +89,7 @@ const EPS: f64 = 1.0e-9;
 /// Esforço abaixo do qual a estação não pede armadura tracionada.
 const NEGLIGIBLE: f64 = 1.0;
 
-fn edge_distance(ring: &[[f64; 2]], p: [f64; 2]) -> f64 {
+pub(super) fn edge_distance(ring: &[[f64; 2]], p: [f64; 2]) -> f64 {
     (0..ring.len())
         .map(|i| {
             let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
@@ -105,7 +105,7 @@ fn edge_distance(ring: &[[f64; 2]], p: [f64; 2]) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
-fn inside(ring: &[[f64; 2]], p: [f64; 2]) -> bool {
+pub(super) fn inside(ring: &[[f64; 2]], p: [f64; 2]) -> bool {
     let mut c = false;
     for i in 0..ring.len() {
         let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
@@ -120,7 +120,7 @@ fn inside(ring: &[[f64; 2]], p: [f64; 2]) -> bool {
 
 /// Centroide do contorno: o lado de cada barra (tracionado ou comprimido)
 /// vem da cota relativa a ele.
-fn centroid(ring: &[[f64; 2]]) -> [f64; 2] {
+pub(super) fn centroid(ring: &[[f64; 2]]) -> [f64; 2] {
     let (mut a, mut y, mut z) = (0.0, 0.0, 0.0);
     for i in 0..ring.len() {
         let (p, q) = (ring[i], ring[(i + 1) % ring.len()]);
@@ -135,7 +135,7 @@ fn centroid(ring: &[[f64; 2]]) -> [f64; 2] {
     [y / (3.0 * a), z / (3.0 * a)]
 }
 
-fn range(ring: &[[f64; 2]], k: usize) -> (f64, f64) {
+pub(super) fn range(ring: &[[f64; 2]], k: usize) -> (f64, f64) {
     ring.iter()
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), p| {
             (l.min(p[k]), h.max(p[k]))
@@ -1024,46 +1024,12 @@ pub(super) fn run(cx: &Context<'_>, c: &BeamDetailingInput) -> Step<Body> {
     }
     // Lista de barras: marcas por bitola, corte e ganchos.
     let density = c.steel_density_kg_m3.value;
-    let mut marks: Vec<BarMark> = Vec::new();
-    let mut placed = Vec::new();
-    for (p, b) in pieces.iter().zip(&c.bars) {
-        let (cut_length, mass) = cut(p, density);
-        let hooks = [
-            b.hooks_m[0].min(b.hooks_m[1]),
-            b.hooks_m[0].max(b.hooks_m[1]),
-        ];
-        let same = |m: &BarMark| {
-            (m.diameter_m - b.diameter_m).abs() < 1.0e-6
-                && (m.cut_length_m - cut_length).abs() < 1.0e-6
-                && (m.hooks_m[0] - hooks[0]).abs() < 1.0e-6
-                && (m.hooks_m[1] - hooks[1]).abs() < 1.0e-6
-        };
-        let mark = match marks.iter_mut().find(|m| same(m)) {
-            Some(m) => {
-                m.quantity += 1;
-                m.mass_kg += mass;
-                m.mark.clone()
-            }
-            None => {
-                let mark = format!("N{}", marks.len() + 1);
-                marks.push(BarMark {
-                    mark: mark.clone(),
-                    diameter_m: b.diameter_m,
-                    hooks_m: hooks,
-                    cut_length_m: cut_length,
-                    quantity: 1,
-                    mass_kg: mass,
-                });
-                mark
-            }
-        };
-        placed.push(PlacedBar {
-            mark,
-            line: b.line.clone(),
-            start_m: b.start_m,
-            end_m: b.end_m,
-        });
-    }
+    let lined: Vec<(Piece, String)> = pieces
+        .iter()
+        .zip(&c.bars)
+        .map(|(p, b)| (p.clone(), b.line.clone()))
+        .collect();
+    let (marks, placed) = schedule(&lined, density);
     let total_mass_kg = marks.iter().map(|m| m.mass_kg).sum();
     let reports: Vec<DetailSpanReport> = spans
         .iter()
@@ -1081,7 +1047,7 @@ pub(super) fn run(cx: &Context<'_>, c: &BeamDetailingInput) -> Step<Body> {
         "Cada seção usa a bitola presente no ponto (na emenda, a menor das duas) e a força que a cadeia desenvolve ali: linear de zero em cada ponta livre até o fim de φ/4·fyd/fbd, reduzido pelo fator de gancho quando o gancho tem a extensão mínima declarada. Emenda curta interrompe a cadeia.".into(),
         "Nos apoios de extremidade, cada face com força a ancorar é verificada: momento na face sobre o braço de alavanca, cortante pelo deslocamento do momento no lado tracionado do vão, tração normal e metade da tração longitudinal da torção.".into(),
         "Nos apoios intermediários, as barras do lado tracionado no meio de cada vão vizinho que chegam à face precisam passar dela pelo mínimo declarado.".into(),
-        "O momento de cada seção é deslocado pela treliça do cortante, sem passar do máximo do mesmo sinal na barra e na mesma combinação; entre estações os esforços são interpolados linearmente.".into(),
+        "O momento de cada seção é deslocado pela treliça do cortante, sem passar do máximo do mesmo sinal na barra e na mesma combinação; entre estações o momento vem da integral do cortante interpolado.".into(),
         "Cobrimento medido da face ao estribo, com a maior bitola de estribo do vão; barras emendadas ficam na mesma posição declarada.".into(),
         "Cobrimento de ponta, raio de dobra, armadura de pele e armadura de suspensão não são verificados.".into(),
     ]);
@@ -1104,7 +1070,53 @@ pub(super) fn run(cx: &Context<'_>, c: &BeamDetailingInput) -> Step<Body> {
     })
 }
 
-fn escape(s: &str) -> String {
+/// Lista de barras: barras iguais (bitola, comprimento de corte e ganchos,
+/// em qualquer sentido) levam a mesma marca.
+pub(super) fn schedule(bars: &[(Piece, String)], density: f64) -> (Vec<BarMark>, Vec<PlacedBar>) {
+    let mut marks: Vec<BarMark> = Vec::new();
+    let mut placed = Vec::new();
+    for (p, line) in bars {
+        let (cut_length, mass) = cut(p, density);
+        let hooks = [
+            p.hooks_m[0].min(p.hooks_m[1]),
+            p.hooks_m[0].max(p.hooks_m[1]),
+        ];
+        let same = |m: &BarMark| {
+            (m.diameter_m - p.diameter_m).abs() < 1.0e-6
+                && (m.cut_length_m - cut_length).abs() < 1.0e-6
+                && (m.hooks_m[0] - hooks[0]).abs() < 1.0e-6
+                && (m.hooks_m[1] - hooks[1]).abs() < 1.0e-6
+        };
+        let mark = match marks.iter_mut().find(|m| same(m)) {
+            Some(m) => {
+                m.quantity += 1;
+                m.mass_kg += mass;
+                m.mark.clone()
+            }
+            None => {
+                let mark = format!("N{}", marks.len() + 1);
+                marks.push(BarMark {
+                    mark: mark.clone(),
+                    diameter_m: p.diameter_m,
+                    hooks_m: hooks,
+                    cut_length_m: cut_length,
+                    quantity: 1,
+                    mass_kg: mass,
+                });
+                mark
+            }
+        };
+        placed.push(PlacedBar {
+            mark,
+            line: line.clone(),
+            start_m: p.start_m,
+            end_m: p.end_m,
+        });
+    }
+    (marks, placed)
+}
+
+pub(super) fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

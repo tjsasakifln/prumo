@@ -2,6 +2,7 @@
 //! mesmo formato de resultado. Uma verificação impedida não produz valor: diz
 //! o estado e o motivo.
 mod beam_detail;
+mod column_detail;
 mod concrete;
 mod context;
 mod cracking;
@@ -20,6 +21,7 @@ use crate::{AppError, LinearAnalysisOptions};
 pub use beam_detail::{
     BarMark, BeamDetailingDetail, DetailSection, DetailSpanReport, LapReport, PlacedBar,
 };
+pub use column_detail::{ColumnDetailingDetail, ColumnSegmentReport, ColumnStage, TieMark};
 pub use concrete::{
     BarAlternative, ColumnReport, ColumnState, ConcreteBasis, ConcreteDetail, SectionResult,
     ShearResult,
@@ -90,6 +92,7 @@ pub enum CheckDetail {
     Wall(Box<WallDetail>),
     StrutTie(Box<StrutTieDetail>),
     BeamDetailing(Box<BeamDetailingDetail>),
+    ColumnDetailing(Box<ColumnDetailingDetail>),
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -324,6 +327,7 @@ pub(super) fn run(
             CheckKind::Wall(s) => wall::run(&cx, s),
             CheckKind::StrutTie(s) => strut_tie::run(&cx, s),
             CheckKind::BeamDetailing(s) => beam_detail::run(&cx, s),
+            CheckKind::ColumnDetailing(s) => column_detail::run(&cx, s),
         };
         let (verifications, hypotheses, rules, detail) = match body {
             Ok(b) => (b.verifications, b.hypotheses, b.rules, Some(b.detail)),

@@ -1206,6 +1206,10 @@ mod checks;
 #[path = "design_project/beam_details.rs"]
 mod beam_details;
 
+/// PRU-052.
+#[path = "design_project/column_details.rs"]
+mod column_details;
+
 /// PRU-046 a PRU-050.
 #[path = "design_project/slabs.rs"]
 mod slabs;

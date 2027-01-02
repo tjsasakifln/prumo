@@ -764,6 +764,105 @@ pub struct BeamDetailingInput {
     pub steel_density_kg_m3: Coefficient,
 }
 
+/// PRU-052: one analytical member of a column line, with its own section.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColumnSegment {
+    pub member_id: Uuid,
+    /// Convex concrete outline in the section frame (y, z), shared by all
+    /// segments.
+    pub outline_m: Vec<[f64; 2]>,
+    /// Effective length for the local slenderness of the segment.
+    pub effective_length_m: f64,
+}
+
+/// Ties along the column line: a closed path through the tie centreline.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TieZone {
+    pub start_m: f64,
+    pub end_m: f64,
+    pub diameter_m: f64,
+    pub spacing_m: f64,
+    /// Convex path through the tie centreline.
+    pub path_m: Vec<[f64; 2]>,
+    /// Cross-ties at each tie level, from end to end.
+    #[serde(default)]
+    pub cross_ties_m: Vec<[[f64; 2]; 2]>,
+    /// Hook extensions added to each tie and cross-tie for the cut length.
+    #[serde(default)]
+    pub hooks_m: f64,
+}
+
+/// Beam bar crossing or ending in a column joint.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JointBar {
+    pub name: String,
+    /// Direction of the bar: along y (lateral coordinate z) or along z.
+    pub axis: SectionAxis,
+    /// Coordinate across the bar in the section frame.
+    pub lateral_m: f64,
+    /// Height of the bar axis above the joint node.
+    pub elevation_m: f64,
+    pub diameter_m: f64,
+    /// The bar ends in the joint (entering from one face) instead of
+    /// crossing it.
+    #[serde(default)]
+    pub ends_in_joint: bool,
+    #[serde(default)]
+    pub hook_m: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColumnJoint {
+    pub node_id: Uuid,
+    /// Joint height below and above the node (beam soffit and top).
+    pub below_m: f64,
+    pub above_m: f64,
+    pub bars: Vec<JointBar>,
+}
+
+/// PRU-052: reinforcement of a column line through its joints. Bars are
+/// measured from the base of the first segment and may start below it
+/// (starter bars in the foundation).
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColumnDetailingInput {
+    pub concrete_id: Uuid,
+    pub rule_id: Uuid,
+    pub segments: Vec<ColumnSegment>,
+    pub lines: Vec<BarLine>,
+    pub bars: Vec<DetailBar>,
+    pub ties: Vec<TieZone>,
+    pub joints: Vec<ColumnJoint>,
+    pub bond_strength_pa: Coefficient,
+    pub hook_factor: Coefficient,
+    pub minimum_hook_diameters: Coefficient,
+    pub lap_factor: Coefficient,
+    /// Clear distance between bars, column and beam bars alike.
+    pub clear_spacing_m: Coefficient,
+    /// Tie spacing: the least of the absolute value, the factor times the
+    /// least side and the factor times the least longitudinal diameter.
+    pub maximum_tie_spacing_m: Coefficient,
+    pub tie_spacing_side_factor: Coefficient,
+    pub tie_spacing_bar_factor: Coefficient,
+    /// Least tie diameter over the largest longitudinal diameter.
+    pub minimum_tie_ratio: Coefficient,
+    /// Largest distance from a bar to the nearest tie corner.
+    pub restrained_distance_m: Coefficient,
+    pub minimum_steel_ratio: Coefficient,
+    pub maximum_steel_ratio: Coefficient,
+    /// Local slenderness up to which the local second-order effects may be
+    /// ignored; above it this check does not conclude.
+    pub neglect_slenderness: Coefficient,
+    /// Least first-order eccentricity a + b·h, in each direction.
+    pub minimum_eccentricity_m: Coefficient,
+    pub minimum_eccentricity_factor: Coefficient,
+    pub steel_density_kg_m3: Coefficient,
+}
+
 /// Plane of a strut-and-tie region in global coordinates.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -904,6 +1003,7 @@ pub enum CheckKind {
     Wall(Box<WallInput>),
     StrutTie(Box<StrutTieInput>),
     BeamDetailing(Box<BeamDetailingInput>),
+    ColumnDetailing(Box<ColumnDetailingInput>),
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -1064,6 +1164,74 @@ fn positive(v: f64, what: &str) -> Result<(), String> {
     } else {
         Err(format!("{what}: valor positivo"))
     }
+}
+/// Bar lines and straight bars of a detail (PRU-051 and PRU-052). Along a
+/// line each bar overlaps at most the one before and the one after, and none
+/// lies inside another.
+fn detail_bars(lines: &[BarLine], bars: &[DetailBar], lowest: f64) -> Result<(), String> {
+    count(lines.len(), 1, 100, "posições de barras")?;
+    unique(lines.iter().map(|x| x.name.as_str()), "posição")?;
+    for x in lines {
+        if !text(&x.name, 200) {
+            return Err("posição sem nome".into());
+        }
+        finite(&x.position_m, "posição")?;
+    }
+    count(bars.len(), 1, 1000, "barras")?;
+    for b in bars {
+        if !lines.iter().any(|l| l.name == b.line) {
+            return Err(format!("barra em posição inexistente '{}'", b.line));
+        }
+        if !(0.005..=0.05).contains(&b.diameter_m) {
+            return Err("bitola de 5 a 50 mm".into());
+        }
+        if !(b.start_m >= lowest && b.end_m > b.start_m && b.end_m.is_finite()) {
+            return Err("barra com início e fim crescentes".into());
+        }
+        if b.hooks_m
+            .iter()
+            .any(|h| !(h.is_finite() && (0.0..=2.0).contains(h)))
+        {
+            return Err("gancho com extensão de 0 a 2 m".into());
+        }
+    }
+    // Na mesma posição, cada barra se sobrepõe no máximo à
+    // anterior e à seguinte, sem ficar contida em outra.
+    for l in lines {
+        let mut own: Vec<&DetailBar> = bars.iter().filter(|b| b.line == l.name).collect();
+        own.sort_by(|a, b| a.start_m.total_cmp(&b.start_m));
+        for (i, b) in own.iter().enumerate().skip(1) {
+            let before = own[i - 1];
+            if b.end_m <= before.end_m || b.start_m == before.start_m {
+                return Err(format!("barra contida em outra na posição '{}'", l.name));
+            }
+            if i > 1 && b.start_m < own[i - 2].end_m {
+                return Err(format!("três barras sobrepostas na posição '{}'", l.name));
+            }
+        }
+    }
+    Ok(())
+}
+/// Convex polygon in either orientation, without repeated vertices.
+fn convex(ring: &[[f64; 2]]) -> bool {
+    let n = ring.len();
+    let mut sign = 0.0_f64;
+    for i in 0..n {
+        let (a, b, c) = (ring[i], ring[(i + 1) % n], ring[(i + 2) % n]);
+        if (b[0] - a[0]).hypot(b[1] - a[1]) < 1.0e-9 {
+            return false;
+        }
+        let cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+        if cross.abs() < 1.0e-12 {
+            continue;
+        }
+        if sign == 0.0 {
+            sign = cross.signum();
+        } else if cross.signum() != sign {
+            return false;
+        }
+    }
+    sign != 0.0
 }
 fn none(e: Option<String>) -> Result<(), String> {
     e.map_or(Ok(()), Err)
@@ -1713,48 +1881,7 @@ impl CheckInput {
                     finite(&x.outline_m.concat(), "vértice")?;
                     positive(x.web_width_m, "largura da alma")?;
                 }
-                count(c.lines.len(), 1, 100, "posições de barras")?;
-                unique(c.lines.iter().map(|x| x.name.as_str()), "posição")?;
-                for x in &c.lines {
-                    if !text(&x.name, 200) {
-                        return Err("posição sem nome".into());
-                    }
-                    finite(&x.position_m, "posição")?;
-                }
-                count(c.bars.len(), 1, 1000, "barras")?;
-                for b in &c.bars {
-                    if !c.lines.iter().any(|l| l.name == b.line) {
-                        return Err(format!("barra em posição inexistente '{}'", b.line));
-                    }
-                    if !(0.005..=0.05).contains(&b.diameter_m) {
-                        return Err("bitola de 5 a 50 mm".into());
-                    }
-                    if !(b.start_m >= 0.0 && b.end_m > b.start_m && b.end_m.is_finite()) {
-                        return Err("barra com início e fim crescentes".into());
-                    }
-                    if b.hooks_m
-                        .iter()
-                        .any(|h| !(h.is_finite() && (0.0..=2.0).contains(h)))
-                    {
-                        return Err("gancho com extensão de 0 a 2 m".into());
-                    }
-                }
-                // Na mesma posição, cada barra se sobrepõe no máximo à
-                // anterior e à seguinte, sem ficar contida em outra.
-                for l in &c.lines {
-                    let mut own: Vec<&DetailBar> =
-                        c.bars.iter().filter(|b| b.line == l.name).collect();
-                    own.sort_by(|a, b| a.start_m.total_cmp(&b.start_m));
-                    for (i, b) in own.iter().enumerate().skip(1) {
-                        let before = own[i - 1];
-                        if b.end_m <= before.end_m || b.start_m == before.start_m {
-                            return Err(format!("barra contida em outra na posição '{}'", l.name));
-                        }
-                        if i > 1 && b.start_m < own[i - 2].end_m {
-                            return Err(format!("três barras sobrepostas na posição '{}'", l.name));
-                        }
-                    }
-                }
+                detail_bars(&c.lines, &c.bars, 0.0)?;
                 count(c.stirrups.len(), 1, 200, "trechos de estribos")?;
                 for z in &c.stirrups {
                     if !(z.start_m >= 0.0 && z.end_m > z.start_m && z.end_m.is_finite()) {
@@ -1796,6 +1923,125 @@ impl CheckInput {
                     c.minimum_support_anchorage_m
                         .error("ancoragem mínima no apoio", 0.0, 2.0),
                 )?;
+                none(
+                    c.steel_density_kg_m3
+                        .error("massa específica do aço", 7000.0, 8500.0),
+                )?;
+            }
+            CheckKind::ColumnDetailing(c) => {
+                all([&c.concrete_id], &s.concretes, "concreto")?;
+                all([&c.rule_id], &s.rules, "regra")?;
+                count(c.segments.len(), 1, 50, "trechos")?;
+                all(c.segments.iter().map(|x| &x.member_id), s.members, "barra")?;
+                unique(c.segments.iter().map(|x| x.member_id), "barra do trecho")?;
+                for x in &c.segments {
+                    count(x.outline_m.len(), 3, 200, "contorno")?;
+                    finite(&x.outline_m.concat(), "vértice")?;
+                    if !convex(&x.outline_m) {
+                        return Err("contorno do pilar convexo, sem vértices repetidos".into());
+                    }
+                    positive(x.effective_length_m, "comprimento equivalente")?;
+                }
+                detail_bars(&c.lines, &c.bars, -5.0)?;
+                count(c.ties.len(), 1, 200, "trechos de estribos")?;
+                for z in &c.ties {
+                    if !(z.start_m >= 0.0 && z.end_m > z.start_m && z.end_m.is_finite()) {
+                        return Err("trecho de estribos com início e fim crescentes".into());
+                    }
+                    if !(0.004..=0.025).contains(&z.diameter_m) {
+                        return Err("bitola de estribo de 4 a 25 mm".into());
+                    }
+                    if !(z.spacing_m.is_finite() && (0.02..=1.0).contains(&z.spacing_m)) {
+                        return Err("espaçamento de estribos de 0,02 a 1 m".into());
+                    }
+                    if !(z.hooks_m.is_finite() && (0.0..=1.0).contains(&z.hooks_m)) {
+                        return Err("ganchos do estribo de 0 a 1 m".into());
+                    }
+                    count(z.path_m.len(), 3, 100, "vértices do estribo")?;
+                    finite(&z.path_m.concat(), "vértice do estribo")?;
+                    if !convex(&z.path_m) {
+                        return Err("estribo convexo, sem vértices repetidos".into());
+                    }
+                    count(z.cross_ties_m.len(), 0, 50, "grampos")?;
+                    for t in &z.cross_ties_m {
+                        finite(&t.concat(), "grampo")?;
+                        positive((t[1][0] - t[0][0]).hypot(t[1][1] - t[0][1]), "grampo")?;
+                    }
+                }
+                let mut zones: Vec<&TieZone> = c.ties.iter().collect();
+                zones.sort_by(|a, b| a.start_m.total_cmp(&b.start_m));
+                if zones.windows(2).any(|w| w[1].start_m < w[0].end_m) {
+                    return Err("trechos de estribos sobrepostos".into());
+                }
+                count(c.joints.len(), 0, 50, "nós")?;
+                all(c.joints.iter().map(|x| &x.node_id), s.nodes, "nó")?;
+                unique(c.joints.iter().map(|x| x.node_id), "nó")?;
+                for j in &c.joints {
+                    positive(j.below_m, "altura do nó abaixo")?;
+                    if !(j.above_m.is_finite() && j.above_m >= 0.0) {
+                        return Err("altura do nó acima não negativa".into());
+                    }
+                    count(j.bars.len(), 0, 200, "barras no nó")?;
+                    unique(j.bars.iter().map(|b| b.name.as_str()), "barra no nó")?;
+                    for b in &j.bars {
+                        if !text(&b.name, 200) {
+                            return Err("barra no nó sem nome".into());
+                        }
+                        finite(&[b.lateral_m, b.elevation_m], "barra no nó")?;
+                        if !(0.005..=0.05).contains(&b.diameter_m) {
+                            return Err("bitola de 5 a 50 mm".into());
+                        }
+                        if !(b.hook_m.is_finite() && (0.0..=2.0).contains(&b.hook_m)) {
+                            return Err("gancho com extensão de 0 a 2 m".into());
+                        }
+                        if b.elevation_m < -j.below_m || b.elevation_m > j.above_m {
+                            return Err(format!("barra '{}' fora da altura do nó", b.name));
+                        }
+                    }
+                }
+                none(c.bond_strength_pa.error("aderência", 1.0e5, 2.0e7))?;
+                none(c.hook_factor.error("fator de gancho", 0.1, 1.0))?;
+                none(
+                    c.minimum_hook_diameters
+                        .error("extensão mínima do gancho", 0.0, 50.0),
+                )?;
+                none(c.lap_factor.error("fator de transpasse", 1.0, 5.0))?;
+                none(c.clear_spacing_m.error("espaçamento livre", 0.001, 0.5))?;
+                none(
+                    c.maximum_tie_spacing_m
+                        .error("espaçamento máximo de estribos", 0.01, 1.0),
+                )?;
+                none(
+                    c.tie_spacing_side_factor
+                        .error("fator do menor lado", 0.1, 5.0),
+                )?;
+                none(
+                    c.tie_spacing_bar_factor
+                        .error("fator da menor bitola", 1.0, 50.0),
+                )?;
+                none(
+                    c.minimum_tie_ratio
+                        .error("bitola relativa do estribo", 0.0, 1.0),
+                )?;
+                none(
+                    c.restrained_distance_m
+                        .error("distância ao canto do estribo", 0.0, 1.0),
+                )?;
+                none(c.minimum_steel_ratio.error("taxa mínima", 0.0, 0.1))?;
+                none(c.maximum_steel_ratio.error("taxa máxima", 0.001, 0.2))?;
+                none(
+                    c.neglect_slenderness
+                        .error("esbeltez de dispensa", 1.0, 200.0),
+                )?;
+                none(
+                    c.minimum_eccentricity_m
+                        .error("excentricidade mínima", 0.0, 0.5),
+                )?;
+                none(c.minimum_eccentricity_factor.error(
+                    "fator da excentricidade mínima",
+                    0.0,
+                    1.0,
+                ))?;
                 none(
                     c.steel_density_kg_m3
                         .error("massa específica do aço", 7000.0, 8500.0),
@@ -1932,6 +2178,7 @@ impl CheckInput {
             CheckKind::Wall(c) => Some(c.concrete_id),
             CheckKind::StrutTie(c) => Some(c.concrete_id),
             CheckKind::BeamDetailing(c) => Some(c.concrete_id),
+            CheckKind::ColumnDetailing(c) => Some(c.concrete_id),
             _ => None,
         }
     }

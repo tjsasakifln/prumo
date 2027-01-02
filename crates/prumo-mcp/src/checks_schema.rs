@@ -429,6 +429,61 @@ fn beam_detailing() -> Value {
             "stirrups":list(zone,1,200),"supports":list(width,0,50),"shear":shear(),"torsion?":torsion()}),
     )
 }
+fn column_detailing() -> Value {
+    let point = list(number(), 2, 2);
+    let segment = mixed(
+        &[],
+        &[],
+        json!({"member_id":id(),"outline_m":list(point.clone(), 3, 200),"effective_length_m":positive()}),
+    );
+    let line = mixed(&[], &[], json!({"name":text(),"position_m":point.clone()}));
+    let bar = mixed(
+        &[],
+        &[],
+        json!({"line":text(),"diameter_m":positive(),"start_m":{"type":"number","minimum":-5},"end_m":number(),
+            "hooks_m?":list(json!({"type":"number","minimum":0}), 2, 2)}),
+    );
+    let tie = mixed(
+        &[],
+        &[],
+        json!({"start_m":{"type":"number","minimum":0},"end_m":positive(),"diameter_m":positive(),"spacing_m":positive(),
+            "path_m":list(point.clone(), 3, 100),"cross_ties_m?":list(list(point, 2, 2), 0, 50),"hooks_m?":{"type":"number","minimum":0}}),
+    );
+    let joint_bar = mixed(
+        &[],
+        &[],
+        json!({"name":text(),"axis":one_of(&["y","z"]),"lateral_m":number(),"elevation_m":number(),"diameter_m":positive(),
+            "ends_in_joint?":boolean(),"hook_m?":{"type":"number","minimum":0}}),
+    );
+    let joint = mixed(
+        &[],
+        &[],
+        json!({"node_id":id(),"below_m":positive(),"above_m":{"type":"number","minimum":0},"bars":list(joint_bar,0,200)}),
+    );
+    mixed(
+        &[
+            "bond_strength_pa",
+            "hook_factor",
+            "minimum_hook_diameters",
+            "lap_factor",
+            "clear_spacing_m",
+            "maximum_tie_spacing_m",
+            "tie_spacing_side_factor",
+            "tie_spacing_bar_factor",
+            "minimum_tie_ratio",
+            "restrained_distance_m",
+            "minimum_steel_ratio",
+            "maximum_steel_ratio",
+            "neglect_slenderness",
+            "minimum_eccentricity_m",
+            "minimum_eccentricity_factor",
+            "steel_density_kg_m3",
+        ],
+        &[],
+        json!({"concrete_id":id(),"rule_id":id(),"segments":list(segment,1,50),"lines":list(line,1,100),"bars":list(bar,1,1000),
+            "ties":list(tie,1,200),"joints":list(joint,0,50)}),
+    )
+}
 fn strut_tie() -> Value {
     let point = list(number(), 2, 2);
     let vector = list(number(), 3, 3);
@@ -583,6 +638,7 @@ pub(super) fn check() -> Value {
         one("wall", wall()),
         one("strut_tie", strut_tie()),
         one("beam_detailing", beam_detailing()),
+        one("column_detailing", column_detailing()),
     ]});
     mixed(&[], &[], json!({"name":text(),"kind":kind}))
 }
