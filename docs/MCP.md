@@ -54,10 +54,18 @@ As mutações paramétricas são variantes de `prumo.model.edit`, também aceita
 | `edit_framing` | `command.operation` | `put_member`, `create_truss` |
 | `edit_surfaces` | `command.action` | `create`, `update`, `set_openings`, `set_supports` |
 | `edit_mechanics` | `command.operation` | `put_support`, `put_release`, `put_rigid_link`, `put_offset`, `put_diaphragm`, `put_constraint_equation`, `put_one_way_member`, `put_constitutive_law`, `put_fiber_section`, `put_nonlinear_member`, `put_nonlinear_spring` (PRU-027), `remove` |
-| `edit_design_basis` | `command.operation` | `put_action`, `put_group`, `put_rule`, `put_law`, `put_stage_plan`, `put_wind`, `put_seismic`, `put_concrete`, `put_check`, `set_scope`, `remove` (PRU-030 a PRU-045) |
+| `edit_design_basis` | `command.operation` | `put_action`, `put_group`, `put_rule`, `put_law`, `put_stage_plan`, `put_wind`, `put_seismic`, `put_concrete`, `put_check`, `set_scope`, `remove` (PRU-030 a PRU-048) |
 | `edit_review` | `command.operation` | `acknowledge`, `withdraw` |
 | `edit_patterns` | `command.operation` | `copy_set`, `copy_level`, `propagate`, `set_exception`, `batch_assign`, `create_starter` |
 | `edit_assemblies` | `command.action` | `create`, `update`, `adopt`, `promote`, `set_supports`, `set_continuities` |
+
+Verificações de concreto acrescentadas em `put_check` (`check.kind`), com o mesmo serviço da interface e o resultado por `prumo.design.run` com `request.checks`:
+
+- `concrete_slab` (PRU-046): laje maciça ou balanço, faixas cortadas perpendicularmente a uma direção de armadura, quatro camadas (faces +z e −z, direções x e y da armadura), faixa de borda e reforço de abertura declarados.
+- `punching` (PRU-047): pilar (`member_id`, `member_end`) na laje (`surface_id`), perímetros declarados em torno do pilar, capitel ou ábaco, alcance das aberturas, frações do momento, parcelas do concreto e da armadura, fator da biela.
+- `cracking` (PRU-048): alvo `members` (barras e seção armada) ou `slab_strip` (faixa da laje com as barras das duas faces), regra de serviço e regra quase permanente, fluência, retração, modelo de abertura, abertura limite e fatores de tensão.
+
+Todos os coeficientes são números com referência (norma, edição, item, condição e quem informou). O esquema recusa campos desconhecidos, como um caminho de arquivo.
 
 Ao alterar a composição de um conjunto, use `prumo.assemblies.inspect` para recuperar os IDs atuais. Envie `retained_part_ids` no comando `edit_assemblies.update`, na nova ordem das partes. Use o UUID existente para manter uma parte ou `null` para criar uma nova. Indique apoios e continuidades pelos índices da nova lista. Sem essa correspondência, atualizações ambíguas são recusadas em vez de reatribuir identidades por posição. O formato dos arquivos existentes permanece o mesmo.
 

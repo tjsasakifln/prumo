@@ -34,18 +34,18 @@ pub fn run_checks(
     }
 }
 
-fn one(host: &ProjectService, base: LinearAnalysisOptions, id: Uuid) -> CheckResult {
+pub fn one(host: &ProjectService, base: LinearAnalysisOptions, id: Uuid) -> CheckResult {
     run_checks(host, base, &[id]).remove(0)
 }
 
-fn find<'a>(r: &'a CheckResult, name: &str) -> &'a Verification {
+pub fn find<'a>(r: &'a CheckResult, name: &str) -> &'a Verification {
     r.verifications
         .iter()
         .find(|v| v.name.starts_with(name))
         .unwrap_or_else(|| panic!("{name}: {:#?}", r.verifications))
 }
 
-fn put_rule(
+pub fn put_rule(
     host: &ProjectService,
     name: &str,
     kind: &str,
@@ -335,7 +335,7 @@ fn transfer_and_torsion_are_detected() {
     );
 }
 
-fn concrete_input(fck: f64) -> Value {
+pub fn concrete_input(fck: f64) -> Value {
     json!({"name":"C30","code":{"norm":"Norma fictícia","edition":"ensaio","amendments":"nenhuma","verified_by":"teste"},
         "concrete":{"name":"C30","fck_pa":fck,"fck_origin":origin(),"minimum_fck_pa":c(20.0e6),"maximum_fck_pa":c(50.0e6),"mean_increment_pa":c(8.0e6),"partial_factor":c(1.5),"long_term_factor":c(0.8),
             "age_factor":c(1.0),"age_days":28.0,"peak_strain":c(0.002),"ultimate_strain":c(0.0035),"exponent":c(2.0),"service_modulus_pa":c(E),"tensile_strength_pa":c(3.0e6)},
@@ -2012,4 +2012,22 @@ fn exploration_covers_second_order_stages_and_check_states() {
     assert!(
         last.source_label.starts_with("carga") && last.legend.unwrap().source == last.source_label
     );
+}
+
+/// Viga de dois trechos com 2 barras embaixo e 2 em cima (PRU-048).
+pub fn beam_check_value(
+    concrete: Uuid,
+    rule: Uuid,
+    members: [Uuid; 2],
+    bottom: f64,
+    top: f64,
+) -> Value {
+    beam_check(
+        concrete,
+        rule,
+        json!([
+            stretch("T1", members[0], bottom, top),
+            stretch("T2", members[1], bottom, top)
+        ]),
+    )
 }

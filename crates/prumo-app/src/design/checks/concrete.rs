@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 /// Diferença relativa admitida entre a seção verificada e a do modelo.
 pub const SECTION_MATCH: f64 = 0.02;
-const ULTIMATE: [CombinationKind; 3] = [
+pub(super) const ULTIMATE: [CombinationKind; 3] = [
     CombinationKind::UltimateNormal,
     CombinationKind::UltimateTransient,
     CombinationKind::UltimateExceptional,
@@ -117,7 +117,7 @@ pub struct ConcreteDetail {
     pub column: Option<ColumnReport>,
 }
 
-fn basis<'a>(cx: &'a Context<'_>, id: Uuid) -> Step<(&'a ConcreteInput, ConcreteBasis)> {
+pub(super) fn basis<'a>(cx: &'a Context<'_>, id: Uuid) -> Step<(&'a ConcreteInput, ConcreteBasis)> {
     let Some(c) = cx.state.concretes.iter().find(|c| c.id == id) else {
         return stop(CheckState::IncompleteData, "Concreto não cadastrado.");
     };
@@ -248,7 +248,7 @@ fn bending(name: &str, element: &str, combination: &str, c: &SectionCapacity) ->
     v
 }
 
-fn strength_hypotheses(basis: &ConcreteBasis) -> Vec<String> {
+pub(super) fn strength_hypotheses(basis: &ConcreteBasis) -> Vec<String> {
     vec![
         format!(
             "Regras de {} {}, emendas: {}; conferidas por {}.",

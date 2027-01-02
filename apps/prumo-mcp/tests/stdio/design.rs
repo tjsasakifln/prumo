@@ -14,7 +14,7 @@ const TOLERANCE: f64 = 1.0e-9;
 
 /// Conferência mínima de um valor contra o esquema publicado: tipo, enum,
 /// const, campos obrigatórios e desconhecidos, listas e `oneOf`.
-fn conforms(value: &Value, schema: &Value) -> bool {
+pub(crate) fn conforms(value: &Value, schema: &Value) -> bool {
     if let Some(options) = schema["oneOf"].as_array() {
         return options.iter().filter(|s| conforms(value, s)).count() == 1;
     }
@@ -52,13 +52,13 @@ fn conforms(value: &Value, schema: &Value) -> bool {
     }
 }
 
-fn origin() -> Value {
+pub(crate) fn origin() -> Value {
     json!({"source":"Ensaio","justification":"Valor do teste."})
 }
-fn c(value: f64) -> Value {
+pub(crate) fn c(value: f64) -> Value {
     json!({"value":value,"reference":{"norm":"Norma fictícia","edition":"ensaio","item":"tabela do teste","condition":"só neste teste","informed_by":"teste"}})
 }
-fn action(name: &str, category: &str, variability: &str, loads: Value) -> Value {
+pub(crate) fn action(name: &str, category: &str, variability: &str, loads: Value) -> Value {
     json!({"name":name,"category":category,"variability":variability,
         "duration":if variability == "permanent" { "permanent" } else { "short" },
         "origin":origin(),"status":{"confirmed":{"responsible":"Eng. Ensaio"}},"loads":loads})
@@ -232,7 +232,7 @@ async fn design_basis_through_mcp_matches_hand_values_and_the_ui_service() {
     client.cancel().await.unwrap();
 }
 
-fn concrete() -> Value {
+pub(crate) fn concrete() -> Value {
     json!({"name":"C30","code":{"norm":"Norma fictícia","edition":"ensaio","amendments":"nenhuma","verified_by":"teste"},
         "concrete":{"name":"C30","fck_pa":30.0e6,"fck_origin":origin(),"minimum_fck_pa":c(20.0e6),"maximum_fck_pa":c(50.0e6),"mean_increment_pa":c(8.0e6),"partial_factor":c(1.5),"long_term_factor":c(0.8),
             "age_factor":c(1.0),"age_days":28.0,"peak_strain":c(0.002),"ultimate_strain":c(0.0035),"exponent":c(2.0),"service_modulus_pa":c(25.0e9),"tensile_strength_pa":c(3.0e6)},

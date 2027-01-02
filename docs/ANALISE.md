@@ -193,7 +193,7 @@ O motor recusa ainda barras só tração, só compressão e cabos (`nonlinear_me
 - Túnel: formato `prumo-tunel-1`, com cabeçalho `# chave: valor` (escalas de protótipo sobre modelo, eixos, unidades, autoria e resultante média do relatório em escala real) e colunas `time,<canal>.fx` a `<canal>.mz`.
 - Sismo: massa declarada dos pavimentos até 5 % da massa modal, critério do Prumo. Método fora dos limites declarados é recusado.
 
-## Verificações (PRU-036 a PRU-045)
+## Verificações (PRU-036 a PRU-048)
 
 `put_check` grava uma verificação e o pedido `checks` executa todas ou as escolhidas. Cada linha do resultado traz elemento, combinação, solicitação, limite, unidade, aproveitamento, método, item e um destes estados: calculado e atende, calculado e não atende, não calculado, dados incompletos, não aplicável com justificativa, fora do domínio ou não convergiu. Resultado desatualizado é marcado no relatório. Uma verificação impedida não devolve valor.
 
@@ -203,6 +203,9 @@ O motor recusa ainda barras só tração, só compressão e cabos (`nonlinear_me
 - `restraint` do pilar evita contar o mesmo efeito duas vezes. `between_nodes` exige o efeito global na análise e comprimento de até a barra; `fixed_at_start` e `fixed_at_end` exigem primeira ordem e comprimento de ao menos o dobro.
 - A seção de concreto verificada precisa ser a do modelo, com diferença de até 2 % em área e inércias.
 - No incêndio, a carga `fire` leva a temperatura às combinações excepcionais. A resistência a quente não é calculada.
+- Laje maciça (PRU-046): momentos nodais suavizados da casca, girados para a direção da armadura como tensor, transformados por Wood–Armer (m_x + |m_xy| na face +z e −m_x + |m_xy| na face −z, com os casos de momento único) e integrados ao longo do corte, linear por triângulo da malha. A faixa usa a média; o pico é informativo. A armadura necessária vem da seção de 1 m com a capacidade já usada em vigas. Borda livre sem faixa declarada e abertura sem reforço declarado ficam com dados incompletos. Laje nervurada e grelha ficam fora do domínio: o modelo de placa equivalente não está qualificado.
+- Punção (PRU-047): perímetro a distância declarada do retângulo carregado, com cantos arredondados, sem os trechos fora da laje e sem a sombra radial das aberturas dentro do alcance declarado. Demanda pelos esforços do pilar na extremidade que toca a laje, por combinação; τ = V/(u·d)·(1 + Σ k·|M|·u/(V·W)), W = ∫|e|·dl no perímetro real, momento levado ao centróide como |M| + V·|e|. A biela no contorno do pilar é verificada sempre; com armadura de punção, um perímetro externo a ela é obrigatório.
+- Fissuração (PRU-048): seção fissurada elástica em 4000 camadas, concreto sem tração com o módulo de serviço, aço linear com o concreto deslocado descontado, equilíbrio por Newton com busca linear na energia da seção. Abertura pela menor de duas formas declaradas; longo prazo na regra quase permanente com Ec/(1 + φ) e retração livre declarados, com o acréscimo informado à parte. As barras são as declaradas: o dimensionamento no estado limite último não aprova o serviço.
 - `explore_results` mostra o último resultado da sessão sem recalcular e diz por que a emissão continua bloqueada.
 
 A conferência de equilíbrio inclui na escala as parcelas de K·u que se cancelam. Sem isso, o recalque de uma estrutura isostática, que não gera esforço, era recusado por arredondamento. As tolerâncias não mudaram e 1 N adulterado continua recusado.

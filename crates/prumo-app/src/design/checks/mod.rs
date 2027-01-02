@@ -3,8 +3,11 @@
 //! o estado e o motivo.
 mod concrete;
 mod context;
+mod cracking;
 mod fire;
+mod punching;
 mod service;
+mod slab;
 mod stability;
 
 use super::actions::{ActionSummary, translate_actions};
@@ -18,6 +21,7 @@ pub use concrete::{
 pub(crate) use context::Response;
 pub use context::RuleUse;
 use context::{Context, Halt, Step};
+pub use cracking::{CrackingDetail, ServicePoint};
 pub(crate) use fire::profile as fire_profile;
 pub use fire::{FireDetail, HotValue, SupportLossDetail};
 use prumo_domain::Project;
@@ -25,10 +29,12 @@ use prumo_domain::checks::CheckKind;
 use prumo_mechanics::combinations::Combination;
 use prumo_mechanics::verification::{CheckState, Verification, governing, overall};
 use prumo_solver as solver;
+pub use punching::{PerimeterResult, PunchingDemand, PunchingDetail};
 use serde::{Deserialize, Serialize};
 pub use service::{
     DeflectionDetail, DeflectionMoment, FatigueReport, StressState, VibrationDetail,
 };
+pub use slab::{EdgeBand, SlabDetail, StripFace, StripResult};
 pub use stability::{
     AmplifiedCombination, DirectSecondOrder, IndicatorOutcome, StabilityDetail, StabilityRow,
 };
@@ -70,6 +76,9 @@ pub enum CheckDetail {
     Fire(Box<FireDetail>),
     SupportLoss(Box<SupportLossDetail>),
     Concrete(Box<ConcreteDetail>),
+    Slab(Box<SlabDetail>),
+    Punching(Box<PunchingDetail>),
+    Cracking(Box<CrackingDetail>),
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -298,6 +307,9 @@ pub(super) fn run(
             CheckKind::ConcreteSection(s) => concrete::isolated(&cx, s),
             CheckKind::ConcreteBeam(s) => concrete::beam(&cx, s),
             CheckKind::ConcreteColumn(s) => concrete::column(&cx, s, &statics),
+            CheckKind::ConcreteSlab(s) => slab::run(&cx, s),
+            CheckKind::Punching(s) => punching::run(&cx, s),
+            CheckKind::Cracking(s) => cracking::run(&cx, s),
         };
         let (verifications, hypotheses, rules, detail) = match body {
             Ok(b) => (b.verifications, b.hypotheses, b.rules, Some(b.detail)),

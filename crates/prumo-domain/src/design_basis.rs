@@ -397,6 +397,8 @@ struct Known {
     supports: BTreeSet<Uuid>,
     nodes: BTreeSet<Uuid>,
     objects: BTreeSet<Uuid>,
+    /// Objetos com registro de superfície (PRU-046).
+    surfaces: BTreeSet<Uuid>,
     nodal: BTreeSet<Uuid>,
 }
 
@@ -421,6 +423,12 @@ impl Known {
                 .map(|n| n.id)
                 .collect(),
             objects: project.objects.iter().map(|o| o.id).collect(),
+            surfaces: project
+                .objects
+                .iter()
+                .filter(|o| matches!(crate::surfaces::metadata(o), Ok(Some(_))))
+                .map(|o| o.id)
+                .collect(),
             nodal: project.model.actions.iter().map(|a| a.id).collect(),
         })
     }
@@ -759,6 +767,7 @@ pub fn validate_project(project: &Project) -> Result<(), DomainError> {
         laws: ids(state.laws.iter().map(|x| x.id).collect()),
         plans: ids(state.stage_plans.iter().map(|x| x.id).collect()),
         concretes: ids(state.concretes.iter().map(|x| x.id).collect()),
+        surfaces: known.surfaces.clone(),
     };
     let mut names = BTreeSet::new();
     for c in &state.checks {

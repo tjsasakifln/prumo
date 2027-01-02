@@ -49,6 +49,9 @@ O planejamento integral permanece nas 250 issues. Esta página identifica o incr
 | PRU-043 | Vigas à flexão, força normal e ductilidade (incremento na branch, issue aberta) | [Matriz PRU-043](evidencias/PRU-043.md) |
 | PRU-044 | Cisalhamento, torção e interação em vigas (incremento na branch, issue aberta) | [Matriz PRU-044](evidencias/PRU-044.md) |
 | PRU-045 | Pilares, esbeltez e segunda ordem local (incremento na branch, issue aberta) | [Matriz PRU-045](evidencias/PRU-045.md) |
+| PRU-046 | Lajes maciças, faixas de dimensionamento; nervuradas recusadas fora do domínio (incremento na branch, issue aberta) | [Matriz PRU-046](evidencias/PRU-046.md) |
+| PRU-047 | Punção em pilares internos, de borda e de canto, aberturas e armadura (incremento na branch, issue aberta) | [Matriz PRU-047](evidencias/PRU-047.md) |
+| PRU-048 | Fissuração, tensões em serviço e parcela de longo prazo (incremento na branch, issue aberta) | [Matriz PRU-048](evidencias/PRU-048.md) |
 | Demais PRU-036 a PRU-250 | Planejadas ou em incremento nas suas branches | [Roadmap](../ROADMAP.md) |
 
 O primeiro incremento das PRU-011 a PRU-015 foi integrado pela PR #259. A PR #262 consolidou a base e os aceites das PRU-006 a PRU-010. A [PR #263](https://github.com/tjsasakifln/prumo/pull/263) e o [registro conjunto PRU-011 a PRU-015](evidencias/PRU-011-015.md) distinguem a matriz inicial, as correções e os ensaios da versão revisada. A ordem de aceite segue os estados registrados nas issues.

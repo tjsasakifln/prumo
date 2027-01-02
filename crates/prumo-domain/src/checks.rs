@@ -445,6 +445,192 @@ pub struct ColumnInput {
     pub locked_in: Option<LockedIn>,
 }
 
+/// Bars of one layer at a constant spacing.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BarSpacing {
+    pub diameter_m: f64,
+    pub spacing_m: f64,
+}
+
+/// One of the four layers of a slab: effective depth measured from the
+/// opposite face, and the bars laid, when they are already chosen.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlabLayer {
+    pub effective_depth_m: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provided: Option<BarSpacing>,
+}
+
+/// The four layers: bars along the reinforcement x and y axes, near the face
+/// +z (stretched by positive moments) and near the face −z.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlabLayers {
+    pub positive_z_x: SlabLayer,
+    pub positive_z_y: SlabLayer,
+    pub negative_z_x: SlabLayer,
+    pub negative_z_y: SlabLayer,
+}
+
+/// Cut across which the moments are integrated. It must be perpendicular
+/// to one of the reinforcement directions; coordinates in the plane of the
+/// surface (m).
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlabStrip {
+    pub name: String,
+    pub start_m: [f64; 2],
+    pub end_m: [f64; 2],
+    /// Width at each free edge of the cut designed apart from the strip
+    /// mean: the twisting moments gather there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_band_m: Option<f64>,
+    /// Bars added beside an opening crossed by the cut, to replace the bars
+    /// that the opening interrupts (m² on each side).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_trimmer_m2: Option<f64>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlabInput {
+    pub concrete_id: Uuid,
+    /// Ultimate rule.
+    pub rule_id: Uuid,
+    /// Surface of the model, analysed with shells.
+    pub surface_id: Uuid,
+    /// Angle from the local x of the surface to the reinforcement x (°).
+    pub reinforcement_angle_deg: f64,
+    pub layers: SlabLayers,
+    pub strips: Vec<SlabStrip>,
+    /// Steel of each layer over the gross concrete per metre.
+    pub minimum_steel_ratio: Coefficient,
+    pub maximum_spacing_m: Coefficient,
+    /// Largest x/d at the ultimate state.
+    pub maximum_neutral_axis: Coefficient,
+}
+
+/// End of the column that meets the slab.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberEnd {
+    Start,
+    End,
+}
+
+/// A control perimeter around a rectangle centred on the column: the column
+/// itself, or a capital or drop panel, along the local axes of the surface.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PunchingPerimeter {
+    pub name: String,
+    pub loaded_size_m: [f64; 2],
+    pub distance_m: f64,
+    pub effective_depth_m: f64,
+    /// Flexural steel ratio crossing the perimeter (mean of both directions).
+    pub steel_ratio: f64,
+    /// The shear reinforcement crosses this perimeter.
+    #[serde(default)]
+    pub reinforced: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PunchingConcrete {
+    pub coefficient: Coefficient,
+    pub size_depth_m: Coefficient,
+    pub size_maximum: Coefficient,
+    pub ratio_maximum: Coefficient,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PunchingReinforcement {
+    pub area_per_row_m2: f64,
+    pub radial_spacing_m: f64,
+    pub angle_deg: f64,
+    pub concrete_factor: Coefficient,
+    pub steel_factor: Coefficient,
+    pub maximum_stress_pa: Coefficient,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PunchingInput {
+    pub concrete_id: Uuid,
+    pub rule_id: Uuid,
+    pub surface_id: Uuid,
+    pub member_id: Uuid,
+    pub member_end: MemberEnd,
+    /// Column section along the local axes of the surface and the effective
+    /// depth at its face, for the compression limit.
+    pub column_size_m: [f64; 2],
+    pub face_effective_depth_m: f64,
+    pub perimeters: Vec<PunchingPerimeter>,
+    /// Openings closer than this to the column reduce the perimeters.
+    pub opening_reach_m: Coefficient,
+    /// Share of the transferred moment taken by shear, about x and y.
+    pub moment_factor: [Coefficient; 2],
+    pub concrete: PunchingConcrete,
+    /// Limit at the column face: factor × fcd.
+    pub strut_factor: Coefficient,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reinforcement: Option<PunchingReinforcement>,
+}
+
+/// Declared crack width model, see `prumo_mechanics::cracking`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CrackWidthModel {
+    pub c1: Coefficient,
+    pub c2: Coefficient,
+    pub c3: Coefficient,
+    pub c4: Coefficient,
+    pub bond: Coefficient,
+    pub region_diameters: Coefficient,
+}
+
+/// What is checked in service.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CrackingTarget {
+    /// Beams, ties and columns: every station of the members, one section.
+    Members {
+        member_ids: Vec<Uuid>,
+        section: ReinforcedSection,
+    },
+    /// A strip of a solid slab, cut as in the slab check; one bar per
+    /// spacing, with the mean Wood–Armer moment of the strip.
+    SlabStrip {
+        surface_id: Uuid,
+        reinforcement_angle_deg: f64,
+        strip: SlabStrip,
+        positive_z: SlabLayer,
+        negative_z: SlabLayer,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CrackingInput {
+    pub concrete_id: Uuid,
+    /// Service rule of the crack width and of the short-term stresses.
+    pub rule_id: Uuid,
+    /// Quasi-permanent rule of the long term.
+    pub sustained_rule_id: Uuid,
+    pub target: CrackingTarget,
+    pub creep_coefficient: Coefficient,
+    /// Free shrinkage strain of the concrete, shortening positive.
+    pub shrinkage_strain: Coefficient,
+    pub width: CrackWidthModel,
+    pub width_limit_m: Coefficient,
+    /// Limits: factor × fck and factor × fyk.
+    pub concrete_stress_factor: Coefficient,
+    pub steel_stress_factor: Coefficient,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum CheckKind {
@@ -457,6 +643,9 @@ pub enum CheckKind {
     ConcreteSection(Box<SectionInput>),
     ConcreteBeam(Box<BeamInput>),
     ConcreteColumn(Box<ColumnInput>),
+    ConcreteSlab(Box<SlabInput>),
+    Punching(Box<PunchingInput>),
+    Cracking(Box<CrackingInput>),
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -555,6 +744,7 @@ pub struct Scope<'a> {
     pub laws: BTreeSet<Uuid>,
     pub plans: BTreeSet<Uuid>,
     pub concretes: BTreeSet<Uuid>,
+    pub surfaces: BTreeSet<Uuid>,
 }
 
 fn all<'a>(
@@ -948,6 +1138,212 @@ impl CheckInput {
                     return Err("diâmetro do estribo de 0 a 50 mm".into());
                 }
             }
+            CheckKind::ConcreteSlab(c) => {
+                all([&c.concrete_id], &s.concretes, "concreto")?;
+                all([&c.rule_id], &s.rules, "regra")?;
+                all([&c.surface_id], &s.surfaces, "superfície")?;
+                finite(&[c.reinforcement_angle_deg], "ângulo da armadura")?;
+                if c.reinforcement_angle_deg.abs() > 90.0 {
+                    return Err("ângulo da armadura de −90° a 90°".into());
+                }
+                let l = &c.layers;
+                for layer in [
+                    l.positive_z_x,
+                    l.positive_z_y,
+                    l.negative_z_x,
+                    l.negative_z_y,
+                ] {
+                    positive(layer.effective_depth_m, "altura útil")?;
+                    if let Some(b) = layer.provided
+                        && !((0.003..=0.05).contains(&b.diameter_m)
+                            && b.spacing_m.is_finite()
+                            && b.spacing_m >= b.diameter_m
+                            && b.spacing_m <= 1.0)
+                    {
+                        return Err("barras de 3 a 50 mm, espaçamento do diâmetro a 1 m".into());
+                    }
+                }
+                count(c.strips.len(), 1, 200, "faixas")?;
+                unique(c.strips.iter().map(|x| x.name.as_str()), "faixa")?;
+                for x in &c.strips {
+                    if !text(&x.name, 200) {
+                        return Err("faixa sem nome".into());
+                    }
+                    finite(
+                        &[x.start_m[0], x.start_m[1], x.end_m[0], x.end_m[1]],
+                        "faixa",
+                    )?;
+                    if (x.end_m[0] - x.start_m[0]).hypot(x.end_m[1] - x.start_m[1]) < 1.0e-3 {
+                        return Err(format!("faixa '{}' sem comprimento", x.name));
+                    }
+                    if let Some(b) = x.edge_band_m {
+                        positive(b, "largura da borda")?;
+                    }
+                    if let Some(a) = x.opening_trimmer_m2
+                        && !(a.is_finite() && a >= 0.0)
+                    {
+                        return Err("reforço de abertura nulo ou positivo".into());
+                    }
+                }
+                none(c.minimum_steel_ratio.error("taxa mínima", 0.0, 0.05))?;
+                none(c.maximum_spacing_m.error("espaçamento máximo", 0.01, 1.0))?;
+                none(c.maximum_neutral_axis.error("x/d máximo", 0.05, 1.0))?;
+            }
+            CheckKind::Punching(c) => {
+                all([&c.concrete_id], &s.concretes, "concreto")?;
+                all([&c.rule_id], &s.rules, "regra")?;
+                all([&c.surface_id], &s.surfaces, "superfície")?;
+                all([&c.member_id], s.members, "barra")?;
+                for v in c.column_size_m {
+                    positive(v, "seção do pilar")?;
+                }
+                positive(c.face_effective_depth_m, "altura útil na face")?;
+                count(c.perimeters.len(), 1, 20, "perímetros")?;
+                unique(c.perimeters.iter().map(|p| p.name.as_str()), "perímetro")?;
+                for p in &c.perimeters {
+                    if !text(&p.name, 200) {
+                        return Err("perímetro sem nome".into());
+                    }
+                    for v in p.loaded_size_m {
+                        positive(v, "área carregada")?;
+                    }
+                    finite(&[p.distance_m], "distância")?;
+                    if !(0.0..=20.0).contains(&p.distance_m) {
+                        return Err("distância do perímetro de 0 a 20 m".into());
+                    }
+                    positive(p.effective_depth_m, "altura útil")?;
+                    if !(p.steel_ratio.is_finite() && (0.0..=0.1).contains(&p.steel_ratio)) {
+                        return Err("taxa de armadura de flexão de 0 a 0,1".into());
+                    }
+                }
+                none(c.opening_reach_m.error("alcance das aberturas", 0.0, 100.0))?;
+                for k in &c.moment_factor {
+                    none(k.error("fração do momento", 0.0, 10.0))?;
+                }
+                none(
+                    c.concrete
+                        .coefficient
+                        .error("coeficiente do concreto", 0.0, 10.0),
+                )?;
+                none(
+                    c.concrete
+                        .size_depth_m
+                        .error("altura de referência", 0.0, 10.0),
+                )?;
+                none(
+                    c.concrete
+                        .size_maximum
+                        .error("fator de tamanho máximo", 1.0, 10.0),
+                )?;
+                none(c.concrete.ratio_maximum.error("taxa máxima", 0.0, 0.1))?;
+                none(c.strut_factor.error("fator da biela", 0.0, 2.0))?;
+                if let Some(r) = &c.reinforcement {
+                    positive(r.area_per_row_m2, "área por linha")?;
+                    positive(r.radial_spacing_m, "espaçamento radial")?;
+                    if !(r.angle_deg.is_finite() && (30.0..=90.0).contains(&r.angle_deg)) {
+                        return Err("ângulo da armadura de punção de 30° a 90°".into());
+                    }
+                    none(r.concrete_factor.error("parcela do concreto", 0.0, 2.0))?;
+                    none(r.steel_factor.error("parcela do aço", 0.0, 10.0))?;
+                    none(r.maximum_stress_pa.error("tensão máxima", 1.0e6, 1.0e9))?;
+                }
+            }
+            CheckKind::Cracking(c) => {
+                all([&c.concrete_id], &s.concretes, "concreto")?;
+                all([&c.rule_id, &c.sustained_rule_id], &s.rules, "regra")?;
+                match &c.target {
+                    CrackingTarget::Members {
+                        member_ids,
+                        section,
+                    } => {
+                        count(member_ids.len(), 1, 50, "barras")?;
+                        unique(member_ids, "barra")?;
+                        all(member_ids, s.members, "barra")?;
+                        count(section.outline_m.len(), 3, 200, "vértices")?;
+                        count(section.bars.len(), 1, 200, "barras de aço")?;
+                        for b in &section.bars {
+                            finite(&[b.y_m, b.z_m], "posição da barra")?;
+                            positive(b.diameter_m, "bitola")?;
+                        }
+                    }
+                    CrackingTarget::SlabStrip {
+                        surface_id,
+                        reinforcement_angle_deg,
+                        strip,
+                        positive_z,
+                        negative_z,
+                    } => {
+                        all([surface_id], &s.surfaces, "superfície")?;
+                        if !(reinforcement_angle_deg.is_finite()
+                            && (-90.0..=90.0).contains(reinforcement_angle_deg))
+                        {
+                            return Err("ângulo da armadura de −90° a 90°".into());
+                        }
+                        if !text(&strip.name, 200) {
+                            return Err("faixa sem nome".into());
+                        }
+                        finite(
+                            &[
+                                strip.start_m[0],
+                                strip.start_m[1],
+                                strip.end_m[0],
+                                strip.end_m[1],
+                            ],
+                            "faixa",
+                        )?;
+                        let length = (strip.end_m[0] - strip.start_m[0])
+                            .hypot(strip.end_m[1] - strip.start_m[1]);
+                        if length < 0.01 {
+                            return Err("faixa com menos de 1 cm".into());
+                        }
+                        if strip.edge_band_m.is_some() || strip.opening_trimmer_m2.is_some() {
+                            return Err("faixa de borda e reforço de abertura pertencem à verificação de laje".into());
+                        }
+                        for l in [positive_z, negative_z] {
+                            positive(l.effective_depth_m, "altura útil")?;
+                            let Some(b) = &l.provided else {
+                                return Err(
+                                    "a fissuração pede as barras adotadas nas duas faces".into()
+                                );
+                            };
+                            positive(b.diameter_m, "bitola")?;
+                            positive(b.spacing_m, "espaçamento")?;
+                            if b.spacing_m < b.diameter_m {
+                                return Err("espaçamento menor que a bitola".into());
+                            }
+                        }
+                    }
+                }
+                none(
+                    c.creep_coefficient
+                        .error("coeficiente de fluência", 0.0, 10.0),
+                )?;
+                none(c.shrinkage_strain.error("retração livre", -0.01, 0.01))?;
+                // Coeficiente nulo anularia a abertura ou dividiria por zero.
+                let w = &c.width;
+                let tiny = 1.0e-9;
+                none(w.c1.error("c1", tiny, 1000.0))?;
+                none(w.c2.error("c2", tiny, 1000.0))?;
+                none(w.c3.error("c3", 0.0, 1000.0))?;
+                none(w.c4.error("c4", 0.0, 1000.0))?;
+                if w.c3.value + w.c4.value <= 0.0 {
+                    return Err("c3 + c4 precisa ser positivo".into());
+                }
+                none(w.bond.error("coeficiente de aderência", tiny, 10.0))?;
+                none(
+                    w.region_diameters
+                        .error("região de envolvimento", tiny, 100.0),
+                )?;
+                none(c.width_limit_m.error("abertura limite", tiny, 0.01))?;
+                none(
+                    c.concrete_stress_factor
+                        .error("fator de tensão do concreto", 0.0, 2.0),
+                )?;
+                none(
+                    c.steel_stress_factor
+                        .error("fator de tensão do aço", 0.0, 2.0),
+                )?;
+            }
         }
         Ok(())
     }
@@ -958,6 +1354,9 @@ impl CheckInput {
             CheckKind::ConcreteSection(c) => Some(c.concrete_id),
             CheckKind::ConcreteBeam(c) => Some(c.concrete_id),
             CheckKind::ConcreteColumn(c) => Some(c.concrete_id),
+            CheckKind::ConcreteSlab(c) => Some(c.concrete_id),
+            CheckKind::Punching(c) => Some(c.concrete_id),
+            CheckKind::Cracking(c) => Some(c.concrete_id),
             _ => None,
         }
     }

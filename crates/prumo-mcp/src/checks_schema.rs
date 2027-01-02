@@ -324,6 +324,114 @@ fn column() -> Value {
             "locked_in?":mixed(&["factor"], &[], json!({"stage_plan_id":id()}))}),
     )
 }
+fn slab() -> Value {
+    let spacing = mixed(
+        &[],
+        &[],
+        json!({"diameter_m":positive(),"spacing_m":positive()}),
+    );
+    let layer = mixed(
+        &[],
+        &[],
+        json!({"effective_depth_m":positive(),"provided?":spacing}),
+    );
+    let layers = mixed(
+        &[],
+        &[],
+        json!({"positive_z_x":layer,"positive_z_y":layer,"negative_z_x":layer,"negative_z_y":layer}),
+    );
+    let point = list(number(), 2, 2);
+    let strip = mixed(
+        &[],
+        &[],
+        json!({"name":text(),"start_m":point,"end_m":point,"edge_band_m?":positive(),"opening_trimmer_m2?":number()}),
+    );
+    mixed(
+        &[
+            "minimum_steel_ratio",
+            "maximum_spacing_m",
+            "maximum_neutral_axis",
+        ],
+        &[],
+        json!({"concrete_id":id(),"rule_id":id(),"surface_id":id(),"reinforcement_angle_deg":{"type":"number","minimum":-90,"maximum":90},
+            "layers":layers,"strips":list(strip,1,200)}),
+    )
+}
+fn cracking() -> Value {
+    let spacing = mixed(
+        &[],
+        &[],
+        json!({"diameter_m":positive(),"spacing_m":positive()}),
+    );
+    let layer = mixed(
+        &[],
+        &[],
+        json!({"effective_depth_m":positive(),"provided":spacing}),
+    );
+    let point = list(number(), 2, 2);
+    let strip = mixed(
+        &[],
+        &[],
+        json!({"name":text(),"start_m":point,"end_m":point,"edge_band_m?":positive(),"opening_trimmer_m2?":number()}),
+    );
+    let members = mixed(
+        &[],
+        &[],
+        json!({"kind":{"const":"members"},"member_ids":list(id(),1,50),"section":section()}),
+    );
+    let slab_strip = mixed(
+        &[],
+        &[],
+        json!({"kind":{"const":"slab_strip"},"surface_id":id(),"reinforcement_angle_deg":{"type":"number","minimum":-90,"maximum":90},
+            "strip":strip,"positive_z":layer,"negative_z":layer}),
+    );
+    let width = mixed(
+        &["c1", "c2", "c3", "c4", "bond", "region_diameters"],
+        &[],
+        json!({}),
+    );
+    mixed(
+        &[
+            "creep_coefficient",
+            "shrinkage_strain",
+            "width_limit_m",
+            "concrete_stress_factor",
+            "steel_stress_factor",
+        ],
+        &[],
+        json!({"concrete_id":id(),"rule_id":id(),"sustained_rule_id":id(),"target":{"oneOf":[members, slab_strip]},"width":width}),
+    )
+}
+fn punching() -> Value {
+    let pair = list(positive(), 2, 2);
+    let perimeter = mixed(
+        &[],
+        &[],
+        json!({"name":text(),"loaded_size_m":pair,"distance_m":number(),"effective_depth_m":positive(),"steel_ratio":number(),"reinforced?":boolean()}),
+    );
+    let concrete = mixed(
+        &[
+            "coefficient",
+            "size_depth_m",
+            "size_maximum",
+            "ratio_maximum",
+        ],
+        &[],
+        json!({}),
+    );
+    let reinforcement = mixed(
+        &["concrete_factor", "steel_factor", "maximum_stress_pa"],
+        &[],
+        json!({"area_per_row_m2":positive(),"radial_spacing_m":positive(),"angle_deg":number()}),
+    );
+    mixed(
+        &["opening_reach_m", "strut_factor"],
+        &[],
+        json!({"concrete_id":id(),"rule_id":id(),"surface_id":id(),"member_id":id(),"member_end":one_of(&["start","end"]),
+            "column_size_m":pair,"face_effective_depth_m":positive(),"perimeters":list(perimeter,1,20),
+            "moment_factor":list(coefficient(),2,2),"concrete":concrete,"reinforcement?":reinforcement}),
+    )
+}
 
 pub(super) fn check() -> Value {
     let one = |name: &str, schema: Value| object(json!({ name: schema }), &[name]);
@@ -349,6 +457,9 @@ pub(super) fn check() -> Value {
         one("concrete_section", isolated),
         one("concrete_beam", beam()),
         one("concrete_column", column()),
+        one("concrete_slab", slab()),
+        one("punching", punching()),
+        one("cracking", cracking()),
     ]});
     mixed(&[], &[], json!({"name":text(),"kind":kind}))
 }
