@@ -357,6 +357,35 @@ fn slab() -> Value {
             "layers":layers,"strips":list(strip,1,200)}),
     )
 }
+fn wall() -> Value {
+    let point = list(number(), 2, 2);
+    let bar = mixed(
+        &[],
+        &[],
+        json!({"position_m":number(),"offset_m":number(),"diameter_m":positive()}),
+    );
+    let cut = mixed(
+        &["effective_height_m"],
+        &[],
+        json!({"name":text(),"start_m":point,"end_m":point,"bars":list(bar,1,500),
+            "horizontal_steel_ratio":{"type":"number","minimum":0,"maximum":0.1},
+            "horizontal_diameter_m":{"type":"number","minimum":0,"exclusiveMaximum":0.1}}),
+    );
+    mixed(
+        &[
+            "slenderness_limit",
+            "local_second_order_limit",
+            "shear_concrete_pa",
+            "shear_length_factor",
+            "strut_factor",
+            "edge_stress_factor",
+            "minimum_eccentricity_m",
+            "maximum_bar_spacing_m",
+        ],
+        &[],
+        json!({"concrete_id":id(),"rule_id":id(),"surface_id":id(),"cuts":list(cut,1,50),"cast_in_place_system":boolean()}),
+    )
+}
 fn cracking() -> Value {
     let spacing = mixed(
         &[],
@@ -460,6 +489,7 @@ pub(super) fn check() -> Value {
         one("concrete_slab", slab()),
         one("punching", punching()),
         one("cracking", cracking()),
+        one("wall", wall()),
     ]});
     mixed(&[], &[], json!({"name":text(),"kind":kind}))
 }

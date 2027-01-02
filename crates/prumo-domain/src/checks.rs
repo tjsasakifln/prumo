@@ -631,6 +631,58 @@ pub struct CrackingInput {
     pub steel_stress_factor: Coefficient,
 }
 
+/// Vertical bar of a wall cut: position along the cut from its start and
+/// offset from the middle plane towards +z.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WallBar {
+    pub position_m: f64,
+    pub offset_m: f64,
+    pub diameter_m: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WallCutInput {
+    pub name: String,
+    /// Cut in the surface frame; the forces across it are checked.
+    pub start_m: [f64; 2],
+    pub end_m: [f64; 2],
+    pub bars: Vec<WallBar>,
+    /// Horizontal steel over the gross concrete of the wall.
+    pub horizontal_steel_ratio: f64,
+    /// Horizontal bars, outside the vertical ones (m).
+    pub horizontal_diameter_m: f64,
+    /// Effective height of the wall at this cut, with its reference.
+    pub effective_height_m: Coefficient,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WallInput {
+    pub concrete_id: Uuid,
+    pub rule_id: Uuid,
+    pub surface_id: Uuid,
+    pub cuts: Vec<WallCutInput>,
+    /// The wall belongs to a cast-in-place wall system, whose own check is
+    /// not implemented and is not replaced by this one. Always declared.
+    pub cast_in_place_system: bool,
+    /// Largest slenderness le·√12/t.
+    pub slenderness_limit: Coefficient,
+    /// Slenderness up to which local second-order effects may be ignored.
+    pub local_second_order_limit: Coefficient,
+    /// Shear: (τc + ρh·fyd)·t·k·L and strut factor·fcd·t·k·L.
+    pub shear_concrete_pa: Coefficient,
+    pub shear_length_factor: Coefficient,
+    pub strut_factor: Coefficient,
+    /// Elastic edge stress above factor·fcd asks for a boundary element.
+    pub edge_stress_factor: Coefficient,
+    /// Smallest out-of-plane eccentricity of the compression (m).
+    pub minimum_eccentricity_m: Coefficient,
+    /// Largest spacing of the vertical bars along the cut, per face (m).
+    pub maximum_bar_spacing_m: Coefficient,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum CheckKind {
@@ -646,6 +698,7 @@ pub enum CheckKind {
     ConcreteSlab(Box<SlabInput>),
     Punching(Box<PunchingInput>),
     Cracking(Box<CrackingInput>),
+    Wall(Box<WallInput>),
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -1344,6 +1397,69 @@ impl CheckInput {
                         .error("fator de tensão do aço", 0.0, 2.0),
                 )?;
             }
+            CheckKind::Wall(c) => {
+                all([&c.concrete_id], &s.concretes, "concreto")?;
+                all([&c.rule_id], &s.rules, "regra")?;
+                all([&c.surface_id], &s.surfaces, "superfície")?;
+                count(c.cuts.len(), 1, 50, "cortes")?;
+                unique(c.cuts.iter().map(|k| k.name.as_str()), "corte")?;
+                for k in &c.cuts {
+                    if !text(&k.name, 200) {
+                        return Err("corte sem nome".into());
+                    }
+                    finite(
+                        &[k.start_m[0], k.start_m[1], k.end_m[0], k.end_m[1]],
+                        "corte",
+                    )?;
+                    let length = (k.end_m[0] - k.start_m[0]).hypot(k.end_m[1] - k.start_m[1]);
+                    if length < 0.01 {
+                        return Err("corte com menos de 1 cm".into());
+                    }
+                    count(k.bars.len(), 1, 500, "barras")?;
+                    for b in &k.bars {
+                        finite(&[b.position_m, b.offset_m], "posição da barra")?;
+                        positive(b.diameter_m, "bitola")?;
+                    }
+                    if !(k.horizontal_steel_ratio.is_finite()
+                        && (0.0..=0.1).contains(&k.horizontal_steel_ratio))
+                    {
+                        return Err("taxa horizontal de 0 a 0,1".into());
+                    }
+                    none(k.effective_height_m.error("altura efetiva", 0.01, 100.0))?;
+                    if !(k.horizontal_diameter_m.is_finite()
+                        && (0.0..0.1).contains(&k.horizontal_diameter_m))
+                    {
+                        return Err("bitola horizontal de 0 a 0,1 m".into());
+                    }
+                }
+                none(c.slenderness_limit.error("esbeltez limite", 1.0, 1000.0))?;
+                none(c.local_second_order_limit.error(
+                    "esbeltez sem segunda ordem local",
+                    1.0,
+                    1000.0,
+                ))?;
+                none(
+                    c.shear_concrete_pa
+                        .error("parcela do concreto ao cortante", 0.0, 1.0e8),
+                )?;
+                none(
+                    c.shear_length_factor
+                        .error("fator do comprimento", 0.01, 1.0),
+                )?;
+                none(c.strut_factor.error("fator da biela", 0.01, 2.0))?;
+                none(
+                    c.edge_stress_factor
+                        .error("fator de tensão de borda", 0.01, 2.0),
+                )?;
+                none(
+                    c.minimum_eccentricity_m
+                        .error("excentricidade mínima", 0.0, 1.0),
+                )?;
+                none(
+                    c.maximum_bar_spacing_m
+                        .error("espaçamento máximo das barras", 0.01, 10.0),
+                )?;
+            }
         }
         Ok(())
     }
@@ -1357,6 +1473,7 @@ impl CheckInput {
             CheckKind::ConcreteSlab(c) => Some(c.concrete_id),
             CheckKind::Punching(c) => Some(c.concrete_id),
             CheckKind::Cracking(c) => Some(c.concrete_id),
+            CheckKind::Wall(c) => Some(c.concrete_id),
             _ => None,
         }
     }

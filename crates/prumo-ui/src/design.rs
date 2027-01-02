@@ -89,6 +89,7 @@ fn check_text(kind: &CheckKind) -> &'static str {
         CheckKind::ConcreteSlab(_) => "laje de concreto",
         CheckKind::Punching(_) => "punção",
         CheckKind::Cracking(_) => "fissuração e tensões em serviço",
+        CheckKind::Wall(_) => "parede de concreto",
     }
 }
 

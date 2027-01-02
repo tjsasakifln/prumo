@@ -9,6 +9,7 @@ mod punching;
 mod service;
 mod slab;
 mod stability;
+mod wall;
 
 use super::actions::{ActionSummary, translate_actions};
 use super::{DesignOutcome, Run, Solve, combine::Governing, common_refusals};
@@ -43,6 +44,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use uuid::Uuid;
+pub use wall::{WallCutResult, WallDetail, WallResultant};
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -79,6 +81,7 @@ pub enum CheckDetail {
     Slab(Box<SlabDetail>),
     Punching(Box<PunchingDetail>),
     Cracking(Box<CrackingDetail>),
+    Wall(Box<WallDetail>),
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -310,6 +313,7 @@ pub(super) fn run(
             CheckKind::ConcreteSlab(s) => slab::run(&cx, s),
             CheckKind::Punching(s) => punching::run(&cx, s),
             CheckKind::Cracking(s) => cracking::run(&cx, s),
+            CheckKind::Wall(s) => wall::run(&cx, s),
         };
         let (verifications, hypotheses, rules, detail) = match body {
             Ok(b) => (b.verifications, b.hypotheses, b.rules, Some(b.detail)),

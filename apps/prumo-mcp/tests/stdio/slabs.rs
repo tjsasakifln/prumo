@@ -16,6 +16,7 @@ pub(crate) const HEIGHT: f64 = 3.0;
 pub(crate) struct Floor {
     pub host: ProjectService,
     pub surface: Uuid,
+    pub wall: Uuid,
 }
 
 /// Laje 4 x 4 m, 0,20 m, sobre quatro pilares 0,3 x 0,3 m engastados.
@@ -84,7 +85,56 @@ pub(crate) fn floor(path: &Path) -> Floor {
         .find(|o| o.name == "Laje L1")
         .unwrap()
         .id;
-    Floor { host, surface }
+    // Parede 3 x 3 m em y = 6 m sobre dois pilaretes engastados (PRU-049).
+    let mut project = project;
+    let mut supports = Vec::new();
+    for (k, x) in [0.5, 2.5].iter().enumerate() {
+        let id = Uuid::new_v4();
+        project = edit(
+            &host,
+            project.revision,
+            json!({"edit":"edit_framing","command":{"operation":"put_member","id":id,"input":{
+            "name":format!("A{}", k + 1),"kind":"column","path":{"kind":"straight","start":point(*x,6.0,-HEIGHT),"end":point(*x,6.0,0.0)},
+            "material_id":material,"sections":[{"fraction":0,"section_id":section}],"variation":"constant","alignment":"centroid",
+            "eccentricity":{"values":[0,0,0],"unit":"metre"},"roll_degrees":0,"connections":[null,null]}}}),
+        );
+        let base = project
+            .model
+            .analytical_nodes
+            .iter()
+            .find(|n| n.position_m.as_array() == [*x, 6.0, -HEIGHT])
+            .unwrap()
+            .id;
+        project = edit(
+            &host,
+            project.revision,
+            json!({"edit":"edit_mechanics","command":{"operation":"put_support","id":Uuid::new_v4(),"support":{
+            "name":format!("Base A{}", k + 1),"node_id":base,"frame":{"kind":"engineering"},
+            "conditions":[{"kind":"fixed"},{"kind":"fixed"},{"kind":"fixed"},{"kind":"fixed"},{"kind":"fixed"},{"kind":"fixed"}],
+            "template":"fixed","justification":"Bloco de ensaio."}}}),
+        );
+        supports.push(json!({"object_id":id,"point":{"x_m":x,"y_m":0.0}}));
+    }
+    let wall = json!({"name":"Parede P1","role":"analytical_source","material_id":material,
+        "frame":{"origin_m":[0.0,6.0,0.0],"u":[1.0,0.0,0.0],"v":[0.0,0.0,1.0]},"kind":{"kind":"panel"},
+        "outline":[{"x_m":0.0,"y_m":0.0},{"x_m":3.0,"y_m":0.0},{"x_m":3.0,"y_m":3.0},{"x_m":0.0,"y_m":3.0}],
+        "openings":[],"thickness_m":0.2,"regions":[],"supports":supports,"edge_conditions":[]});
+    let project = edit(
+        &host,
+        project.revision,
+        json!({"edit":"edit_surfaces","command":{"action":"create","surface":wall}}),
+    );
+    let wall = project
+        .objects
+        .iter()
+        .find(|o| o.name == "Parede P1")
+        .unwrap()
+        .id;
+    Floor {
+        host,
+        surface,
+        wall,
+    }
 }
 
 /// Verificações de concreto sobre a laje, uma por issue já entregue.
@@ -137,6 +187,16 @@ pub(crate) fn slab_checks(
             "width":{"c1":c(12.5),"c2":c(3.0),"c3":c(4.0),"c4":c(45.0),"bond":c(2.25),"region_diameters":c(7.5)},
             "width_limit_m":c(0.3e-3),"concrete_stress_factor":c(0.6),"steel_stress_factor":c(0.8)}),
         ),
+        (
+            "wall",
+            json!({"concrete_id":ids["concrete"],"rule_id":ids["rule"],"surface_id":f.wall,
+            "cuts":[{"name":"meia altura","start_m":[0.0, 1.5],"end_m":[3.0, 1.5],
+                "bars":[{"position_m":0.1,"offset_m":0.06,"diameter_m":0.012},{"position_m":0.1,"offset_m":-0.06,"diameter_m":0.012},
+                    {"position_m":2.9,"offset_m":0.06,"diameter_m":0.012},{"position_m":2.9,"offset_m":-0.06,"diameter_m":0.012}],
+                "horizontal_steel_ratio":0.0025,"horizontal_diameter_m":0.008,"effective_height_m":c(3.0)}],
+            "slenderness_limit":c(90.0),"local_second_order_limit":c(60.0),"cast_in_place_system":false,"shear_concrete_pa":c(0.5e6),
+            "shear_length_factor":c(0.8),"strut_factor":c(0.5),"edge_stress_factor":c(0.2),"minimum_eccentricity_m":c(0.01),"maximum_bar_spacing_m":c(0.3)}),
+        ),
     ]
 }
 
@@ -161,7 +221,8 @@ async fn slab_checks_through_mcp_match_the_ui_service() {
         .map(|n| (n, Uuid::new_v4()))
         .into();
     let mut commands = vec![
-        json!({"operation":"put_action","id":ids["load"],"action":action("Revestimento", "permanent_finish", "permanent", json!([{"area":{"surface_id":f.surface,"pressure_pa":5000.0,"direction":[0.0,0.0,-1.0]}}]))}),
+        json!({"operation":"put_action","id":ids["load"],"action":action("Revestimento", "permanent_finish", "permanent", json!([{"area":{"surface_id":f.surface,"pressure_pa":5000.0,"direction":[0.0,0.0,-1.0]}},
+            {"area":{"surface_id":f.wall,"pressure_pa":2000.0,"direction":[0.0,-1.0,0.0]}}]))}),
         json!({"operation":"put_rule","id":ids["rule"],"rule":{"name":"ELU","kind":"ultimate_normal","permanent_grouping":"together",
             "permanent":[{"category":"permanent_finish","unfavourable":c(1.4),"favourable":c(1.0)}],"variable":[]}}),
         json!({"operation":"put_rule","id":ids["service"],"rule":{"name":"QP","kind":"service_quasi_permanent","permanent_grouping":"together",
@@ -213,6 +274,16 @@ async fn slab_checks_through_mcp_match_the_ui_service() {
             .unwrap()
             > 0.0,
         "{cracking}"
+    );
+    let wall = own.iter().find(|c| c["name"] == "wall").unwrap();
+    // Pressão de 2 kPa em 3 m de parede, 1,5 m acima do corte, fator 1,4;
+    // malha padrão grossa, 5 %.
+    let out_of_plane = wall["detail"]["wall"]["cuts"][0]["resultants"][0]["out_of_plane_shear_n"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        (out_of_plane.abs() - 1.4 * 9000.0).abs() < 0.05 * 1.4 * 9000.0,
+        "{wall}"
     );
     let ui = calculation(&path);
     let ours = ui

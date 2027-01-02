@@ -163,6 +163,27 @@ impl Cut {
             .map(|p| (p.s[1].min(b) - p.s[0].max(a)).max(0.0))
             .sum()
     }
+    /// ∫ f·(s − c) ds, exata com f linear em cada trecho.
+    fn first_moment(&self, values: &[f64], c: f64) -> f64 {
+        self.pieces
+            .iter()
+            .map(|p| {
+                let (s0, l) = (p.s[0], p.s[1] - p.s[0]);
+                let (f0, f1) = (p.at(p.s[0], values), p.at(p.s[1], values));
+                l * (f0 * (s0 - c) + 0.5 * (f0 * l + (f1 - f0) * (s0 - c)) + (f1 - f0) * l / 3.0)
+            })
+            .sum()
+    }
+    /// Centro dos trechos cobertos.
+    fn centre(&self) -> f64 {
+        let (mut a, mut m) = (0.0, 0.0);
+        for p in &self.pieces {
+            let l = p.s[1] - p.s[0];
+            a += l;
+            m += l * 0.5 * (p.s[0] + p.s[1]);
+        }
+        m / a
+    }
     /// Maior valor nos extremos dos trechos e sua abscissa.
     fn peak(&self, values: &[f64]) -> (f64, f64) {
         let mut best = (0.0, f64::NEG_INFINITY);
@@ -502,6 +523,95 @@ pub(super) fn strip_means(
         thickness_m: record.surface.thickness_m,
         x_bars: k.x_bars,
         means,
+    })
+}
+
+/// Resultantes de um corte de parede (PRU-049), por combinação, com o
+/// corte na direção de `strip` e as forças que atravessam o corte.
+pub(super) struct WallCut {
+    pub surface: String,
+    pub thickness_m: f64,
+    pub length_m: f64,
+    pub centre_m: f64,
+    /// Trechos de concreto ao longo do corte (m, desde o início).
+    pub solid: Vec<[f64; 2]>,
+    /// Extremos do corte sobre o contorno ou a borda de uma abertura.
+    pub ends_on_edge: [bool; 2],
+    /// Direção do corte e normal da parede em coordenadas globais.
+    pub direction: [f64; 3],
+    pub normal: [f64; 3],
+    /// [N (tração +), V no plano, M no plano em torno do centro (positivo
+    /// alonga o lado de s crescente), M fora do plano (alonga a face +z),
+    /// V fora do plano].
+    pub resultants: Vec<[f64; 5]>,
+}
+
+pub(super) fn wall_cut(
+    cx: &Context<'_>,
+    surface_id: uuid::Uuid,
+    strip: &SlabStrip,
+    responses: &[super::context::Response],
+) -> Step<WallCut> {
+    let record = record(cx, surface_id, true)?;
+    let g = geometry(&record);
+    let k = cut(cx, &g, strip, 0.0)?;
+    let centre = k.centre();
+    let mut resultants = Vec::new();
+    for r in responses {
+        let mut columns: [Vec<f64>; 5] = Default::default();
+        for n in &k.nodes {
+            let Some(v) = r.shells.get(&(g.region.clone(), n.clone())) else {
+                return stop(
+                    CheckState::IncompleteData,
+                    format!("Nó {n} do corte sem resultado de casca."),
+                );
+            };
+            // Corte ao longo de v: atravessam-no nx, mx e qx; ao longo de u,
+            // ny, my e qy.
+            let (normal, moment, shear) = if k.x_bars {
+                (v[0], v[3], v[6])
+            } else {
+                (v[1], v[4], v[7])
+            };
+            for (c, x) in columns
+                .iter_mut()
+                .zip([normal, v[2], normal, moment, shear])
+            {
+                c.push(x);
+            }
+        }
+        resultants.push([
+            k.integral(&columns[0], 0.0, k.length),
+            k.integral(&columns[1], 0.0, k.length),
+            k.first_moment(&columns[2], centre),
+            k.integral(&columns[3], 0.0, k.length),
+            k.integral(&columns[4], 0.0, k.length),
+        ]);
+    }
+    let (u, v) = (g.frame.u, g.frame.v);
+    let t = if k.x_bars { [0.0, 1.0] } else { [1.0, 0.0] };
+    let direction = [0, 1, 2].map(|i| t[0] * u[i] + t[1] * v[i]);
+    let normal = [
+        u[1] * v[2] - u[2] * v[1],
+        u[2] * v[0] - u[0] * v[2],
+        u[0] * v[1] - u[1] * v[0],
+    ];
+    Ok(WallCut {
+        ends_on_edge: k.free,
+        direction,
+        normal,
+        surface: record.surface.name.clone(),
+        thickness_m: record.surface.thickness_m,
+        length_m: k.length,
+        centre_m: centre,
+        solid: k.pieces.iter().fold(Vec::<[f64; 2]>::new(), |mut out, p| {
+            match out.last_mut() {
+                Some(last) if p.s[0] <= last[1] + 1.0e-9 * k.length => last[1] = p.s[1],
+                _ => out.push(p.s),
+            }
+            out
+        }),
+        resultants,
     })
 }
 
@@ -883,5 +993,10 @@ mod tests {
         // Restrita a [0,5, 1,75]: 0,5·(3 + 4) + 0,25·1.
         assert!((cut.integral(&values, 0.5, 1.75) - 2.0).abs() < 1e-12);
         assert_eq!(cut.peak(&values), (1.0, 4.0));
+        // Momento estático à mão em torno de c = 0,5: [0, 1] com f = 2 + 2s,
+        // ∫(2s² + s − 1) ds = 1/6; [1,5, 2] com f = 1: ∫(s − 0,5) ds = 0,625.
+        assert!((cut.first_moment(&values, 0.5) - (1.0 / 6.0 + 0.625)).abs() < 1e-12);
+        // Centro: (1·0,5 + 0,5·1,75)/1,5.
+        assert!((cut.centre() - (0.5 + 0.875) / 1.5).abs() < 1e-12);
     }
 }

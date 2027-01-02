@@ -1205,3 +1205,5 @@ mod checks;
 /// PRU-046 a PRU-050.
 #[path = "design_project/slabs.rs"]
 mod slabs;
+#[path = "design_project/walls.rs"]
+mod walls;
