@@ -457,7 +457,7 @@ fn displacement_control_reaches_the_plastic_collapse_load() {
             .unwrap();
         let path = &nl.paths[0];
         assert!(path.path_dependent);
-        path.steps.last().unwrap().load_factor * ACTION_KN * 1.0e3
+        path.steps.last().unwrap().load_factor.unwrap() * ACTION_KN * 1.0e3
     };
     // Elemento por deslocamentos: curvatura linear no elemento, a rótula se
     // espalha pelo primeiro elemento e a carga final fica acima de Mp/L,
@@ -558,6 +558,26 @@ fn changing_the_law_invalidates_only_the_nonlinear_result() {
         .run_nonlinear_analysis(
             service.read().unwrap().revision,
             loose,
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), "invalid_input");
+    assert!(format!("{error:?}").contains("teto comum"), "{error:?}");
+    // N4: a tolerância do estudo de seção tem o mesmo teto, no serviço.
+    let mut loose_study = options(vec![]);
+    loose_study.section_studies = vec![prumo_app::nonlinear::SectionStudyRequest {
+        id: "mk".into(),
+        section_id: ids.section,
+        axis: prumo_solver::fiber::BendingAxis::Z,
+        axial_force_n: 0.0,
+        curvatures_per_m: vec![1.0e-3],
+        characteristic_length_m: 1.0,
+        tolerance: 1.0e-3,
+    }];
+    let error = service
+        .run_nonlinear_analysis(
+            service.read().unwrap().revision,
+            loose_study,
             &AtomicBool::new(false),
         )
         .unwrap_err();

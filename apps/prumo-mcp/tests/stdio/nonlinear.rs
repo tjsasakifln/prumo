@@ -50,6 +50,10 @@ async fn nonlinear_tools_edit_hypotheses_run_and_report_staleness() {
         .unwrap();
     let schema = serde_json::to_string(&run_tool.input_schema).unwrap();
     assert!(!schema.contains("worker") && !schema.contains("\"path\""));
+    // N4: o esquema publica o teto da tolerância do estudo de seção.
+    let study = &run_tool.input_schema["properties"]["options"]["properties"]["section_studies"]["items"]
+        ["properties"]["tolerance"];
+    assert_eq!(study["maximum"].as_f64(), Some(1.0e-6), "{study}");
     assert!(
         listed
             .iter()
@@ -125,6 +129,21 @@ async fn nonlinear_tools_edit_hypotheses_run_and_report_staleness() {
         )
         .await;
     assert!(many.is_err() || many.unwrap().is_error == Some(true));
+    // N4: tolerância do estudo de seção acima do teto comum, recusada pelo
+    // servidor como entrada inválida.
+    let loose = client
+        .call_tool(
+            CallToolRequestParams::new("prumo.analysis.nonlinear_run").with_arguments(
+                json!({"expected_revision":revision,"options":{"paths":[],"section_studies":[{
+                    "id":"mk","section_id":section_id,"axis":"z","axial_force_n":0.0,
+                    "curvatures_per_m":[0.001],"characteristic_length_m":1.0,"tolerance":1.0e-3}]}})
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        )
+        .await;
+    assert!(loose.is_err() || loose.unwrap().is_error == Some(true));
 
     let report = call(
         &client,

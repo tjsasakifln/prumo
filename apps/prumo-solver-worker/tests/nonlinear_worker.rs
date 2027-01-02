@@ -262,9 +262,12 @@ fn worker_reports_collapse_as_not_converged() {
         .unwrap()
         .paths[0];
     assert_eq!(path.status, PathStatus::NotConverged);
-    // O último passo convergido fica abaixo da carga de colapso.
+    // O último passo convergido fica abaixo da carga de colapso (fração
+    // imposta, diagnóstico); nenhum fator de carga calculado é publicado (N1).
     let last = path.steps.last().unwrap();
-    assert!(last.load_factor * 1.1 * collapse <= collapse * (1.0 + 1.0e-9));
+    assert!(last.fraction * 1.1 * collapse <= collapse * (1.0 + 1.0e-9));
+    assert!(path.steps.iter().all(|s| s.load_factor.is_none()));
+    assert!(path.stages.iter().all(|s| s.load_factor.is_none()));
 }
 
 #[test]
@@ -281,6 +284,7 @@ fn tampered_nonlinear_answers_are_refused_by_the_client() {
         ("tamper_nonlinear_iterations", three_bar(p)),
         ("tamper_nonlinear_hypotheses", three_bar(p)),
         ("tamper_nonlinear_converged", three_bar(1.1 * collapse)),
+        ("tamper_nonlinear_blocked_factor", three_bar(1.1 * collapse)),
     ] {
         let (directory, path) = fault_binary(mode);
         let result = process::run_worker(
@@ -295,6 +299,10 @@ fn tampered_nonlinear_answers_are_refused_by_the_client() {
                     message.contains("não linear") || message.contains("estado declarado"),
                     "{mode}: {message}"
                 );
+                // N1: recusado já pela regra de bloqueio, antes da reexecução.
+                if mode == "tamper_nonlinear_blocked_factor" {
+                    assert!(message.contains("bloqueado"), "{mode}: {message}");
+                }
             }
             other => panic!("{mode}: {other:?}"),
         }

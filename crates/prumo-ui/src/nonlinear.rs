@@ -138,6 +138,25 @@ impl NonlinearPanel {
     }
 }
 
+/// Linha do último passo aceito, só quando o resultado está resolvido e o
+/// fator de carga foi publicado.
+fn last_step_line(path: &Value, steps: &[Value], status: &str) -> Option<String> {
+    if status != "solved" {
+        return None;
+    }
+    let last = steps.last()?;
+    let factor = last["load_factor"].as_f64()?;
+    let control = last["control_value"]
+        .as_f64()
+        .map_or_else(String::new, |v| {
+            format!(" | deslocamento de controle {v:.6e}")
+        });
+    Some(format!(
+        "Trajetória {}: último passo aceito com fator de carga {factor:.6e}{control}",
+        path["id"].as_str().unwrap_or(""),
+    ))
+}
+
 fn show_report(ui: &mut egui::Ui, report: &Value, current: bool) {
     let status = report["status"].as_str().unwrap_or("desconhecido");
     ui.colored_label(
@@ -207,18 +226,11 @@ fn show_report(ui: &mut egui::Ui, report: &Value, current: bool) {
             }
         ));
         // Valores principais do último passo aceito: fator de carga e, sob
-        // controle de deslocamento, o deslocamento do grau controlado.
-        if let Some(last) = steps.last() {
-            let control = last["control_value"]
-                .as_f64()
-                .map_or_else(String::new, |v| {
-                    format!(" | deslocamento de controle {v:.6e}")
-                });
-            ui.label(format!(
-                "Trajetória {}: último passo aceito com fator de carga {:.6e}{control}",
-                path["id"].as_str().unwrap_or(""),
-                last["load_factor"].as_f64().unwrap_or(f64::NAN),
-            ));
+        // controle de deslocamento, o deslocamento do grau controlado. Só em
+        // resultado resolvido: um estado bloqueado não publica valor de
+        // cálculo, nem mesmo o último λ aceito (revisão N1).
+        if let Some(line) = last_step_line(path, steps, status) {
+            ui.label(line);
         }
         if let Some(message) = path["failure"]["message"].as_str() {
             ui.colored_label(Color32::LIGHT_RED, message);
@@ -311,4 +323,25 @@ fn show_report(ui: &mut egui::Ui, report: &Value, current: bool) {
             ));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::last_step_line;
+    use serde_json::json;
+
+    #[test]
+    fn blocked_result_never_shows_the_last_load_factor() {
+        let path = json!({"id":"p"});
+        let steps = vec![json!({"load_factor":0.8125,"control_value":0.01})];
+        assert!(
+            last_step_line(&path, &steps, "solved")
+                .is_some_and(|l| l.contains("8.125000e-1") && l.contains("1.000000e-2"))
+        );
+        for status in ["not_converged", "unstable", "outside_domain", "cancelled"] {
+            assert_eq!(last_step_line(&path, &steps, status), None, "{status}");
+        }
+        let cleared = vec![json!({"load_factor":null,"control_value":null})];
+        assert_eq!(last_step_line(&path, &cleared, "solved"), None);
+    }
 }

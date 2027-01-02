@@ -1020,7 +1020,7 @@ fn nonlinear_args() -> Value {
         "axial_force_n":finite,
         "curvatures_per_m":{"type":"array","minItems":1,"maxItems":nl::MAX_STUDY_POINTS,"items":finite},
         "characteristic_length_m":{"type":"number","exclusiveMinimum":0},
-        "tolerance":{"type":"number","exclusiveMinimum":0}},
+        "tolerance":{"type":"number","exclusiveMinimum":0,"maximum":MAX_FORCE_TOLERANCE}},
         "required":["id","section_id","axis","axial_force_n","curvatures_per_m","characteristic_length_m","tolerance"]});
     let positive = json!({"type":"number","exclusiveMinimum":0});
     let controls = json!({"type":"object","additionalProperties":false,"properties":{

@@ -87,6 +87,9 @@ fn main() {
             let key = "\"hypotheses\":[\"";
             let start = out.find(key).unwrap() + key.len();
             out.insert_str(start, "Adulterada: ");
+        } else if name.starts_with("tamper_nonlinear_blocked_factor") {
+            // N1: publica um fator de carga num resultado bloqueado.
+            out = out.replacen("\"load_factor\":null", "\"load_factor\":0.9", 1);
         } else if name.starts_with("tamper_nonlinear_path") {
             // Oculta a dependência do caminho de carga.
             out = out.replacen("\"path_dependent\":true", "\"path_dependent\":false", 1);

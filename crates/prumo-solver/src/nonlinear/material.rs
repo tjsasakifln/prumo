@@ -223,8 +223,10 @@ pub struct PhysicalStepRecord {
     pub step: u32,
     /// Progress of the stage, 0 to 1.
     pub fraction: f64,
-    /// λ of a displacement-controlled stage; equal to `fraction` under load control.
-    pub load_factor: f64,
+    /// λ of a displacement-controlled stage; equal to `fraction` under load
+    /// control. None when the analysis is blocked (review N1): under
+    /// displacement control it is the computed load, often the ultimate one.
+    pub load_factor: Option<f64>,
     pub iterations: u32,
     pub residual_ratio: f64,
     pub displacement_ratio: f64,
@@ -263,8 +265,9 @@ pub struct StageReport {
     /// Identifier of the stage result in `AnalysisResult::cases`.
     pub case_id: String,
     pub completed: bool,
-    /// Final λ (displacement control) or 1 (load control).
-    pub load_factor: f64,
+    /// Final λ (displacement control) or 1 (load control); None when the
+    /// stage did not complete or the analysis is blocked.
+    pub load_factor: Option<f64>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -435,6 +438,61 @@ pub fn interior_nodes(input: &AnalysisInput) -> usize {
     })
 }
 
+/// Bytes per number in the JSON answer (sign, 17 significant digits,
+/// exponent, separator), used by the output estimate.
+pub const JSON_BYTES_PER_NUMBER: u64 = 26;
+/// Output ceiling of the isolated process (the client refuses a larger
+/// answer); the estimate is checked against it before any calculation.
+pub const MAX_RESULT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Upper estimate of the JSON answer (review N3a): step history (6 values
+/// per discrete node per step, plus the step record), stage results (cases
+/// with displacements, reactions and member end forces) and states (about 30
+/// values per reported integration point and per spring), and the section
+/// studies (12 values per point).
+pub fn estimated_output_bytes(input: &AnalysisInput, model: &PhysicalModel) -> u64 {
+    let discrete = input.nodes.len() as u64 + interior_nodes(input) as u64;
+    let steps = u64::from(model.controls.max_steps).saturating_mul(model.paths.len() as u64);
+    let stages: u64 = model.paths.iter().map(|p| p.stages.len() as u64).sum();
+    let reported: u64 = model
+        .members
+        .iter()
+        .map(|m| u64::from(m.elements) * u64::from(m.integration_points))
+        .fold(model.springs.len() as u64, u64::saturating_add);
+    let case = discrete
+        .saturating_mul(18)
+        .saturating_add((input.members.len() as u64).saturating_mul(24));
+    let study_points: u64 = model
+        .section_studies
+        .iter()
+        .map(|s| s.curvatures_per_m.len() as u64)
+        .sum();
+    let values = steps
+        .saturating_mul(discrete.saturating_mul(6).saturating_add(16))
+        .saturating_add(stages.saturating_mul(case.saturating_add(reported.saturating_mul(30))))
+        .saturating_add(study_points.saturating_mul(12));
+    values
+        .saturating_mul(JSON_BYTES_PER_NUMBER)
+        .saturating_add(1 << 20)
+}
+
+/// Upper estimate of the memory of the analysis and of its replay in the
+/// client (review N3b): four copies of every material state (committed,
+/// trial, stage end, report), the step history in memory and in the answer,
+/// and the element tangents. Checked against `settings.max_memory_bytes`
+/// before anything is allocated.
+pub fn estimated_memory_bytes(input: &AnalysisInput, model: &PhysicalModel) -> u64 {
+    let points = state_points(model) as u64;
+    let discrete = input.nodes.len() as u64 + interior_nodes(input) as u64;
+    let steps = u64::from(model.controls.max_steps).saturating_mul(model.paths.len() as u64);
+    let elements: u64 = model.members.iter().map(|m| u64::from(m.elements)).sum();
+    points
+        .saturating_mul(4 * std::mem::size_of::<LawState>() as u64)
+        .saturating_add(steps.saturating_mul(discrete).saturating_mul(6 * 8))
+        .saturating_add(elements.saturating_mul(78 * 24))
+        .saturating_add(estimated_output_bytes(input, model))
+}
+
 /// Material points held by the analysis (refused above [`MAX_STATE_POINTS`]).
 pub fn state_points(model: &PhysicalModel) -> usize {
     let fibers: BTreeMap<&str, usize> = model
@@ -596,6 +654,14 @@ pub fn validate_physical(input: &AnalysisInput, model: &PhysicalModel) -> Vec<Di
     let stages: u64 = model.paths.iter().map(|p| p.stages.len() as u64).sum();
     if stages.saturating_mul(reported_per_stage) > MAX_REPORTED_STATES {
         out.push(diag(Severity::Error, "nonlinear_history_limit_exceeded", format!("Etapas × pontos relatados = {}, acima do limite de {MAX_REPORTED_STATES}; reduza etapas, subelementos ou pontos.", stages.saturating_mul(reported_per_stage))));
+    }
+    let output = estimated_output_bytes(input, model);
+    if output > MAX_RESULT_BYTES {
+        out.push(diag(Severity::Error, "nonlinear_output_limit_exceeded", format!("A resposta estimada tem cerca de {output} bytes, acima do teto de {MAX_RESULT_BYTES} bytes da saída do processo isolado; reduza passos, etapas, subelementos ou pontos relatados.")));
+    }
+    let memory = estimated_memory_bytes(input, model);
+    if memory > input.settings.max_memory_bytes {
+        out.push(diag(Severity::Error, "memory_limit_exceeded", format!("A análise e a sua reconferência exigiriam cerca de {memory} bytes, acima do limite de {} bytes; nada foi alocado.", input.settings.max_memory_bytes)));
     }
     if state_points(model) > MAX_STATE_POINTS {
         out.push(diag(Severity::Error, "nonlinear_state_limit_exceeded", format!("{} pontos materiais (fibras × pontos de integração × subelementos), acima do limite de {MAX_STATE_POINTS}.", state_points(model))));
@@ -1240,6 +1306,9 @@ pub(crate) struct Evaluation {
     pub(crate) state: State,
     pub(crate) inelastic: usize,
     pub(crate) outside: usize,
+    /// Fibers and springs on a descending branch and fully released ones
+    /// (limit-point sampling, review N5).
+    pub(crate) branches: (usize, usize),
     /// Local end forces of each fiber element (forces nodes exert on it).
     pub(crate) fiber_forces: Vec<Vector12>,
     /// Section results per fiber element and integration point.
@@ -1333,11 +1402,20 @@ pub(crate) fn evaluate(
     let n = model.positions.len();
     let mut internal = vec![0.0; 6 * n];
     let mut tangent = with_tangent.then(|| SymmetricTriplets::new(model.free));
+    // Without tangent and section results the trial state is not needed
+    // (limit-point sampling, review N5/N3b): the material points are not
+    // copied. Forces are the same either way.
+    let keep_state = with_tangent || with_sections;
     let mut state = State {
-        points: committed.points.clone(),
+        points: if keep_state {
+            committed.points.clone()
+        } else {
+            Vec::new()
+        },
         springs: committed.springs.clone(),
     };
     let (mut inelastic, mut outside) = (0, 0);
+    let mut branches = (0, 0);
     let mut outside_members = BTreeSet::new();
     let mut outside_springs = BTreeSet::new();
     let scatter = |nodes: [usize; 2],
@@ -1402,9 +1480,13 @@ pub(crate) fn evaluate(
             let range = offset..offset + fibers.len();
             let h = crack_band_length(e.length);
             let r = fiber::respond(fibers, laws, &committed.points[range.clone()], strains, h);
-            state.points[range].copy_from_slice(&r.states);
+            if keep_state {
+                state.points[range].copy_from_slice(&r.states);
+            }
             inelastic += r.inelastic_fibers;
             outside += r.outside_fibers;
+            branches.0 += r.softening_fibers;
+            branches.1 += r.released_fibers;
             if r.outside_fibers > 0 {
                 outside_members.insert(e.member);
             }
@@ -1498,6 +1580,8 @@ pub(crate) fn evaluate(
         state.springs[si] = r.state;
         internal[6 * node + dof] += r.value;
         inelastic += usize::from(r.inelastic);
+        branches.0 += usize::from(r.tangent < 0.0);
+        branches.1 += usize::from(x > 0.0 && r.value == 0.0 && r.tangent == 0.0);
         if r.outside_domain {
             outside += 1;
             outside_springs.insert(si);
@@ -1519,6 +1603,7 @@ pub(crate) fn evaluate(
         state,
         inelastic,
         outside,
+        branches,
         fiber_forces,
         sections,
         spring_results,
@@ -2046,7 +2131,12 @@ pub(crate) fn analyse_nonlinear(
         return;
     }
     for study in &report.section_studies {
-        if !study.complete {
+        if study.stopped.as_deref() == Some(fiber::STOP_NOT_UNIQUE) {
+            // Review N2: the point whose normal force does not determine ε0
+            // (plateau of the laws) is not in the diagram, which ends at the
+            // last unique point.
+            diagnostics.push(diag(Severity::Warning, "section_study_not_unique", format!("Estudo de seção '{}': na curvatura seguinte a força normal não determina a deformação axial (dN/dε0 não positiva, patamar das leis); o ponto dependeria do valor inicial e não entra no diagrama, que termina no último ponto único.", study.id)));
+        } else if !study.complete {
             diagnostics.push(diag(Severity::Warning, "section_study_incomplete", format!("Estudo de seção '{}': há pontos sem convergência da força normal ou fora do domínio das leis; o diagrama termina no último ponto válido.", study.id)));
         }
     }

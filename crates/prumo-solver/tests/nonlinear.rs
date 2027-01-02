@@ -1200,7 +1200,7 @@ fn cantilever_errors(elements: u32) -> Vec<f64> {
         .iter()
         .map(|&k| {
             let step = &steps[k - 1];
-            let p = step.load_factor * 0.95 * pc;
+            let p = step.load_factor.unwrap() * 0.95 * pc;
             let tip = -step.displacements[6 + 1];
             (tip / cantilever_tip_reference(p) - 1.0).abs()
         })
@@ -1262,11 +1262,11 @@ fn displacement_control_approaches_the_collapse_load() {
     }
     let reference = 0.5 * (lo + hi);
     assert!(
-        close(last.load_factor, reference, TOL),
+        close(last.load_factor.unwrap(), reference, TOL),
         "λ = {} contra {reference}",
-        last.load_factor
+        last.load_factor.unwrap()
     );
-    assert!(last.load_factor < pc * (1.0 + TOL) && reference > 0.95 * pc);
+    assert!(last.load_factor.unwrap() < pc * (1.0 + TOL) && reference > 0.95 * pc);
     // Sensibilidade ao incremento: 15 passos dão o mesmo ponto (2e-3).
     let coarse = solved_nl(&cantilever(64, 100, Some(target), 15));
     let coarse_last = coarse
@@ -1280,11 +1280,12 @@ fn displacement_control_approaches_the_collapse_load() {
         .steps
         .last()
         .unwrap()
-        .load_factor;
+        .load_factor
+        .unwrap();
     assert!(
-        close(coarse_last, last.load_factor, 2.0e-3),
+        close(coarse_last, last.load_factor.unwrap(), 2.0e-3),
         "{coarse_last} contra {}",
-        last.load_factor
+        last.load_factor.unwrap()
     );
 }
 
@@ -1425,7 +1426,7 @@ fn work_and_force(result: &AnalysisResult, end: usize) -> (f64, f64) {
         .steps;
     let (mut w, mut u0, mut p0) = (0.0, 0.0, 0.0);
     for s in steps {
-        let (u, p) = (s.displacements[6 * end], s.load_factor);
+        let (u, p) = (s.displacements[6 * end], s.load_factor.unwrap());
         w += 0.5 * (p + p0) * (u - u0);
         u0 = u;
         p0 = p;
@@ -1555,7 +1556,7 @@ fn load_control_on_a_descending_branch_is_unstable() {
     };
     let first = solved_nl(&softening_bar(2, softening, target, 100));
     let report = first.nonlinear.as_ref().unwrap().physical.as_ref().unwrap();
-    let held = report.paths[0].stages[0].load_factor;
+    let held = report.paths[0].stages[0].load_factor.unwrap();
     assert!(held > 0.0 && held < BAR_A * ft, "ramo descendente: {held}");
     let mut input = softening_bar(2, softening, target, 100);
     let path = &mut input.physical.as_mut().unwrap().paths[0];
@@ -1588,6 +1589,85 @@ fn load_control_on_a_descending_branch_is_unstable() {
             .diagnostics
             .iter()
             .any(|d| d.code == "nonlinear_unstable")
+    );
+}
+
+/// N5: sob controle de carga um incremento grande pode saltar o ponto limite
+/// (amolecimento da fissura) e convergir no ramo estável posterior. Barra de
+/// concreto tracionada (ft = 0,99·FT, amolecimento linear até εtu = 1e-3) em
+/// paralelo com mola linear k = 1e7 N/m, menor que a rigidez de amolecimento
+/// ft·A/((εtu − εt0)·L): o ramo total desce depois do pico. Contraprova
+/// fechada: P_pico = ft·A + k·εt0·L, com εt0 = ft/E0 e E0 = 2·fc/εc2; abaixo
+/// do pico, u = P/(E0·A/L + k). Tolerância fixada antes: 1e-9.
+fn snap_bar(loads: &[f64]) -> AnalysisInput {
+    let mut input = softening_bar(
+        1,
+        TensionSoftening::Linear {
+            ultimate_strain: 1.0e-3,
+        },
+        1.0e-4,
+        1,
+    );
+    let nl = input.physical.as_mut().unwrap();
+    nl.laws.push(law(
+        "mola",
+        LawQuantity::ForceDisplacement,
+        LawModel::Linear { modulus_si: 1.0e7 },
+    ));
+    nl.springs.push(NonlinearSpring {
+        id: "k".into(),
+        node: "N1".into(),
+        dof: 0,
+        law: "mola".into(),
+    });
+    nl.paths[0].stages = loads
+        .iter()
+        .enumerate()
+        .map(|(i, p)| stage(&format!("s{i}"), &[("P", *p)], 1))
+        .collect();
+    input
+}
+
+#[test]
+fn load_control_never_jumps_over_a_limit_point() {
+    let ft = 0.99 * FT;
+    let e0 = 2.0 * FC / 0.002;
+    let k = 1.0e7;
+    let peak = ft * BAR_A + k * ft / e0 * BAR_L;
+    // Abaixo do pico: elástico, forma fechada.
+    let below = solved_nl(&snap_bar(&[0.9 * peak]));
+    let expected = 0.9 * peak / (e0 * BAR_A / BAR_L + k);
+    assert!(close(displacement(&below, 0, "N1")[0], expected, EXACT));
+    // Um incremento de 0 a 4e5 N: o primeiro iterado elástico já passa de
+    // εtu e o Newton converge no ramo da mola (u = P/k, fissura aberta), um
+    // estado estável. O caminho passou pelo pico: nunca `solved`.
+    let jump = 4.0e5;
+    assert!(jump / (e0 * BAR_A / BAR_L + k) > 1.0e-3 * BAR_L);
+    let result = run(&snap_bar(&[jump]));
+    // O incremento inteiro é recusado (ponto limite atravessado) e as
+    // bissecções param no pico: sem convergência ou instável, nunca aceito.
+    assert!(
+        matches!(
+            result.status,
+            AnalysisStatus::Unstable | AnalysisStatus::NotConverged
+        ),
+        "{:?}",
+        result.diagnostics
+    );
+    assert!(result.cases.is_empty());
+    let report = result
+        .nonlinear
+        .as_ref()
+        .unwrap()
+        .physical
+        .as_ref()
+        .unwrap();
+    let failure = report.paths[0].failure.as_ref().unwrap();
+    // A última fração aceita fica abaixo do pico fechado.
+    assert!(
+        failure.fraction * jump <= peak * (1.0 + 1.0e-9),
+        "{} > {peak}",
+        failure.fraction * jump
     );
 }
 
@@ -1859,6 +1939,73 @@ fn section_study_runs_inside_the_analysis_and_is_rechecked() {
 /// no diagrama), o aviso diz a verdade, inversões são recusadas, e uma lei de
 /// concreto sem regularização possível marca o ponto fissurado como fora do
 /// domínio em vez de virar frágil em silêncio.
+/// N2: no patamar da lei (seção inteira escoada sob N = −fy·A) a força
+/// normal não determina ε0: qualquer ε0 ≤ −εy − κ·h/2 é raiz. O estudo para
+/// com `axial_state_not_unique`, o ponto não entra no diagrama e um aviso
+/// próprio é emitido. Com N = −fy·A/2 o núcleo elástico mantém dN/dε0 > 0 e
+/// a raiz é única.
+#[test]
+fn section_study_on_a_plateau_is_not_unique_and_not_a_point() {
+    let (b, h) = (0.2, 0.5);
+    let base = input(
+        vec![node("A", [0.0; 3])],
+        vec![],
+        vec![],
+        vec![case("vazio", vec![])],
+    );
+    let ky = 2.0 * FY / (E * h);
+    let study = |n: f64| SectionStudy {
+        id: "mk".into(),
+        section: "ret".into(),
+        axis: BendingAxis::Z,
+        axial_force_n: n,
+        curvatures_per_m: vec![ky, 2.0 * ky],
+        characteristic_length_m: 1.0,
+        tolerance: 1.0e-10,
+    };
+    let mut nl = model(
+        vec![steel("aço", 0.0)],
+        vec![rectangle("ret", "aço", b, h, 400)],
+        vec![],
+    );
+    nl.section_studies.push(study(-FY * b * h));
+    let result = run(&with_nonlinear(base.clone(), nl.clone()));
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "section_study_not_unique" && d.severity == Severity::Warning),
+        "{:?}",
+        result.diagnostics
+    );
+    let out = &result
+        .nonlinear
+        .as_ref()
+        .unwrap()
+        .physical
+        .as_ref()
+        .unwrap()
+        .section_studies[0];
+    assert_eq!(
+        out.stopped.as_deref(),
+        Some(prumo_solver::fiber::STOP_NOT_UNIQUE)
+    );
+    assert!(out.points.is_empty() && !out.complete, "{out:?}");
+    // Raiz única com núcleo elástico.
+    nl.section_studies[0] = study(-0.5 * FY * b * h);
+    let unique = solved_nl(&with_nonlinear(base, nl));
+    let out = &unique
+        .nonlinear
+        .as_ref()
+        .unwrap()
+        .physical
+        .as_ref()
+        .unwrap()
+        .section_studies[0];
+    assert!(out.complete, "{out:?}");
+    assert_eq!(out.points.len(), 2);
+}
+
 #[test]
 fn section_study_stops_outside_the_domain_and_refuses_reversal() {
     let (b, h) = (0.2, 0.5);
@@ -2292,7 +2439,7 @@ fn recheck_detects_tampered_nonlinear_results() {
             .unwrap()
             .paths[0]
             .stages[0]
-            .load_factor = 0.5
+            .load_factor = Some(0.5)
     });
     tamper("inversão de carga", &|r| {
         let path = &mut r
@@ -2369,13 +2516,99 @@ fn recheck_is_cancellable_and_history_is_bounded() {
     );
 }
 
+/// N3: o tamanho da resposta e a memória da análise (e da sua reexecução no
+/// cliente) são estimados na validação e recusados antes de calcular.
+#[test]
+fn output_and_memory_are_estimated_before_calculating() {
+    // Resposta grande e cálculo barato: 100 estudos de seção de uma fibra,
+    // cada um com 10 000 curvaturas elásticas (12 valores por ponto).
+    let mut big = cantilever(8, 50, None, 4);
+    let nl = big.physical.as_mut().unwrap();
+    nl.controls.max_steps = 10_000;
+    nl.controls.max_history_values = u64::MAX;
+    nl.sections.push(point_section("fibra", "aço", 1.0e-4));
+    nl.section_studies = (0..100)
+        .map(|k| SectionStudy {
+            id: format!("mk{k}"),
+            section: "fibra".into(),
+            axis: BendingAxis::Z,
+            axial_force_n: 0.0,
+            curvatures_per_m: (1..=10_000).map(|i| f64::from(i) * 1.0e-8).collect(),
+            characteristic_length_m: 1.0,
+            tolerance: 1.0e-10,
+        })
+        .collect();
+    let estimate = prumo_solver::nonlinear::material::estimated_output_bytes(
+        &big,
+        big.physical.as_ref().unwrap(),
+    );
+    assert!(estimate > prumo_solver::nonlinear::material::MAX_RESULT_BYTES);
+    let result = analyse(&big);
+    assert_eq!(result.status, AnalysisStatus::LimitExceeded);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "nonlinear_output_limit_exceeded"),
+        "{:?}",
+        result.diagnostics
+    );
+    // Memória: o mesmo balanço com limite de 1 MiB declarado na entrada.
+    let mut small = cantilever(8, 50, None, 4);
+    small.settings.max_memory_bytes = 1 << 20;
+    let result = analyse(&small);
+    assert_eq!(result.status, AnalysisStatus::LimitExceeded);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "memory_limit_exceeded"),
+        "{:?}",
+        result.diagnostics
+    );
+    // A reexecução no cliente usa a mesma entrada: recusa antes de alocar.
+    let refused = prumo_solver::nonlinear::recheck::recheck_physical(&small, &result);
+    assert!(refused.is_ok(), "{refused:?}");
+}
+
 /// A4: o bloqueio comum retira casos e estados de qualquer resultado não
 /// aprovado, mesmo que o laço os tenha produzido.
 #[test]
 fn blocking_clears_cases_and_states_of_a_blocked_result() {
-    let input = cantilever(8, 50, None, 4);
+    // N1: controle de deslocamento, em que λ é a carga calculada, e um estudo
+    // de seção; num estado bloqueado nenhum dos dois é publicado.
+    let mut input = cantilever(8, 50, Some(0.004), 4);
+    input
+        .physical
+        .as_mut()
+        .unwrap()
+        .section_studies
+        .push(SectionStudy {
+            id: "mk".into(),
+            section: "ret".into(),
+            axis: BendingAxis::Z,
+            axial_force_n: 0.0,
+            curvatures_per_m: vec![1.0e-3],
+            characteristic_length_m: 1.0,
+            tolerance: 1.0e-10,
+        });
     let solved = solved_nl(&input);
     assert!(!solved.cases.is_empty());
+    let physical = solved
+        .nonlinear
+        .as_ref()
+        .unwrap()
+        .physical
+        .as_ref()
+        .unwrap();
+    assert!(
+        physical.paths[0]
+            .steps
+            .iter()
+            .all(|s| s.load_factor.is_some())
+    );
+    assert!(physical.paths[0].stages[0].load_factor.is_some());
+    assert_eq!(physical.section_studies.len(), 1);
     for status in [
         AnalysisStatus::NotConverged,
         AnalysisStatus::Unstable,
@@ -2398,9 +2631,20 @@ fn blocking_clears_cases_and_states_of_a_blocked_result() {
             physical.paths[0]
                 .steps
                 .iter()
-                .all(|s| s.displacements.is_empty() && s.control_value.is_none()),
+                .all(|s| s.displacements.is_empty()
+                    && s.control_value.is_none()
+                    && s.load_factor.is_none()),
             "{status:?}"
         );
+        // N1: nem o λ da etapa nem os estudos de seção são publicados.
+        assert!(
+            physical.paths[0]
+                .stages
+                .iter()
+                .all(|s| s.load_factor.is_none()),
+            "{status:?}"
+        );
+        assert!(physical.section_studies.is_empty(), "{status:?}");
     }
 }
 
@@ -2630,7 +2874,7 @@ fn fixed_beam_collapse_load_with_preregistered_tolerance() {
             .physical
             .as_ref()
             .unwrap();
-        report.paths[0].stages[0].load_factor
+        report.paths[0].stages[0].load_factor.unwrap()
     };
     let coarse = run_mesh(4);
     let fine = run_mesh(16);

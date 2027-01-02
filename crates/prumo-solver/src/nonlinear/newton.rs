@@ -140,6 +140,78 @@ pub(crate) fn characteristic_length(model: &Model) -> f64 {
         .max(f64::MIN_POSITIVE)
 }
 
+/// Failure reason of an increment that crossed a limit point (review N5).
+pub const LIMIT_POINT_CROSSED: &str = "limit_point_crossed";
+/// Initial uniform samples of the straight increment checked for negative
+/// second-order work; intervals where the number of fibers (or springs) on
+/// a descending branch, or fully released, changes are bisected down to
+/// [`LIMIT_POINT_DEPTH`] levels (2⁻¹⁶ of the increment), within
+/// [`LIMIT_POINT_EVALUATIONS`] evaluations. Only a descending branch makes
+/// Δuᵀ·K·Δu negative; between such changes the branches are fixed.
+pub const LIMIT_POINT_SAMPLES: u32 = 8;
+pub const LIMIT_POINT_DEPTH: u32 = 16;
+pub const LIMIT_POINT_EVALUATIONS: usize = 4096;
+
+/// Only laws with a descending branch (concrete in tension) can create a
+/// limit point followed by a stable branch in this analysis: the bilinear
+/// hardening is never negative and the polyline is strictly increasing.
+pub(crate) fn has_softening(laws: &[UniaxialLaw]) -> bool {
+    laws.iter().any(|l| {
+        matches!(l.model, crate::constitutive::LawModel::Concrete { tensile_strength_pa, .. } if tensile_strength_pa > 0.0)
+    })
+}
+
+/// Second-order work along the straight increment from the committed state
+/// (review N5): g(t) = Δuᵀ·f_int(u₀ + t·Δu), laws evaluated by return mapping
+/// from the committed state as in the step itself. `Some(true)` when g
+/// decreases on some sub-interval (Δuᵀ·Δf < 0: a limit point was passed),
+/// `Some(false)` when no decrease was found, `None` when the evaluation
+/// budget ran out before a decision (treated as an indication).
+pub(crate) fn negative_second_order_work(
+    model: &Model,
+    laws: &[UniaxialLaw],
+    committed: &State,
+    u_start: &[f64],
+    u_end: &[f64],
+) -> Option<bool> {
+    let du: Vec<f64> = u_end.iter().zip(u_start).map(|(b, a)| b - a).collect();
+    let evaluations = std::cell::Cell::new(0usize);
+    let at = |t: f64| {
+        evaluations.set(evaluations.get() + 1);
+        let u: Vec<f64> = u_start.iter().zip(&du).map(|(a, d)| a + t * d).collect();
+        let e = evaluate(model, laws, committed, &u, false, false);
+        let g = du.iter().zip(&e.internal).map(|(d, f)| d * f).sum::<f64>();
+        (g, e.branches)
+    };
+    type Sample = (f64, (usize, usize));
+    let mut pending: Vec<(f64, Sample, f64, Sample, u32)> = Vec::new();
+    let mut previous = (0.0, at(0.0));
+    let mut scale = previous.1.0.abs();
+    for k in 1..=LIMIT_POINT_SAMPLES {
+        let t = f64::from(k) / f64::from(LIMIT_POINT_SAMPLES);
+        let here = at(t);
+        scale = scale.max(here.0.abs());
+        pending.push((previous.0, previous.1, t, here, 0));
+        previous = (t, here);
+    }
+    while let Some((a, ga, b, gb, depth)) = pending.pop() {
+        if gb.0 - ga.0 < -1.0e-9 * scale {
+            return Some(true);
+        }
+        if ga.1 != gb.1 && depth < LIMIT_POINT_DEPTH {
+            if evaluations.get() >= LIMIT_POINT_EVALUATIONS {
+                return None;
+            }
+            let m = 0.5 * (a + b);
+            let gm = at(m);
+            scale = scale.max(gm.0.abs());
+            pending.push((a, ga, m, gm, depth + 1));
+            pending.push((m, gm, b, gb, depth + 1));
+        }
+    }
+    Some(false)
+}
+
 /// Negative pivots of the tangent at a converged state (Sturm count). Under
 /// displacement control the controlled degree is restrained (its row and
 /// column replaced by the identity), so a descending branch traced by the
@@ -244,6 +316,9 @@ pub(crate) fn solve_step(
         residual_ratio: ratio,
         mode,
     };
+    // Negative pivots of the tangent at the start of the increment (Sturm
+    // count), compared with the converged state (review N5).
+    let mut start_pivots = 0;
     for iteration in 1..=controls.max_iterations {
         if cancel.load(Ordering::Acquire) {
             return Err(fail(
@@ -288,6 +363,9 @@ pub(crate) fn solve_step(
                 return Err(fail("singular_tangent", "Matriz tangente singular: mecanismo, rótula plástica completa, tirante frouxo ou apoio que levantou sem outra rigidez. Nenhuma rigidez é acrescentada.".into(), iteration, Some(ratio), mode));
             }
         };
+        if iteration == 1 {
+            start_pivots = factor.negative_pivots;
+        }
         let mut delta = factor.solve(&r);
         // Out-of-balance force of the iteration: R plus the load increment of
         // the bordered system (the energy criterion uses it).
@@ -377,6 +455,29 @@ pub(crate) fn solve_step(
                     Vec::new(),
                 )
             })?;
+            // Review N5: under load control an increment may jump over a
+            // limit point (softening) and converge on a later stable branch.
+            // Indicators: a different Sturm count at the start and at the
+            // end of the increment, or negative second-order work
+            // Δuᵀ·(f(t₊) − f(t)) along the straight increment from the
+            // committed state. The step is then refused (bisection, then
+            // `unstable`), never accepted.
+            if matches!(control, Control::Load { .. })
+                && (start_pivots != negative_pivots
+                    || (has_softening(laws)
+                        && negative_second_order_work(model, laws, committed, u_start, &u)
+                            != Some(false)))
+            {
+                return Err(fail(
+                    LIMIT_POINT_CROSSED,
+                    format!(
+                        "O incremento atravessou um ponto limite sob controle de carga (pivôs negativos no início {start_pivots}, no fim {negative_pivots}; trabalho de segunda ordem negativo ou não excluído ao longo do incremento). O ramo alcançado não é aceito; use controle de deslocamento."
+                    ),
+                    iteration,
+                    Some(ratio),
+                    Vec::new(),
+                ));
+            }
             return Ok(StepOutcome {
                 u,
                 lambda,
@@ -680,11 +781,11 @@ pub(crate) fn run_path(
                         stage: si,
                         step: steps,
                         fraction,
-                        load_factor: if control_eq.is_some() {
+                        load_factor: Some(if control_eq.is_some() {
                             lambda
                         } else {
                             fraction
-                        },
+                        }),
                         iterations: outcome.iterations,
                         residual_ratio: outcome.residual_ratio,
                         displacement_ratio: outcome.displacement_ratio,
@@ -707,11 +808,20 @@ pub(crate) fn run_path(
                         size = (next - fraction) * 0.5;
                         continue;
                     }
-                    report.status = PathStatus::NotConverged;
+                    let crossed = failure.reason == LIMIT_POINT_CROSSED;
+                    report.status = if crossed {
+                        PathStatus::Unstable
+                    } else {
+                        PathStatus::NotConverged
+                    };
                     let mut d = Diagnostic {
                         mode: failure.mode.clone(),
                         ..error(
-                            "nonlinear_not_converged",
+                            if crossed {
+                                "nonlinear_limit_point_crossed"
+                            } else {
+                                "nonlinear_not_converged"
+                            },
                             format!(
                                 "Caminho '{}', etapa '{}': sem solução convergida a {:.4} da etapa após {} bissecções ({}). {}",
                                 path.id, stage.id, next, level, failure.reason, failure.message
@@ -740,7 +850,7 @@ pub(crate) fn run_path(
             id: stage.id.clone(),
             case_id: format!("{}/{}", path.id, stage.id),
             completed: true,
-            load_factor: if control_eq.is_some() { lambda } else { 1.0 },
+            load_factor: Some(if control_eq.is_some() { lambda } else { 1.0 }),
         });
         let (final_eval, floor) = match stage_end {
             Some(end) => end,
@@ -757,7 +867,7 @@ pub(crate) fn run_path(
             id: stage.id.clone(),
             case_id: format!("{}/{}", path.id, stage.id),
             completed: false,
-            load_factor: 0.0,
+            load_factor: None,
         });
     }
     PathRun {
